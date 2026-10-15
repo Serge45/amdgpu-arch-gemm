@@ -10,3 +10,4 @@ venv
 .antigravitycli
 out_*/
 test_out*/
+bench/
