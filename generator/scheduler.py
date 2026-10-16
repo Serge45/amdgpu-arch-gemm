@@ -631,24 +631,24 @@ class ModuloPipelineScheduler:
             for idx, r in enumerate(all_reads):
                 col_reads[idx % num_cols].append(r)
 
-            # Distribute global memory loads across columns:
-            # Pre-MFMA GLs (e.g. gl_b) are distributed across columns.
-            # Post-MFMA GLs (e.g. DTVA gl_a writing to valu_a after Step 1 or Step 3 MFMAs have read it)
-            # are placed strictly in the last column, to be emitted AFTER the MFMAs in that column!
+            # Distribute global memory loads smoothly across columns (e.g. Cols 0, 2, 4, 6):
             col_gl_pre: List[List[InstructionNode]] = [[] for _ in range(num_cols)]
             col_gl_post: List[List[InstructionNode]] = [[] for _ in range(num_cols)]
+            n_gl = len(gl_nodes)
             for idx, gl in enumerate(gl_nodes):
                 if getattr(gl, "is_post_mfma", False):
                     col_gl_post[num_cols - 1].append(gl)
                 else:
-                    col_gl_pre[idx % num_cols].append(gl)
+                    target_col = (idx * (num_cols - 1) // (n_gl - 1)) if n_gl > 1 else (num_cols // 2)
+                    col_gl_pre[target_col].append(gl)
 
-            # Distribute LDS writes across columns (delayed to second half of columns to hide VMEM latency)
+            # Distribute LDS writes early (in the first half of columns) so all writes complete
+            # well before the end-of-step s_waitcnt lgkmcnt(0) and s_barrier!
             col_lw: List[List[InstructionNode]] = [[] for _ in range(num_cols)]
-            start_lw_col = (num_cols // 2) if (num_cols >= 4 and lw_nodes) else 0
-            avail_cols = max(1, num_cols - start_lw_col)
+            start_lw_col = 0
+            num_lw_cols = max(1, num_cols // 2) if (num_cols >= 4 and lw_nodes) else 1
             for idx, lw in enumerate(lw_nodes):
-                target_col = start_lw_col + (idx % avail_cols)
+                target_col = idx % num_lw_cols
                 col_lw[target_col].append(lw)
 
             # Issue column by column with fine-grained intra-column interleaving:
