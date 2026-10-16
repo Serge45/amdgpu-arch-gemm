@@ -3545,11 +3545,15 @@ def gemm(
                             if not config.trans_a:
                                 num_gl_a_step = len(list(gl_a_nn_step_gen(a_load_base, 0)))
                                 num_gl_b = len(list(gl_b_gen(0)))
-                                if iter_k > 0:
+                                if iter_k > 0 and (u == 0 or u == 2):
                                     step_wait = (3 * num_gl_a_step) if u == 2 else (3 * num_gl_a_step + num_gl_b)
                                     context.s_waitcnt(vmcnt=step_wait)
                                     loop_tracker.record_waitcnt(vmcnt=step_wait)
                                 perm_nodes = make_perm_nodes_a(a_comp_base + u)
+
+                            if u == 2 or u == 0:
+                                context.s_waitcnt(lgkmcnt=0)
+                                loop_tracker.record_waitcnt(lgkmcnt=0)
 
                             mfma_buf_idx = (u // 2) % 2
                             k_a = a_comp_base + (u // 2)
