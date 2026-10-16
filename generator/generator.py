@@ -2292,43 +2292,58 @@ def gemm(
                 yield make_dtva_nn_load(dst, offset_idx)
 
         def emit_permute_a(comp_buf: int):
+            for node in make_perm_nodes_a(comp_buf):
+                node.emit(context)
+
+        def make_perm_nodes_a(comp_buf: int):
             num_pairs = config.wave_tiling[0] // 2
             reg_0 = vgprs.valu_a[comp_buf][0][0]
             reg_1 = vgprs.valu_a[comp_buf][0][1]
             reg_2 = vgprs.valu_a[comp_buf][0][2]
             reg_3 = vgprs.valu_a[comp_buf][0][3]
 
+            nodes = []
             for p in range(num_pairs):
                 dst_even = vgprs.v_perm_a[0][2 * p]
                 dst_odd = vgprs.v_perm_a[0][2 * p + 1]
 
-                # Even MFMA row (2*p): s_perm_lo (0x05040100)
-                context.v_perm_b32(
-                    Vgpr(dst_even + 0),
-                    Vgpr(reg_1 + p),
-                    Vgpr(reg_0 + p),
-                    Sgpr(sgprs.s_perm_lo),
-                )
-                context.v_perm_b32(
-                    Vgpr(dst_even + 1),
-                    Vgpr(reg_3 + p),
-                    Vgpr(reg_2 + p),
-                    Sgpr(sgprs.s_perm_lo),
-                )
+                def emit_pair(ctx=None, p=p, dst_even=dst_even, dst_odd=dst_odd, reg_0=reg_0, reg_1=reg_1, reg_2=reg_2, reg_3=reg_3):
+                    # Even MFMA row (2*p): s_perm_lo (0x05040100)
+                    context.v_perm_b32(
+                        Vgpr(dst_even + 0),
+                        Vgpr(reg_1 + p),
+                        Vgpr(reg_0 + p),
+                        Sgpr(sgprs.s_perm_lo),
+                    )
+                    context.v_perm_b32(
+                        Vgpr(dst_even + 1),
+                        Vgpr(reg_3 + p),
+                        Vgpr(reg_2 + p),
+                        Sgpr(sgprs.s_perm_lo),
+                    )
+                    # Odd MFMA row (2*p + 1): s_perm_hi (0x07060302)
+                    context.v_perm_b32(
+                        Vgpr(dst_odd + 0),
+                        Vgpr(reg_1 + p),
+                        Vgpr(reg_0 + p),
+                        Sgpr(sgprs.s_perm_hi),
+                    )
+                    context.v_perm_b32(
+                        Vgpr(dst_odd + 1),
+                        Vgpr(reg_3 + p),
+                        Vgpr(reg_2 + p),
+                        Sgpr(sgprs.s_perm_hi),
+                    )
 
-                # Odd MFMA row (2*p + 1): s_perm_hi (0x07060302)
-                context.v_perm_b32(
-                    Vgpr(dst_odd + 0),
-                    Vgpr(reg_1 + p),
-                    Vgpr(reg_0 + p),
-                    Sgpr(sgprs.s_perm_hi),
+                nodes.append(
+                    InstructionNode(
+                        inst_type=InstType.VALU,
+                        emit_fn=emit_pair,
+                        latency=4,
+                        desc=f"perm_a_pair_{p}",
+                    )
                 )
-                context.v_perm_b32(
-                    Vgpr(dst_odd + 1),
-                    Vgpr(reg_3 + p),
-                    Vgpr(reg_2 + p),
-                    Sgpr(sgprs.s_perm_hi),
-                )
+            return nodes
 
         def make_dtva_load(dst, row_idx, const_offset):
             fn = lambda: context.buffer_load_dwordx4(
@@ -3430,8 +3445,7 @@ def gemm(
             context.s_waitcnt(vmcnt=0, lgkmcnt=0)
             loop_tracker = WaitcntTracker()
             for u in range(config.num_unrolled_iters):
-                if not config.trans_a:
-                    emit_permute_a(comp_base + u)
+                perm_nodes = make_perm_nodes_a(comp_base + u) if not config.trans_a else []
                 mfma_buf_idx = (u // 2) % 2
                 k_a = comp_base + (u // 2)
                 mfma_nodes = make_mfma_node_list(mfma_buf_idx, u, k_a=k_a)
@@ -3449,6 +3463,7 @@ def gemm(
                     lw_nodes=[],
                     col_premise_reads=col_premise_reads_b,
                     col_premise_reads_a=col_premise_reads_a,
+                    perm_nodes_a=perm_nodes,
                 )
 
         def generate_loop_iteration(lw_buf_idx: int, gl_buf_idx: int, jump_target: str = None, vmcnt_wait: Optional[int] = None, iter_k: int = 0):
@@ -3526,10 +3541,15 @@ def gemm(
                         chunk = max(1, config.wave_tiling[0] // 2)
 
                         for u in range(config.num_unrolled_iters):
+                            perm_nodes = []
                             if not config.trans_a:
-                                if u == 0 and iter_k > 0:
-                                    context.s_waitcnt(vmcnt=len(list(gl_b_gen(0))))
-                                emit_permute_a(a_comp_base + u)
+                                num_gl_a_step = len(list(gl_a_nn_step_gen(a_load_base, 0)))
+                                num_gl_b = len(list(gl_b_gen(0)))
+                                if iter_k > 0:
+                                    step_wait = (3 * num_gl_a_step) if u == 2 else (3 * num_gl_a_step + num_gl_b)
+                                    context.s_waitcnt(vmcnt=step_wait)
+                                    loop_tracker.record_waitcnt(vmcnt=step_wait)
+                                perm_nodes = make_perm_nodes_a(a_comp_base + u)
 
                             mfma_buf_idx = (u // 2) % 2
                             k_a = a_comp_base + (u // 2)
@@ -3593,9 +3613,15 @@ def gemm(
                                     )
                                     for inst in lw_b_and_reload_gen(0)
                                 ]
-                                vmcnt_wait_val = 8 if not config.trans_a else config.wave_tiling[0]
+                                if not config.trans_a:
+                                    vmcnt_wait_val = 2 * len(list(gl_a_nn_step_gen(a_load_base, 0))) if iter_k == 0 else None
+                                else:
+                                    vmcnt_wait_val = config.wave_tiling[0]
                             elif u == 0 and iter_k > 0:
-                                vmcnt_wait_val = (8 if not config.trans_a else config.wave_tiling[0]) + len(list(gl_b_gen(0)))
+                                if not config.trans_a:
+                                    vmcnt_wait_val = None
+                                else:
+                                    vmcnt_wait_val = config.wave_tiling[0] + len(list(gl_b_gen(0)))
 
                             col_premise_reads_a, col_premise_reads_b = make_col_premise_reads() if u == 0 else ([], [])
                             dag_scheduler.schedule_loop_step(
@@ -3609,6 +3635,7 @@ def gemm(
                                 vmcnt_wait=vmcnt_wait_val,
                                 col_premise_reads=col_premise_reads_b,
                                 col_premise_reads_a=col_premise_reads_a,
+                                perm_nodes_a=perm_nodes,
                             )
 
                             if u == 2:

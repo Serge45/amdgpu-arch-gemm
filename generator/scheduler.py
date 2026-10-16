@@ -493,6 +493,7 @@ class ModuloPipelineScheduler:
         col_premise_reads: Optional[List[InstructionNode]] = None,
         col_premise_reads_a: Optional[List[InstructionNode]] = None,
         vmcnt_wait: Optional[int] = None,
+        perm_nodes_a: Optional[List[InstructionNode]] = None,
     ):
         """
         Schedules a single unrolled K-step using the configured SchedulingPolicy.
@@ -503,11 +504,15 @@ class ModuloPipelineScheduler:
         lw_nodes = lw_nodes or []
         col_premise_reads = col_premise_reads or []
         col_premise_reads_a = col_premise_reads_a or []
+        perm_nodes_a = perm_nodes_a or []
 
         if col_premise_reads and self.policy != SchedulingPolicy.COLUMN_PIPELINE:
             lr_nodes_b = col_premise_reads + lr_nodes_b
         if col_premise_reads_a and self.policy != SchedulingPolicy.COLUMN_PIPELINE:
             lr_nodes_a = col_premise_reads_a + lr_nodes_a
+        if self.policy != SchedulingPolicy.COLUMN_PIPELINE and perm_nodes_a:
+            for p_node in perm_nodes_a:
+                p_node.emit(ctx)
 
         if self.policy != SchedulingPolicy.COLUMN_PIPELINE and vmcnt_wait is not None:
             ctx.s_waitcnt(vmcnt=vmcnt_wait)
@@ -666,6 +671,11 @@ class ModuloPipelineScheduler:
                     ops_per_mfma_pre = [[] for _ in range(num_mfmas)]
                     for idx, op in enumerate(mem_ops_pre):
                         ops_per_mfma_pre[idx % num_mfmas].append(op)
+
+                    if c == 0 and perm_nodes_a:
+                        for p, p_node in enumerate(perm_nodes_a):
+                            mfma_idx = min(2 * p, num_mfmas - 1)
+                            ops_per_mfma_pre[mfma_idx].insert(0, p_node)
 
                     ops_per_mfma_post = [[] for _ in range(num_mfmas)]
                     for idx, op in enumerate(mem_ops_post):
