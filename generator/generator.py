@@ -3543,10 +3543,8 @@ def gemm(
                         for u in range(config.num_unrolled_iters):
                             perm_nodes = []
                             if not config.trans_a:
-                                num_gl_a_step = len(list(gl_a_nn_step_gen(a_load_base, 0)))
-                                num_gl_b = len(list(gl_b_gen(0)))
                                 if iter_k > 0 and (u == 0 or u == 2):
-                                    step_wait = (3 * num_gl_a_step) if u == 2 else (3 * num_gl_a_step + num_gl_b)
+                                    step_wait = 16 if u == 2 else 19
                                     context.s_waitcnt(vmcnt=step_wait)
                                     loop_tracker.record_waitcnt(vmcnt=step_wait)
                                 perm_nodes = make_perm_nodes_a(a_comp_base + u)
@@ -3566,7 +3564,12 @@ def gemm(
                                 lr_nodes_b = make_lr_nodes_b(0, u, lw_buf_idx)
 
                             if not config.trans_a:
-                                gl_a_insts = list(gl_a_nn_step_gen(a_load_base + u, u))
+                                if u == 0:
+                                    gl_a_insts = list(gl_a_nn_step_gen(a_load_base + 0, 0)) + list(gl_a_nn_step_gen(a_load_base + 1, 1))
+                                elif u == 1:
+                                    gl_a_insts = list(gl_a_nn_step_gen(a_load_base + 2, 2)) + list(gl_a_nn_step_gen(a_load_base + 3, 3))
+                                else:
+                                    gl_a_insts = []
                             else:
                                 if u == 0:
                                     target_buf = a_load_base + 0
@@ -3618,7 +3621,7 @@ def gemm(
                                     for inst in lw_b_and_reload_gen(0)
                                 ]
                                 if not config.trans_a:
-                                    vmcnt_wait_val = 2 * len(list(gl_a_nn_step_gen(a_load_base, 0))) if iter_k == 0 else None
+                                    vmcnt_wait_val = 16 if iter_k == 0 else None
                                 else:
                                     vmcnt_wait_val = config.wave_tiling[0]
                             elif u == 0 and iter_k > 0:
