@@ -2091,6 +2091,33 @@ def gemm(
                     )
                     yield make_lw_b_and_reload_write(row, vdata, j, i, num_dwords_b)
 
+        def lw_b_write_nodes_gen(g_buf_idx: int = 0):
+            for j, col in enumerate(vgprs.lw_addr_b):
+                for i, row in enumerate(col):
+                    vdata = (
+                        VgprRange(
+                            vgprs.gl_data_b[g_buf_idx][j][i],
+                            config.num_bytes_per_buffer_load[1] // 4,
+                        )
+                        if config.num_bytes_per_buffer_load[1] > 4
+                        else Vgpr(vgprs.gl_data_b[g_buf_idx][j][i])
+                    )
+                    yield make_lw_b_write(row, vdata), row, vdata
+
+        def reload_b_nodes_gen(g_buf_idx: int = 0):
+            for j, col in enumerate(vgprs.lw_addr_b):
+                for i, row in enumerate(col):
+                    num_dwords_b = config.num_bytes_per_buffer_load[1] // 4
+                    vdata = (
+                        VgprRange(
+                            vgprs.gl_data_b[g_buf_idx][j][i],
+                            num_dwords_b,
+                        )
+                        if num_dwords_b > 1
+                        else Vgpr(vgprs.gl_data_b[g_buf_idx][j][i])
+                    )
+                    yield make_gl_b_load(vdata, j, i, num_dwords_b), vdata
+
         def lw_a(g_buf_idx: int = 0):
             for inst in lw_a_gen(g_buf_idx):
                 inst()
@@ -3615,18 +3642,31 @@ def gemm(
                             ]
 
                             lw_nodes = []
+                            reload_nodes = []
                             vmcnt_wait_val = None
                             if u == 2:
                                 lw_nodes = [
                                     InstructionNode(
                                         inst_type=InstType.LDS_WRITE,
-                                        emit_fn=inst,
+                                        emit_fn=inst_fn,
                                         latency=20,
+                                        use_regs=[Vgpr(row), vdata],
                                         consumed_tokens=[BufferToken(BufferTokenType.VMEM_VGPR, slot_id=0, version=u)],
                                         produced_tokens=[BufferToken(BufferTokenType.LDS_PARTITION, slot_id=0, version=u)],
-                                        desc=f"lw_b_reload_u{u}",
+                                        desc=f"lw_b_u{u}",
                                     )
-                                    for inst in lw_b_and_reload_gen(0)
+                                    for inst_fn, row, vdata in lw_b_write_nodes_gen(0)
+                                ]
+                                reload_nodes = [
+                                    InstructionNode(
+                                        inst_type=InstType.VMEM_LOAD,
+                                        emit_fn=inst_fn,
+                                        latency=300,
+                                        def_regs=[vdata],
+                                        produced_tokens=[BufferToken(BufferTokenType.VMEM_VGPR, slot_id=0, version=u)],
+                                        desc=f"reload_b_u{u}",
+                                    )
+                                    for inst_fn, vdata in reload_b_nodes_gen(0)
                                 ]
                                 if not config.trans_a:
                                     vmcnt_wait_val = 16 if iter_k == 0 else None
@@ -3647,6 +3687,7 @@ def gemm(
                                 mfma_nodes=mfma_nodes,
                                 gl_nodes=gl_nodes,
                                 lw_nodes=lw_nodes,
+                                reload_nodes=reload_nodes,
                                 vmcnt_wait=vmcnt_wait_val,
                                 col_premise_reads=col_premise_reads_b,
                                 col_premise_reads_a=col_premise_reads_a,
@@ -3721,18 +3762,31 @@ def gemm(
                                     for inst in gl_insts_per_iter[gl_buf_idx][u]
                                 ]
                                 lw_nodes = []
+                                reload_nodes = []
                                 vmcnt_wait_val = None
                                 if getattr(config, "direct_to_vgpr_a", False) and u == 2:
                                     lw_nodes = [
                                         InstructionNode(
                                             inst_type=InstType.LDS_WRITE,
-                                            emit_fn=inst,
+                                            emit_fn=inst_fn,
                                             latency=20,
+                                            use_regs=[Vgpr(row), vdata],
                                             consumed_tokens=[BufferToken(BufferTokenType.VMEM_VGPR, slot_id=0, version=u)],
                                             produced_tokens=[BufferToken(BufferTokenType.LDS_PARTITION, slot_id=0, version=u)],
-                                            desc=f"lw_b_reload_u{u}",
+                                            desc=f"lw_b_u{u}",
                                         )
-                                        for inst in lw_b_and_reload_gen(0)
+                                        for inst_fn, row, vdata in lw_b_write_nodes_gen(0)
+                                    ]
+                                    reload_nodes = [
+                                        InstructionNode(
+                                            inst_type=InstType.VMEM_LOAD,
+                                            emit_fn=inst_fn,
+                                            latency=300,
+                                            def_regs=[vdata],
+                                            produced_tokens=[BufferToken(BufferTokenType.VMEM_VGPR, slot_id=0, version=u)],
+                                            desc=f"reload_b_u{u}",
+                                        )
+                                        for inst_fn, vdata in reload_b_nodes_gen(0)
                                     ]
                                     vmcnt_wait_val = len(list(gl_a_pair_gen(0)))
 
@@ -3744,6 +3798,7 @@ def gemm(
                                     mfma_nodes=mfma_nodes,
                                     gl_nodes=gl_nodes,
                                     lw_nodes=lw_nodes,
+                                    reload_nodes=reload_nodes,
                                     vmcnt_wait=vmcnt_wait_val,
                                     col_premise_reads=col_premise_reads_b,
                                     col_premise_reads_a=col_premise_reads_a,

@@ -3,16 +3,16 @@ set -e
 
 # ==============================================================================
 # Fastest TN HGEMM Benchmark Runner (MI300X / GFX942)
-# Kernel: hgemm_tn_256x224x64_wt4x14_dtva_sgl_p16
-# Expected Peak Performance: ~500-510 TFLOPS at 8192x8192x8192
+# Kernel: hgemm_tn_256x224x64_wt4x14_dtva_sgl_p16 (Decoupled ds->buf / 521+ TFLOPS)
+# Expected Peak Performance: ~520-525 TFLOPS at 8192x8192x8192
 # ==============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
 KERNEL_NAME="hgemm_tn_256x224x64_wt4x14_dtva_sgl_p16"
-CO_FILE="out_dtva_v13/mi300_dtva_v4_gfx942.co"
-TOML_FILE="out_dtva_v13/mi300_dtva_v4_gfx942.toml"
+CO_FILE="out_dtva_v14/mi300_dtva_v4_gfx942.co"
+TOML_FILE="out_dtva_v14/mi300_dtva_v4_gfx942.toml"
 BUILD_BIN="build/GeneratorRunner"
 
 # Arguments:

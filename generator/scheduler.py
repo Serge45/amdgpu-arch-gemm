@@ -494,6 +494,7 @@ class ModuloPipelineScheduler:
         col_premise_reads_a: Optional[List[InstructionNode]] = None,
         vmcnt_wait: Optional[int] = None,
         perm_nodes_a: Optional[List[InstructionNode]] = None,
+        reload_nodes: Optional[List[InstructionNode]] = None,
     ):
         """
         Schedules a single unrolled K-step using the configured SchedulingPolicy.
@@ -502,6 +503,7 @@ class ModuloPipelineScheduler:
         """
         gl_nodes = gl_nodes or []
         lw_nodes = lw_nodes or []
+        reload_nodes = reload_nodes or []
         col_premise_reads = col_premise_reads or []
         col_premise_reads_a = col_premise_reads_a or []
         perm_nodes_a = perm_nodes_a or []
@@ -525,12 +527,13 @@ class ModuloPipelineScheduler:
             lr_b_iter = iter(lr_nodes_b)
             gl_iter = iter(gl_nodes)
             lw_iter = iter(lw_nodes)
+            reload_iter = iter(reload_nodes)
 
             from itertools import zip_longest
-            for mfma_node, lr_a_node, lr_b_node, gl_node, lw_node in zip_longest(
-                mfma_iter, lr_a_iter, lr_b_iter, gl_iter, lw_iter
+            for mfma_node, lr_a_node, lr_b_node, gl_node, lw_node, reload_node in zip_longest(
+                mfma_iter, lr_a_iter, lr_b_iter, gl_iter, lw_iter, reload_iter
             ):
-                for node in (lr_a_node, lr_b_node, gl_node, lw_node):
+                for node in (lr_a_node, lr_b_node, gl_node, lw_node, reload_node):
                     if node:
                         tracker.check_and_emit_wait_for_uses(ctx, node)
                         node.emit(ctx)
@@ -543,7 +546,7 @@ class ModuloPipelineScheduler:
         elif self.policy == SchedulingPolicy.INTERLEAVED:
             # Latency-hiding interleaved schedule:
             # 1. Issue all independent memory loads early (LDS reads, VMEM loads)
-            for node in lr_nodes_a + lr_nodes_b + gl_nodes:
+            for node in lr_nodes_a + lr_nodes_b + gl_nodes + reload_nodes:
                 tracker.check_and_emit_wait_for_uses(ctx, node)
                 node.emit(ctx)
                 tracker.record_issue(node)
@@ -567,7 +570,7 @@ class ModuloPipelineScheduler:
 
         elif self.policy == SchedulingPolicy.DAG_PIPELINE:
             # Dependency DAG + critical path priority list scheduling
-            all_nodes: List[InstructionNode] = lr_nodes_a + lr_nodes_b + gl_nodes + mfma_nodes + lw_nodes
+            all_nodes: List[InstructionNode] = lr_nodes_a + lr_nodes_b + gl_nodes + mfma_nodes + lw_nodes + reload_nodes
             if not all_nodes:
                 return
 
@@ -646,10 +649,27 @@ class ModuloPipelineScheduler:
             # well before the end-of-step s_waitcnt lgkmcnt(0) and s_barrier!
             col_lw: List[List[InstructionNode]] = [[] for _ in range(num_cols)]
             start_lw_col = 0
-            num_lw_cols = max(1, num_cols // 2) if (num_cols >= 4 and lw_nodes) else 1
+            num_lw_cols = max(1, num_cols // 2) if (num_cols >= 4 and lw_nodes) else num_cols
             for idx, lw in enumerate(lw_nodes):
                 target_col = idx % num_lw_cols
                 col_lw[target_col].append(lw)
+
+            # Distribute reload VMEM loads smoothly across columns to decouple from ds_write and prevent TA FIFO saturation
+            col_reload: List[List[InstructionNode]] = [[] for _ in range(num_cols)]
+            if reload_nodes:
+                n_reload = len(reload_nodes)
+                if num_cols >= num_lw_cols + n_reload:
+                    for idx, rn in enumerate(reload_nodes):
+                        target_col = num_lw_cols + idx
+                        col_reload[target_col].append(rn)
+                elif num_cols > num_lw_cols:
+                    for idx, rn in enumerate(reload_nodes):
+                        target_col = num_lw_cols + (idx % (num_cols - num_lw_cols))
+                        col_reload[target_col].append(rn)
+                else:
+                    for idx, rn in enumerate(reload_nodes):
+                        target_col = idx % num_cols
+                        col_reload[target_col].append(rn)
 
             # Issue column by column with fine-grained intra-column interleaving:
             for c in range(num_cols):
@@ -671,6 +691,11 @@ class ModuloPipelineScheduler:
                     ops_per_mfma_pre = [[] for _ in range(num_mfmas)]
                     for idx, op in enumerate(mem_ops_pre):
                         ops_per_mfma_pre[idx % num_mfmas].append(op)
+
+                    if col_reload[c]:
+                        mid_slot = max(1, num_mfmas // 2)
+                        for rn in col_reload[c]:
+                            ops_per_mfma_pre[mid_slot].append(rn)
 
                     if c == 0 and perm_nodes_a:
                         for p, p_node in enumerate(perm_nodes_a):
@@ -694,7 +719,7 @@ class ModuloPipelineScheduler:
                             op.emit(ctx)
                             tracker.record_issue(op)
                 else:
-                    for node in mem_ops_pre + mem_ops_post:
+                    for node in mem_ops_pre + col_reload[c] + mem_ops_post:
                         tracker.check_and_emit_wait_for_uses(ctx, node)
                         node.emit(ctx)
                         tracker.record_issue(node)
@@ -712,7 +737,7 @@ class ModuloPipelineScheduler:
 
         elif self.policy == SchedulingPolicy.EARLY_ISSUE:
             # Issue all memory loads early to maximize flight cycles
-            for node in lr_nodes_a + lr_nodes_b + gl_nodes:
+            for node in lr_nodes_a + lr_nodes_b + gl_nodes + reload_nodes:
                 tracker.check_and_emit_wait_for_uses(ctx, node)
                 node.emit(ctx)
                 tracker.record_issue(node)
