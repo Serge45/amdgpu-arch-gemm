@@ -674,7 +674,7 @@ class ModuloPipelineScheduler:
 
                     if c == 0 and perm_nodes_a:
                         for p, p_node in enumerate(perm_nodes_a):
-                            mfma_idx = min(p, num_mfmas - 1)
+                            mfma_idx = min(2 * p, num_mfmas - 1)
                             ops_per_mfma_pre[mfma_idx].insert(0, p_node)
 
                     ops_per_mfma_post = [[] for _ in range(num_mfmas)]

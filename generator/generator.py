@@ -4272,7 +4272,7 @@ def gemm(
                             Vgpr(vgprs.valu_acc[j][i] + r),
                         )
 
-                    use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"])
+                    use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"]) and agprs.num_reg_contiguous == 4
                     for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
                         context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
                             VgprRange(vgprs.valu_acc[j][i]+l, agprs.num_reg_contiguous),
@@ -4419,7 +4419,7 @@ def gemm(
                             Vgpr(vgprs.valu_acc[j][i] + r),
                         )
 
-                    use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"])
+                    use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"]) and agprs.num_reg_contiguous == 4
                     for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
                         context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
                             VgprRange(vgprs.valu_acc[j][i]+l, agprs.num_reg_contiguous),
