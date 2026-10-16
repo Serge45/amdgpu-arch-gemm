@@ -2313,7 +2313,7 @@ def gemm(
                 dst_even = vgprs.v_perm_a[0][2 * p]
                 dst_odd = vgprs.v_perm_a[0][2 * p + 1]
 
-                def emit_even(ctx=None, p=p, dst_even=dst_even, reg_0=reg_0, reg_1=reg_1, reg_2=reg_2, reg_3=reg_3):
+                def emit_pair(ctx=None, p=p, dst_even=dst_even, dst_odd=dst_odd, reg_0=reg_0, reg_1=reg_1, reg_2=reg_2, reg_3=reg_3):
                     # Even MFMA row (2*p): s_perm_lo (0x05040100)
                     context.v_perm_b32(
                         Vgpr(dst_even + 0),
@@ -2327,8 +2327,6 @@ def gemm(
                         Vgpr(reg_2 + p),
                         Sgpr(sgprs.s_perm_lo),
                     )
-
-                def emit_odd(ctx=None, p=p, dst_odd=dst_odd, reg_0=reg_0, reg_1=reg_1, reg_2=reg_2, reg_3=reg_3):
                     # Odd MFMA row (2*p + 1): s_perm_hi (0x07060302)
                     context.v_perm_b32(
                         Vgpr(dst_odd + 0),
@@ -2346,21 +2344,11 @@ def gemm(
                 nodes.append(
                     InstructionNode(
                         inst_type=InstType.VALU,
-                        emit_fn=emit_even,
-                        latency=2,
-                        def_regs=[VgprRange(dst_even, 2)],
+                        emit_fn=emit_pair,
+                        latency=4,
+                        def_regs=[VgprRange(dst_even, 2), VgprRange(dst_odd, 2)],
                         use_regs=[Vgpr(reg_0 + p), Vgpr(reg_1 + p), Vgpr(reg_2 + p), Vgpr(reg_3 + p)],
-                        desc=f"perm_a_row_{2 * p}",
-                    )
-                )
-                nodes.append(
-                    InstructionNode(
-                        inst_type=InstType.VALU,
-                        emit_fn=emit_odd,
-                        latency=2,
-                        def_regs=[VgprRange(dst_odd, 2)],
-                        use_regs=[Vgpr(reg_0 + p), Vgpr(reg_1 + p), Vgpr(reg_2 + p), Vgpr(reg_3 + p)],
-                        desc=f"perm_a_row_{2 * p + 1}",
+                        desc=f"perm_a_pair_{p}",
                     )
                 )
             return nodes
