@@ -350,10 +350,12 @@ class GpuContext:
         srd: SgprRange,
         soffset: Sgpr | int,
         const_offset: int,
+        nt: bool = False,
     ):
+        nt_str = " nt" if nt else ""
         self.instructions.append(
             [
-                lambda: f"buffer_store_dword {str(data)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}",
+                lambda: f"buffer_store_dword {str(data)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}{nt_str}",
                 data,
                 voffset,
                 srd,
@@ -370,10 +372,12 @@ class GpuContext:
         srd: SgprRange,
         soffset: Sgpr | int,
         const_offset: int,
+        nt: bool = False,
     ):
+        nt_str = " nt" if nt else ""
         self.instructions.append(
             [
-                lambda: f"buffer_store_dwordx2 {str(data)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}",
+                lambda: f"buffer_store_dwordx2 {str(data)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}{nt_str}",
                 data,
                 voffset,
                 srd,
@@ -390,10 +394,12 @@ class GpuContext:
         srd: SgprRange,
         soffset: Sgpr | int,
         const_offset: int,
+        nt: bool = False,
     ):
+        nt_str = " nt" if nt else ""
         self.instructions.append(
             [
-                lambda: f"buffer_store_dwordx4 {str(data)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}",
+                lambda: f"buffer_store_dwordx4 {str(data)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}{nt_str}",
                 data,
                 voffset,
                 srd,
@@ -402,13 +408,13 @@ class GpuContext:
             ]
         )
 
-    def buffer_store_inst(self, num_dwords: int):
+    def buffer_store_inst(self, num_dwords: int, nt: bool = False):
         if num_dwords == 1:
-            return self.buffer_store_dword
+            return lambda *args, **kwargs: self.buffer_store_dword(*args, **kwargs, nt=nt)
         elif num_dwords == 2:
-            return self.buffer_store_dwordx2
+            return lambda *args, **kwargs: self.buffer_store_dwordx2(*args, **kwargs, nt=nt)
         elif num_dwords == 4:
-            return self.buffer_store_dwordx4
+            return lambda *args, **kwargs: self.buffer_store_dwordx4(*args, **kwargs, nt=nt)
 
     @count_gprs
     def ds_write_b32(self, dst: Vgpr, vdata: Vgpr, const_offset: int):
@@ -2307,7 +2313,7 @@ def gemm(
                 dst_even = vgprs.v_perm_a[0][2 * p]
                 dst_odd = vgprs.v_perm_a[0][2 * p + 1]
 
-                def emit_pair(ctx=None, p=p, dst_even=dst_even, dst_odd=dst_odd, reg_0=reg_0, reg_1=reg_1, reg_2=reg_2, reg_3=reg_3):
+                def emit_even(ctx=None, p=p, dst_even=dst_even, reg_0=reg_0, reg_1=reg_1, reg_2=reg_2, reg_3=reg_3):
                     # Even MFMA row (2*p): s_perm_lo (0x05040100)
                     context.v_perm_b32(
                         Vgpr(dst_even + 0),
@@ -2321,6 +2327,8 @@ def gemm(
                         Vgpr(reg_2 + p),
                         Sgpr(sgprs.s_perm_lo),
                     )
+
+                def emit_odd(ctx=None, p=p, dst_odd=dst_odd, reg_0=reg_0, reg_1=reg_1, reg_2=reg_2, reg_3=reg_3):
                     # Odd MFMA row (2*p + 1): s_perm_hi (0x07060302)
                     context.v_perm_b32(
                         Vgpr(dst_odd + 0),
@@ -2338,9 +2346,21 @@ def gemm(
                 nodes.append(
                     InstructionNode(
                         inst_type=InstType.VALU,
-                        emit_fn=emit_pair,
-                        latency=4,
-                        desc=f"perm_a_pair_{p}",
+                        emit_fn=emit_even,
+                        latency=2,
+                        def_regs=[VgprRange(dst_even, 2)],
+                        use_regs=[Vgpr(reg_0 + p), Vgpr(reg_1 + p), Vgpr(reg_2 + p), Vgpr(reg_3 + p)],
+                        desc=f"perm_a_row_{2 * p}",
+                    )
+                )
+                nodes.append(
+                    InstructionNode(
+                        inst_type=InstType.VALU,
+                        emit_fn=emit_odd,
+                        latency=2,
+                        def_regs=[VgprRange(dst_odd, 2)],
+                        use_regs=[Vgpr(reg_0 + p), Vgpr(reg_1 + p), Vgpr(reg_2 + p), Vgpr(reg_3 + p)],
+                        desc=f"perm_a_row_{2 * p + 1}",
                     )
                 )
             return nodes
@@ -4264,8 +4284,9 @@ def gemm(
                             Vgpr(vgprs.valu_acc[j][i] + r),
                         )
 
+                    use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"])
                     for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
-                        context.buffer_store_inst(agprs.num_reg_contiguous)(
+                        context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
                             VgprRange(vgprs.valu_acc[j][i]+l, agprs.num_reg_contiguous),
                             Vgpr(vgprs.gl_offset_d[j][i]),
                             SgprRange(sgprs.srd_d, 4),
@@ -4410,8 +4431,9 @@ def gemm(
                             Vgpr(vgprs.valu_acc[j][i] + r),
                         )
 
+                    use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"])
                     for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
-                        context.buffer_store_inst(agprs.num_reg_contiguous)(
+                        context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
                             VgprRange(vgprs.valu_acc[j][i]+l, agprs.num_reg_contiguous),
                             Vgpr(vgprs.gl_offset_d[j][i]),
                             SgprRange(sgprs.srd_d, 4),
