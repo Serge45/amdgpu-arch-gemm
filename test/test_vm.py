@@ -1068,3 +1068,26 @@ def test_run_sgemm_16x16x4_triple_buffered():
     
     assert np.allclose(d_from_accvgpr, d_slice, 1e-5)
     assert np.allclose(d_slice, ref_slice, 1e-5)
+
+
+def test_v_perm_b32():
+    context = GpuContext()
+    vm = GcnVirtualMachine(104, 256, 64)
+
+    # v0 = 0x03020100 (src1, bytes 0..3)
+    # v1 = 0x07060504 (src0, bytes 4..7)
+    context.v_mov_b32(Vgpr(0), 0x03020100)
+    context.v_mov_b32(Vgpr(1), 0x07060504)
+    # s0 = 0x05040100 -> selects bytes [0, 1] of src1, and [0, 1] of src0 (bytes 4, 5)
+    context.s_mov_b32(Sgpr(0), 0x05040100)
+    # s1 = 0x07060302 -> selects bytes [2, 3] of src1, and [2, 3] of src0 (bytes 6, 7)
+    context.s_mov_b32(Sgpr(1), 0x07060302)
+
+    context.v_perm_b32(Vgpr(2), Vgpr(1), Vgpr(0), Sgpr(0))
+    context.v_perm_b32(Vgpr(3), Vgpr(1), Vgpr(0), Sgpr(1))
+
+    vm.run(context)
+
+    for i in range(64):
+        assert vm.v[2][i] == 0x05040100
+        assert vm.v[3][i] == 0x07060302

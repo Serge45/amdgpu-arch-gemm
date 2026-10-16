@@ -244,7 +244,7 @@ hipError_t launchASMKernel(hipFunction_t func, AsmLaunchArgs &launchArgs) {
     };
     const auto gridDim0 = (wgmXcc > 1) ? (numWorkgroups0 * numWorkgroups1 * numWorkitems) : (numWorkgroups0 * numWorkitems);
     const auto gridDim1 = (wgmXcc > 1) ? 1 : numWorkgroups1;
-    return hipExtModuleLaunchKernel(func, gridDim0, gridDim1, 1, numWorkitems, 1, 1, ldsUsageBytes, nullptr, nullptr, args);
+    return hipExtModuleLaunchKernel(func, gridDim0, gridDim1, 1, numWorkitems, 1, 1, 0, nullptr, nullptr, args);
 }
 
 hipError_t launchASMKernel(hipFunction_t func, AsmKernelConfig &config, const void *a, const void *b, const void *c, void *d, float alpha, float beta, uint32_t m, uint32_t n, uint32_t k) {
@@ -314,10 +314,27 @@ int main(int argc, char **argv) {
     void *gpuB{};
     float *gpuC{};
     float *gpuD{};
-    err = hipMalloc(&gpuA, m * k * sizeof(float));
-    err = hipMalloc(&gpuB, n * k * sizeof(float));
-    err = hipMalloc(&gpuC, m * n * sizeof(float));
-    err = hipMalloc(&gpuD, m * n * sizeof(float));
+    size_t max_mt0 = 512, max_mt1 = 256;
+    for (const auto &[kName, cfg] : allConfigs) {
+        max_mt0 = std::max(max_mt0, (size_t)(std::get<0>(cfg.mfma) * std::get<0>(cfg.waveGroup) * std::get<0>(cfg.waveTiling)));
+        max_mt1 = std::max(max_mt1, (size_t)(std::get<1>(cfg.mfma) * std::get<1>(cfg.waveGroup) * std::get<1>(cfg.waveTiling)));
+    }
+    size_t padded_m = ((m + max_mt0 - 1) / max_mt0) * max_mt0;
+    size_t padded_n = ((n + max_mt1 - 1) / max_mt1) * max_mt1;
+    size_t padded_k = ((k + 63) / 64) * 64;
+    size_t allocBytesA = padded_m * padded_k * sizeof(float);
+    size_t allocBytesB = padded_n * padded_k * sizeof(float);
+    size_t allocBytesC = padded_m * padded_n * sizeof(float);
+    size_t allocBytesD = padded_m * padded_n * sizeof(float);
+
+    err = hipMalloc(&gpuA, allocBytesA);
+    err = hipMalloc(&gpuB, allocBytesB);
+    err = hipMalloc(&gpuC, allocBytesC);
+    err = hipMalloc(&gpuD, allocBytesD);
+    (void)hipMemset(gpuA, 0, allocBytesA);
+    (void)hipMemset(gpuB, 0, allocBytesB);
+    (void)hipMemset(gpuC, 0, allocBytesC);
+    (void)hipMemset(gpuD, 0, allocBytesD);
     if (hasFp16) {
         err = hipMemcpyHtoD(gpuA, cpuA_half.data(), m * k * sizeof(__half));
         err = hipMemcpyHtoD(gpuB, cpuB_half.data(), n * k * sizeof(__half));
@@ -377,7 +394,7 @@ int main(int argc, char **argv) {
                 }
             }
 
-            (void)hipMemset(gpuD, 0, sizeof(float) * m * n);
+            (void)hipMemset(gpuD, 0, allocBytesD);
             if (cfg.aType == 1) {
                 (void)hipMemcpyHtoD(gpuA, cpuA_half.data(), m * k * sizeof(__half));
                 (void)hipMemcpyHtoD(gpuB, cpuB_half.data(), n * k * sizeof(__half));

@@ -808,6 +808,24 @@ class GpuContext:
         )
 
     @count_gprs
+    def v_perm_b32(
+        self,
+        dst: Vgpr,
+        src0: Vgpr | int,
+        src1: Vgpr | int,
+        src2: Sgpr | Vgpr | int,
+    ):
+        self.instructions.append(
+            [
+                lambda: f"v_perm_b32 {str(dst)}, {str(src0)}, {str(src1)}, {str(src2)}",
+                dst,
+                src0,
+                src1,
+                src2,
+            ]
+        )
+
+    @count_gprs
     def v_mov_b64(self, dst: VgprRange, src: VgprRange | int | float):
         self.instructions.append(
             [lambda: f"v_mov_b64 {str(dst)}, {str(src)}", dst, src]
@@ -1456,6 +1474,8 @@ def gemm(
         stride_a_1_bytes: int
         gl_offset_a_base: int
         gl_offset_b_base: int
+        s_perm_lo: int
+        s_perm_hi: int
         end: int
 
     @dataclass
@@ -1482,6 +1502,7 @@ def gemm(
         w_row: int
         w_col: int
         wt_id: int
+        v_perm_a: Optional[List[List[int]]] = None
 
     @dataclass
     class AgprAlloc:
@@ -1529,7 +1550,9 @@ def gemm(
             stride_a_1_bytes=end_arg + 1,
             gl_offset_a_base=end_arg + 2,
             gl_offset_b_base=end_arg + 3,
-            end=end_arg + 4,
+            s_perm_lo=end_arg + 4,
+            s_perm_hi=end_arg + 5,
+            end=end_arg + 6,
         )
 
     def vgpr_alloc(opt: GemmOptimizations):
@@ -1603,7 +1626,8 @@ def gemm(
         num_gl_buffers = max(2, config.vmem_stage + 1)
         if getattr(config, "direct_to_vgpr_a", False):
             gl_data_a = [[] for _ in range(num_gl_buffers)]
-            gl_voffset_a = gl_read_data(config.wave_tiling[0], 1, 1)
+            num_gl_offsets_a = 16 if not config.trans_a else config.wave_tiling[0]
+            gl_voffset_a = gl_read_data(num_gl_offsets_a, 1, 1)
             lw_voffset_a = []
             lr_addr_a = []
         else:
@@ -1643,18 +1667,37 @@ def gemm(
 
         # print("ds read addr")
         # print(lr_addr_a)
-        # print(lr_addr_b)
-        valu_num_vgpr_a = 4 if getattr(config, "direct_to_vgpr_a", False) else (config.num_bytes_per_ds_read[0] // 4)
         valu_num_vgpr_b = config.num_bytes_per_ds_read[1] // 4
-
-        num_valu_a_buffers = 4 if getattr(config, "direct_to_vgpr_a", False) else (opt.plr + 1)
-        valu_a = []
-        for _ in range(num_valu_a_buffers):
-            if valu_num_vgpr_a >= 4:
+        v_perm_a = None
+        if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+            valu_num_vgpr_a = max(1, config.wave_tiling[0] // 2)
+            num_valu_a_buffers = 8
+            valu_a = []
+            for _ in range(num_valu_a_buffers):
+                if valu_num_vgpr_a >= 4:
+                    vgpr_counter = (vgpr_counter + 3) // 4 * 4
+                elif valu_num_vgpr_a > 1:
+                    vgpr_counter = (vgpr_counter + 1) // 2 * 2
+                valu_a.append(gl_read_data(4, 1, valu_num_vgpr_a))
+            # Allocate v_perm_a for MFMAs along M
+            v_perm_a = gl_read_data(config.wave_tiling[0], 1, 2)
+        elif getattr(config, "direct_to_vgpr_a", False):
+            valu_num_vgpr_a = 4
+            num_valu_a_buffers = 4
+            valu_a = []
+            for _ in range(num_valu_a_buffers):
                 vgpr_counter = (vgpr_counter + 3) // 4 * 4
-            elif valu_num_vgpr_a > 1:
-                vgpr_counter = (vgpr_counter + 1) // 2 * 2
-            valu_a.append(gl_read_data(config.wave_tiling[0], 1, valu_num_vgpr_a))
+                valu_a.append(gl_read_data(config.wave_tiling[0], 1, valu_num_vgpr_a))
+        else:
+            valu_num_vgpr_a = config.num_bytes_per_ds_read[0] // 4
+            num_valu_a_buffers = opt.plr + 1
+            valu_a = []
+            for _ in range(num_valu_a_buffers):
+                if valu_num_vgpr_a >= 4:
+                    vgpr_counter = (vgpr_counter + 3) // 4 * 4
+                elif valu_num_vgpr_a > 1:
+                    vgpr_counter = (vgpr_counter + 1) // 2 * 2
+                valu_a.append(gl_read_data(config.wave_tiling[0], 1, valu_num_vgpr_a))
 
         num_valu_b_buffers = 2 if config.vector_ds_read else (opt.plr + 1)
         valu_b = []
@@ -1714,11 +1757,15 @@ def gemm(
             w_row=w_row,
             w_col=w_col,
             wt_id=wt_id,
+            v_perm_a=v_perm_a,
         )
 
     def agpr_alloc():
         num_reg_per_thread = config.mfma[0] * config.mfma[1] // config.wavefront_size
-        num_reg_contiguous = min(4, num_reg_per_thread)
+        if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+            num_reg_contiguous = 1
+        else:
+            num_reg_contiguous = min(4, num_reg_per_thread)
         agprs = AgprAlloc(num_reg_per_thread, num_reg_contiguous, [])
 
         for j in range(config.wave_tiling[1]):
@@ -1806,7 +1853,8 @@ def gemm(
         #     context.s_div_u32(s2, s3, s0, s1)
 
         wgm_xcc = getattr(opt, "wgm_xcc", getattr(config, "wgm_xcc", 1))
-        if wgm_xcc > 1 or opt.wgm > 1:
+        target_wgm = opt.wgm if opt.wgm > 1 else (wgm_xcc if wgm_xcc > 1 else 1)
+        if target_wgm > 1 or wgm_xcc > 1:
             context.label(lbl("wgm_remap_beg"))
             num_workgroups_x = sgprs.kern_args + 17
             num_workgroups_y = sgprs.kern_args + 18
@@ -1816,68 +1864,41 @@ def gemm(
                 context.s_mul_i32(s_1d, Sgpr(sgprs.wg_id_y), Sgpr(num_workgroups_x))
                 context.s_add_i32(s_1d, s_1d, Sgpr(sgprs.wg_id_x))
 
-                # Step 1: WGMXCC remapping across XCCs
-                if wgm_xcc > 1:
-                    assert (wgm_xcc & (wgm_xcc - 1)) == 0, f"WGM_XCC must be a power of 2, got {wgm_xcc}"
-                    log_xcc = int(math.log2(wgm_xcc))
-                    # Total workgroups: s_w = num_workgroups_x * num_workgroups_y
-                    context.s_mul_i32(s_w, Sgpr(num_workgroups_x), Sgpr(num_workgroups_y))
-                    # W_stride = s_w >> log_xcc
-                    context.s_lshr_b32(stmp, s_w, log_xcc)
-                    # W_aligned = W_stride << log_xcc
-                    context.s_lshl_b32(s_q, stmp, log_xcc)
-                    # if s_1d >= W_aligned, skip WGMXCC (tail workgroups)
-                    context.s_cmp_ge_u32(s_1d, s_q)
-                    context.s_cbranch_scc1(lbl("skip_wgmxcc"))
-                    # s_q = s_1d >> log_xcc
-                    context.s_lshr_b32(s_q, s_1d, log_xcc)
-                    # s_rem = (s_1d & (wgm_xcc - 1)) * W_stride
-                    context.s_and_b32(s_rem, s_1d, wgm_xcc - 1)
-                    context.s_mul_i32(s_rem, s_rem, stmp)
-                    # s_1d = s_q + s_rem
-                    context.s_add_i32(s_1d, s_q, s_rem)
-                    context.label(lbl("skip_wgmxcc"))
+                assert (target_wgm & (target_wgm - 1)) == 0, f"WGM must be a power of 2, got {target_wgm}"
+                # Dynamically clamp wgm_eff <= num_workgroups_x to prevent out-of-bounds mapping
+                context.s_mov_b32(s_wgm_eff, target_wgm)
+                context.s_mov_b32(s_log_wgm, int(math.log2(target_wgm)))
 
-                # Step 2: WGM macro-tile mapping
-                if opt.wgm > 1:
-                    assert (opt.wgm & (opt.wgm - 1)) == 0, f"WGM must be a power of 2, got {opt.wgm}"
-                    # Dynamically clamp wgm_eff <= num_workgroups_x to prevent out-of-bounds mapping
-                    context.s_mov_b32(s_wgm_eff, opt.wgm)
-                    context.s_mov_b32(s_log_wgm, int(math.log2(opt.wgm)))
+                context.label(lbl("clamp_wgm_loop"))
+                context.s_cmp_le_u32(s_wgm_eff, Sgpr(num_workgroups_x))
+                context.s_cbranch_scc1(lbl("clamp_wgm_done"))
+                context.s_cmp_eq_u32(s_wgm_eff, 1)
+                context.s_cbranch_scc1(lbl("clamp_wgm_done"))
+                context.s_lshr_b32(s_wgm_eff, s_wgm_eff, 1)
+                context.s_sub_i32(s_log_wgm, s_log_wgm, 1)
+                context.s_branch(lbl("clamp_wgm_loop"))
+                context.label(lbl("clamp_wgm_done"))
 
-                    context.label(lbl("clamp_wgm_loop"))
-                    context.s_cmp_le_u32(s_wgm_eff, Sgpr(num_workgroups_x))
-                    context.s_cbranch_scc1(lbl("clamp_wgm_done"))
-                    context.s_cmp_eq_u32(s_wgm_eff, 1)
-                    context.s_cbranch_scc1(lbl("clamp_wgm_done"))
-                    context.s_lshr_b32(s_wgm_eff, s_wgm_eff, 1)
-                    context.s_sub_i32(s_log_wgm, s_log_wgm, 1)
-                    context.s_branch(lbl("clamp_wgm_loop"))
-                    context.label(lbl("clamp_wgm_done"))
+                # If clamped wgm_eff == 1, fallback to 2D decomposition
+                context.s_cmp_eq_u32(s_wgm_eff, 1)
+                context.s_cbranch_scc1(lbl("wgm_fallback_2d"))
 
-                    # If clamped wgm_eff == 1, fallback to 2D decomposition
-                    context.s_cmp_eq_u32(s_wgm_eff, 1)
-                    context.s_cbranch_scc1(lbl("wgm_fallback_2d"))
+                # Standard WGM macro-tile mapping:
+                # x_offset = s_1d & (wgm_eff - 1)
+                context.s_sub_i32(stmp, s_wgm_eff, 1)
+                context.s_and_b32(s_rem, s_1d, stmp)
+                # t = s_1d >> log_wgm
+                context.s_lshr_b32(s_q, s_1d, s_log_wgm)
+                # macro_x = t // num_workgroups_y (in s_macro_col)
+                # y_new = t % num_workgroups_y (in sgprs.wg_id_y)
+                context.s_div_u32(s_macro_col, Sgpr(sgprs.wg_id_y), s_q, Sgpr(num_workgroups_y), label_prefix=lbl("wgm_div_"))
+                # x_new = x_offset + (macro_x << log_wgm)
+                context.s_lshl_b32(stmp, s_macro_col, s_log_wgm)
+                context.s_add_i32(Sgpr(sgprs.wg_id_x), s_rem, stmp)
+                context.s_branch(lbl("wgm_remap_end"))
 
-                    # Standard WGM macro-tile mapping:
-                    # x_offset = s_1d & (wgm_eff - 1)
-                    context.s_sub_i32(stmp, s_wgm_eff, 1)
-                    context.s_and_b32(s_rem, s_1d, stmp)
-                    # t = s_1d >> log_wgm
-                    context.s_lshr_b32(s_q, s_1d, s_log_wgm)
-                    # macro_x = t // num_workgroups_y (in s_macro_col)
-                    # y_new = t % num_workgroups_y (in sgprs.wg_id_y)
-                    context.s_div_u32(s_macro_col, Sgpr(sgprs.wg_id_y), s_q, Sgpr(num_workgroups_y), label_prefix=lbl("wgm_div_"))
-                    # x_new = x_offset + (macro_x << log_wgm)
-                    context.s_lshl_b32(stmp, s_macro_col, s_log_wgm)
-                    context.s_add_i32(Sgpr(sgprs.wg_id_x), s_rem, stmp)
-                    context.s_branch(lbl("wgm_remap_end"))
-
-                    context.label(lbl("wgm_fallback_2d"))
-                    context.s_div_u32(Sgpr(sgprs.wg_id_y), Sgpr(sgprs.wg_id_x), s_1d, Sgpr(num_workgroups_x), label_prefix=lbl("wgm_fallback_div_"))
-                else:
-                    # wgm == 1, wgm_xcc > 1: decompose s_1d back to (wg_id_x, wg_id_y)
-                    context.s_div_u32(Sgpr(sgprs.wg_id_y), Sgpr(sgprs.wg_id_x), s_1d, Sgpr(num_workgroups_x), label_prefix=lbl("wg_dec_"))
+                context.label(lbl("wgm_fallback_2d"))
+                context.s_div_u32(Sgpr(sgprs.wg_id_y), Sgpr(sgprs.wg_id_x), s_1d, Sgpr(num_workgroups_x), label_prefix=lbl("wgm_fallback_div_"))
             context.label(lbl("wgm_remap_end"))
 
         context.comment("Setup Srd{A, B}")
@@ -1950,17 +1971,22 @@ def gemm(
             with alloc_tmp_sgpr(1) as tmp:
                 context.s_and_b32(tmp, Sgpr(sgprs.wg_id_x), opt.map_k_idx - 1)
                 context.s_mul_i32(Sgpr(sgprs.map_k_offset), tmp, config.depth_k)
-            if not config.trans_a:
-                context.s_lshl_b32(
-                    Sgpr(sgprs.stride_a_1_bytes),
-                    Sgpr(sgprs.stride_a_1),
-                    bpe_log_a,
-                )
-            else:
-                context.s_mov_b32(
-                    Sgpr(sgprs.stride_a_1_bytes),
-                    1 << bpe_log_a,
-                )
+
+        if not config.trans_a:
+            context.s_lshl_b32(
+                Sgpr(sgprs.stride_a_1_bytes),
+                Sgpr(sgprs.stride_a_1),
+                bpe_log_a,
+            )
+        else:
+            context.s_mov_b32(
+                Sgpr(sgprs.stride_a_1_bytes),
+                1 << bpe_log_a,
+            )
+
+        if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+            context.s_mov_b32(Sgpr(sgprs.s_perm_lo), 0x05040100)
+            context.s_mov_b32(Sgpr(sgprs.s_perm_hi), 0x07060302)
 
         if not config.trans_a:
             context.s_mul_i32(
@@ -2068,32 +2094,88 @@ def gemm(
                 inst()
         context.label(lbl("addr_calculations"))
         if getattr(config, "direct_to_vgpr_a", False):
-            context.comment("DTVA: gl_addr_a calculation")
-            context.v_lshrrev_b32(Vgpr(vgprs.t_row), 6, Vgpr(vgprs.t_id))       # w_id
-            context.v_and_b32(Vgpr(vgprs.t_col), 63, Vgpr(vgprs.t_id))          # wt_id
+            if not config.trans_a:
+                context.comment("DTVA NN: 100% coalesced gl_addr_a calculation")
+                context.v_lshrrev_b32(Vgpr(vgprs.t_row), 6, Vgpr(vgprs.t_id))       # w_id
+                context.v_and_b32(Vgpr(vgprs.t_col), 63, Vgpr(vgprs.t_id))          # wt_id
 
-            with alloc_tmp_vgpr(1) as v_k_base:
-                context.v_and_b32(v_k_base, 48, Vgpr(vgprs.t_col))              # wt_id & 48
-                context.v_lshrrev_b32(v_k_base, 1, v_k_base)                    # k_base = (wt_id // 16) * 8
+                with alloc_tmp_vgpr(1) as v_k_base:
+                    # t_grp = wt_id >> 4 (0..3)
+                    context.v_lshrrev_b32(v_k_base, 4, Vgpr(vgprs.t_col))
+                    # k_base = t_grp * 8 if config.vector_ds_read else t_grp * 4
+                    k_grp_shift = 3 if config.vector_ds_read else 2
+                    context.v_lshlrev_b32(v_k_base, k_grp_shift, v_k_base)
 
-                context.v_and_b32(Vgpr(vgprs.t_col), 15, Vgpr(vgprs.t_col))      # wt_id & 15
-                m_per_wave = config.wave_tiling[0] * config.mfma[0]
-                if (m_per_wave & (m_per_wave - 1)) == 0:
-                    context.v_lshlrev_b32(Vgpr(vgprs.t_row), int(math.log2(m_per_wave)), Vgpr(vgprs.t_row))
-                else:
-                    with alloc_tmp_sgpr(1) as stmp:
-                        context.s_mov_b32(stmp, m_per_wave)
-                        context.v_mul_lo_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
-                context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), Vgpr(vgprs.t_col)) # base m0
+                    # t_row = wt_id & 15 (0..15)
+                    context.v_and_b32(Vgpr(vgprs.t_col), 15, Vgpr(vgprs.t_col))
 
-                for i in range(config.wave_tiling[0]):
-                    dst_reg = Vgpr(vgprs.gl_offset_a[0][i])
-                    with alloc_tmp_sgpr(1) as stmp:
-                        context.s_mov_b32(stmp, 16 * i)
-                        context.v_add_u32(dst_reg, Vgpr(vgprs.t_row), stmp)
-                        context.v_mul_lo_u32(dst_reg, dst_reg, Sgpr(sgprs.stride_a_1))
-                        context.v_add_u32(dst_reg, dst_reg, v_k_base)
-                        context.v_lshlrev_b32(dst_reg, 1, dst_reg)
+                    # m_wave_stride = wave_tiling[0] * mfma[0] (e.g. 8 * 16 = 128)
+                    m_wave_stride = config.wave_tiling[0] * config.mfma[0]
+                    if (m_wave_stride & (m_wave_stride - 1)) == 0:
+                        context.v_lshlrev_b32(Vgpr(vgprs.t_row), int(math.log2(m_wave_stride)), Vgpr(vgprs.t_row))
+                    else:
+                        with alloc_tmp_sgpr(1) as stmp:
+                            context.s_mov_b32(stmp, m_wave_stride)
+                            context.v_mul_lo_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
+
+                    # row_base = w_id * m_wave_stride + t_row * wave_tiling[0]
+                    if (config.wave_tiling[0] & (config.wave_tiling[0] - 1)) == 0:
+                        context.v_lshlrev_b32(Vgpr(vgprs.t_col), int(math.log2(config.wave_tiling[0])), Vgpr(vgprs.t_col))
+                    else:
+                        with alloc_tmp_sgpr(1) as stmp:
+                            context.s_mov_b32(stmp, config.wave_tiling[0])
+                            context.v_mul_lo_u32(Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), stmp)
+
+                    context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), Vgpr(vgprs.t_col)) # v_row_base
+
+                    # v_base = (v_row_base + v_k_base * stride_a_1) * 2 bytes
+                    context.v_mul_lo_u32(v_k_base, v_k_base, Sgpr(sgprs.stride_a_1))
+                    context.v_add_u32(v_k_base, v_k_base, Vgpr(vgprs.t_row))
+                    context.v_lshlrev_b32(v_k_base, 1, v_k_base) # v_base in bytes
+
+                    # 16 column offsets:
+                    for i in range(16):
+                        dst_reg = Vgpr(vgprs.gl_offset_a[0][i])
+                        u = i // 4
+                        c = i % 4
+                        if config.vector_ds_read:
+                            k_const = 32 * (u // 2) + 4 * (u % 2) + c
+                        else:
+                            k_const = 16 * u + c
+                        if k_const == 0:
+                            context.v_mov_b32(dst_reg, v_k_base)
+                        else:
+                            with alloc_tmp_sgpr(1) as stmp:
+                                context.s_mov_b32(stmp, k_const)
+                                context.s_mul_i32(stmp, stmp, Sgpr(sgprs.stride_a_1_bytes))
+                                context.v_add_u32(dst_reg, v_k_base, stmp)
+            else:
+                context.comment("DTVA TN: gl_addr_a calculation")
+                context.v_lshrrev_b32(Vgpr(vgprs.t_row), 6, Vgpr(vgprs.t_id))       # w_id
+                context.v_and_b32(Vgpr(vgprs.t_col), 63, Vgpr(vgprs.t_id))          # wt_id
+
+                with alloc_tmp_vgpr(1) as v_k_base:
+                    context.v_and_b32(v_k_base, 48, Vgpr(vgprs.t_col))              # wt_id & 48
+                    context.v_lshrrev_b32(v_k_base, 1, v_k_base)                    # k_base = (wt_id // 16) * 8
+
+                    context.v_and_b32(Vgpr(vgprs.t_col), 15, Vgpr(vgprs.t_col))      # wt_id & 15
+                    m_per_wave = config.wave_tiling[0] * config.mfma[0]
+                    if (m_per_wave & (m_per_wave - 1)) == 0:
+                        context.v_lshlrev_b32(Vgpr(vgprs.t_row), int(math.log2(m_per_wave)), Vgpr(vgprs.t_row))
+                    else:
+                        with alloc_tmp_sgpr(1) as stmp:
+                            context.s_mov_b32(stmp, m_per_wave)
+                            context.v_mul_lo_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
+                    context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), Vgpr(vgprs.t_col)) # base m0
+
+                    for i in range(config.wave_tiling[0]):
+                        dst_reg = Vgpr(vgprs.gl_offset_a[0][i])
+                        with alloc_tmp_sgpr(1) as stmp:
+                            context.s_mov_b32(stmp, 16 * i)
+                            context.v_add_u32(dst_reg, Vgpr(vgprs.t_row), stmp)
+                            context.v_mul_lo_u32(dst_reg, dst_reg, Sgpr(sgprs.stride_a_1))
+                            context.v_add_u32(dst_reg, dst_reg, v_k_base)
+                            context.v_lshlrev_b32(dst_reg, 1, dst_reg)
         else:
             gl_num_elements_a = config.num_bytes_per_buffer_load[0] // datatype_size(
                 config.a_type
@@ -2187,6 +2269,67 @@ def gemm(
                         Vgpr(vgprs.gl_offset_b[j][i]),
                     )
 
+        valu_num_vgpr_a = max(1, config.wave_tiling[0] // 2)
+
+        def make_dtva_nn_load(dst, offset_idx):
+            fn = lambda: context.buffer_load_inst(valu_num_vgpr_a)(
+                dst,
+                Vgpr(vgprs.gl_offset_a[0][offset_idx]),
+                SgprRange(sgprs.srd_a, 4),
+                Sgpr(sgprs.gl_offset_a),
+                0,
+            )
+            return fn
+
+        def gl_a_nn_step_gen(target_buf: int, u: int):
+            for c in range(4):
+                offset_idx = 4 * u + c
+                dst = (
+                    VgprRange(vgprs.valu_a[target_buf][0][c], valu_num_vgpr_a)
+                    if valu_num_vgpr_a > 1
+                    else Vgpr(vgprs.valu_a[target_buf][0][c])
+                )
+                yield make_dtva_nn_load(dst, offset_idx)
+
+        def emit_permute_a(comp_buf: int):
+            num_pairs = config.wave_tiling[0] // 2
+            reg_0 = vgprs.valu_a[comp_buf][0][0]
+            reg_1 = vgprs.valu_a[comp_buf][0][1]
+            reg_2 = vgprs.valu_a[comp_buf][0][2]
+            reg_3 = vgprs.valu_a[comp_buf][0][3]
+
+            for p in range(num_pairs):
+                dst_even = vgprs.v_perm_a[0][2 * p]
+                dst_odd = vgprs.v_perm_a[0][2 * p + 1]
+
+                # Even MFMA row (2*p): s_perm_lo (0x05040100)
+                context.v_perm_b32(
+                    Vgpr(dst_even + 0),
+                    Vgpr(reg_1 + p),
+                    Vgpr(reg_0 + p),
+                    Sgpr(sgprs.s_perm_lo),
+                )
+                context.v_perm_b32(
+                    Vgpr(dst_even + 1),
+                    Vgpr(reg_3 + p),
+                    Vgpr(reg_2 + p),
+                    Sgpr(sgprs.s_perm_lo),
+                )
+
+                # Odd MFMA row (2*p + 1): s_perm_hi (0x07060302)
+                context.v_perm_b32(
+                    Vgpr(dst_odd + 0),
+                    Vgpr(reg_1 + p),
+                    Vgpr(reg_0 + p),
+                    Sgpr(sgprs.s_perm_hi),
+                )
+                context.v_perm_b32(
+                    Vgpr(dst_odd + 1),
+                    Vgpr(reg_3 + p),
+                    Vgpr(reg_2 + p),
+                    Sgpr(sgprs.s_perm_hi),
+                )
+
         def make_dtva_load(dst, row_idx, const_offset):
             fn = lambda: context.buffer_load_dwordx4(
                 dst,
@@ -2227,8 +2370,12 @@ def gemm(
 
         def gl_a_gen(g_buf_idx: int = 0):
             if getattr(config, "direct_to_vgpr_a", False):
-                yield from gl_a_pair_gen(0)
-                yield from gl_a_pair_gen(1)
+                if not config.trans_a:
+                    for u in range(config.num_unrolled_iters):
+                        yield from gl_a_nn_step_gen(u, u)
+                else:
+                    yield from gl_a_pair_gen(0)
+                    yield from gl_a_pair_gen(1)
                 return
             for j, col in enumerate(vgprs.gl_data_a[g_buf_idx]):
                 for i, row in enumerate(col):
@@ -2445,11 +2592,17 @@ def gemm(
             set_next_gl_soffsets_from_k_idx(0)
 
         if getattr(config, "direct_to_vgpr_a", False):
-            context.comment("DTVA prefetch: issue Tile 0 A pair 0, pair 1 and B")
-            for inst in gl_a_pair_gen(0, const_base=0):
-                inst()
-            for inst in gl_a_pair_gen(1, const_base=0):
-                inst()
+            if not config.trans_a:
+                context.comment("DTVA NN prefetch: issue Tile 0 A (all 4 steps) and B")
+                for u in range(config.num_unrolled_iters):
+                    for inst in gl_a_nn_step_gen(target_buf=u, u=u):
+                        inst()
+            else:
+                context.comment("DTVA prefetch: issue Tile 0 A pair 0, pair 1 and B")
+                for inst in gl_a_pair_gen(0, const_base=0):
+                    inst()
+                for inst in gl_a_pair_gen(1, const_base=0):
+                    inst()
             gl_b(0)
 
             context.comment("DTVA prefetch: wait for Tile 0 loads")
@@ -2901,10 +3054,14 @@ def gemm(
         if opt.level:
             for b in range(num_gl_buffers):
                 if getattr(config, "direct_to_vgpr_a", False):
-                    gl_insts_per_iter[b][0] = []
-                    gl_insts_per_iter[b][1] = list(gl_a_pair_gen(0, const_base=tile_k_bytes))
-                    gl_insts_per_iter[b][2] = []
-                    gl_insts_per_iter[b][3] = list(gl_a_pair_gen(1, const_base=tile_k_bytes))
+                    if not config.trans_a:
+                        for u in range(config.num_unrolled_iters):
+                            gl_insts_per_iter[b][u] = list(gl_a_nn_step_gen(u, u))
+                    else:
+                        gl_insts_per_iter[b][0] = []
+                        gl_insts_per_iter[b][1] = list(gl_a_pair_gen(0, const_base=tile_k_bytes))
+                        gl_insts_per_iter[b][2] = []
+                        gl_insts_per_iter[b][3] = list(gl_a_pair_gen(1, const_base=tile_k_bytes))
                 else:
                     gl_a_list = list(gl_a_gen(b))
                     gl_b_list = list(gl_b_gen(b))
@@ -3042,15 +3199,20 @@ def gemm(
         def make_mfma_inst(row, k, j, i, u: Optional[int] = None, k_a: Optional[int] = None):
             sub_idx = 2 if (config.vector_ds_read and u is not None and u % 2 == 1) else 0
             actual_k_a = k if k_a is None else k_a
-            if config.vector_ds_read:
+            if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                src_a = VgprRange(vgprs.v_perm_a[0][i], 2)
+            elif config.vector_ds_read:
                 src_a = VgprRange(vgprs.valu_a[actual_k_a][0][i] + sub_idx, 2)
-                src_b = VgprRange(vgprs.valu_b[k][j][0] + sub_idx, 2)
             else:
                 src_a = (
                     Vgpr(vgprs.valu_a[actual_k_a][0][i])
                     if config.num_bytes_per_ds_read[0] == 4
                     else VgprRange(vgprs.valu_a[actual_k_a][0][i], config.num_bytes_per_ds_read[0] // 4)
                 )
+
+            if config.vector_ds_read:
+                src_b = VgprRange(vgprs.valu_b[k][j][0] + sub_idx, 2)
+            else:
                 src_b = (
                     Vgpr(vgprs.valu_b[k][j][0])
                     if config.num_bytes_per_ds_read[1] == 4
@@ -3142,7 +3304,18 @@ def gemm(
             for j, col in enumerate(agprs.arpgs):
                 for i, row in enumerate(col):
                     fn = make_mfma_inst(row, k, j, i, u, k_a=actual_k_a)
-                    if config.vector_ds_read:
+                    if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                        src_a = VgprRange(vgprs.v_perm_a[0][i], 2)
+                        src_b = (
+                            VgprRange(vgprs.valu_b[k][j][0] + sub_idx, 2)
+                            if config.vector_ds_read
+                            else (
+                                Vgpr(vgprs.valu_b[k][j][0])
+                                if config.num_bytes_per_ds_read[1] == 4
+                                else VgprRange(vgprs.valu_b[k][j][0], config.num_bytes_per_ds_read[1] // 4)
+                            )
+                        )
+                    elif config.vector_ds_read:
                         src_a = VgprRange(vgprs.valu_a[actual_k_a][0][i] + sub_idx, 2)
                         src_b = VgprRange(vgprs.valu_b[k][j][0] + sub_idx, 2)
                     else:
@@ -3257,6 +3430,8 @@ def gemm(
             context.s_waitcnt(vmcnt=0, lgkmcnt=0)
             loop_tracker = WaitcntTracker()
             for u in range(config.num_unrolled_iters):
+                if not config.trans_a:
+                    emit_permute_a(comp_base + u)
                 mfma_buf_idx = (u // 2) % 2
                 k_a = comp_base + (u // 2)
                 mfma_nodes = make_mfma_node_list(mfma_buf_idx, u, k_a=k_a)
@@ -3346,11 +3521,16 @@ def gemm(
                             for i, row in enumerate(col):
                                 dst = VgprRange(row, 4)
                                 loop_tracker.record_issue(InstructionNode(InstType.LDS_READ, lambda: None, latency=40, def_regs=[dst], desc="prologue_lr_b_0"))
-                        a_comp_base = (iter_k % 2) * 2
-                        a_load_base = (1 - (iter_k % 2)) * 2
+                        a_comp_base = (iter_k % 2) * (4 if not config.trans_a else 2)
+                        a_load_base = (1 - (iter_k % 2)) * (4 if not config.trans_a else 2)
                         chunk = max(1, config.wave_tiling[0] // 2)
 
                         for u in range(config.num_unrolled_iters):
+                            if not config.trans_a:
+                                if u == 0 and iter_k > 0:
+                                    context.s_waitcnt(vmcnt=len(list(gl_b_gen(0))))
+                                emit_permute_a(a_comp_base + u)
+
                             mfma_buf_idx = (u // 2) % 2
                             k_a = a_comp_base + (u // 2)
                             mfma_nodes = make_mfma_node_list(mfma_buf_idx, u, k_a=k_a)
@@ -3361,28 +3541,32 @@ def gemm(
                             elif u == 3:
                                 lr_nodes_b = make_lr_nodes_b(0, u, lw_buf_idx)
 
-                            if u == 0:
-                                target_buf = a_load_base + 0
-                                pair_idx = 0
-                                start_row = 0
-                                count = chunk
-                            elif u == 1:
-                                target_buf = a_load_base + 0
-                                pair_idx = 0
-                                start_row = chunk
-                                count = max(0, config.wave_tiling[0] - chunk)
-                            elif u == 2:
-                                target_buf = a_load_base + 1
-                                pair_idx = 1
-                                start_row = 0
-                                count = chunk
-                            else:  # u == 3
-                                target_buf = a_load_base + 1
-                                pair_idx = 1
-                                start_row = chunk
-                                count = max(0, config.wave_tiling[0] - chunk)
+                            if not config.trans_a:
+                                gl_a_insts = list(gl_a_nn_step_gen(a_load_base + u, u))
+                            else:
+                                if u == 0:
+                                    target_buf = a_load_base + 0
+                                    pair_idx = 0
+                                    start_row = 0
+                                    count = chunk
+                                elif u == 1:
+                                    target_buf = a_load_base + 0
+                                    pair_idx = 0
+                                    start_row = chunk
+                                    count = max(0, config.wave_tiling[0] - chunk)
+                                elif u == 2:
+                                    target_buf = a_load_base + 1
+                                    pair_idx = 1
+                                    start_row = 0
+                                    count = chunk
+                                else:  # u == 3
+                                    target_buf = a_load_base + 1
+                                    pair_idx = 1
+                                    start_row = chunk
+                                    count = max(0, config.wave_tiling[0] - chunk)
 
-                            gl_a_insts = list(gl_a_chunk_gen(target_buf, pair_idx, start_row, count, const_base=0))
+                                gl_a_insts = list(gl_a_chunk_gen(target_buf, pair_idx, start_row, count, const_base=0))
+
                             gl_nodes = [
                                 InstructionNode(
                                     inst_type=InstType.VMEM_LOAD,
@@ -3409,9 +3593,9 @@ def gemm(
                                     )
                                     for inst in lw_b_and_reload_gen(0)
                                 ]
-                                vmcnt_wait_val = 2 * config.wave_tiling[0]
+                                vmcnt_wait_val = 8 if not config.trans_a else config.wave_tiling[0]
                             elif u == 0 and iter_k > 0:
-                                vmcnt_wait_val = config.wave_tiling[0] + len(list(gl_b_gen(0)))
+                                vmcnt_wait_val = (8 if not config.trans_a else config.wave_tiling[0]) + len(list(gl_b_gen(0)))
 
                             col_premise_reads_a, col_premise_reads_b = make_col_premise_reads() if u == 0 else ([], [])
                             dag_scheduler.schedule_loop_step(
@@ -3686,7 +3870,8 @@ def gemm(
             context.s_branch(lbl("end_last_loop"))
 
             context.label(lbl("prefetch_last_loop_0"))
-            emit_dtva_last_loop(comp_base=2)
+            base_0 = 4 if not config.trans_a else 2
+            emit_dtva_last_loop(comp_base=base_0)
 
             context.s_branch(lbl("end_last_loop"))
         elif config.single_buffer_lds and config.vmem_stage >= 2:
@@ -3885,14 +4070,14 @@ def gemm(
         context.s_mov_b64(SgprRange(sgprs.srd_d, 2), SgprRange(sgprs.kern_args + 6, 2))
         context.s_mov_b32(Sgpr(sgprs.srd_c + 3), 0x20000)
         context.s_mov_b32(Sgpr(sgprs.srd_d + 3), 0x20000)
-        context.s_mov_b32(Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.m))
+        context.s_mov_b32(Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.n))
         context.s_mul_i32(
             Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.stride_c_1)
         )
         context.s_mul_i32(
             Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.srd_c + 2), datatype_size(config.cd_type)
         )
-        context.s_mov_b32(Sgpr(sgprs.srd_d + 2), Sgpr(sgprs.m))
+        context.s_mov_b32(Sgpr(sgprs.srd_d + 2), Sgpr(sgprs.n))
         context.s_mul_i32(
             Sgpr(sgprs.srd_d + 2), Sgpr(sgprs.srd_d + 2), Sgpr(sgprs.stride_d_1)
         )
@@ -3927,20 +4112,34 @@ def gemm(
                         )
                         context.s_mov_b32(stmp, j * config.wave_group[1] * config.mfma[1])
                         context.v_add_u32(Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), stmp)
-                        context.v_lshrrev_b32(
-                            Vgpr(vgprs.t_row),
-                            int(math.log2(config.mfma[1])),
-                            Vgpr(vgprs.wt_id),
-                        )
-                        context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4, Vgpr(vgprs.t_row))
-                        context.s_mov_b32(stmp, i * config.wave_group[0] * config.mfma[0])
-                        context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
                         context.v_add_i32(
                             Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), Vgpr(vgprs.w_col)
                         )
-                        context.v_add_i32(
-                            Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), Vgpr(vgprs.w_row)
-                        )
+                        if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                            W = config.wave_tiling[0]
+                            context.v_lshrrev_b32(
+                                Vgpr(vgprs.t_row),
+                                int(math.log2(config.mfma[1])),
+                                Vgpr(vgprs.wt_id),
+                            )
+                            context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4 * W, Vgpr(vgprs.t_row))
+                            context.s_mov_b32(stmp, i)
+                            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
+                            vtmp = Vgpr(vgprs.valu_c[0][0])
+                            context.v_mul_lo_u32(vtmp, W, Vgpr(vgprs.w_row))
+                            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
+                        else:
+                            context.v_lshrrev_b32(
+                                Vgpr(vgprs.t_row),
+                                int(math.log2(config.mfma[1])),
+                                Vgpr(vgprs.wt_id),
+                            )
+                            context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4, Vgpr(vgprs.t_row))
+                            context.s_mov_b32(stmp, i * config.wave_group[0] * config.mfma[0])
+                            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
+                            context.v_add_i32(
+                                Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), Vgpr(vgprs.w_row)
+                            )
                         context.comment(f"setup voffset_c_{i}_{j}")
                         context.v_mul_lo_u32(
                             Vgpr(vgprs.gl_offset_c[j][i]),
@@ -4009,7 +4208,10 @@ def gemm(
 
                         if agprs.num_reg_per_thread // agprs.num_reg_contiguous > 1:
                             with alloc_tmp_sgpr(1) as stmp:
-                                increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
+                                if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                                    increments = config.wave_tiling[0]
+                                else:
+                                    increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
                                 context.s_mul_i32(stmp, Sgpr(sgprs.stride_c_0), increments)
                                 context.s_mul_i32(stmp, stmp, datatype_size(config.cd_type))
                                 context.v_add_u32(Vgpr(vgprs.gl_offset_c[j][i]), Vgpr(vgprs.gl_offset_c[j][i]), stmp)
@@ -4039,7 +4241,10 @@ def gemm(
 
                         if agprs.num_reg_per_thread // agprs.num_reg_contiguous > 1:
                             with alloc_tmp_sgpr(1) as stmp:
-                                increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
+                                if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                                    increments = config.wave_tiling[0]
+                                else:
+                                    increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
                                 context.s_mul_i32(stmp, Sgpr(sgprs.stride_d_0), increments)
                                 context.s_mul_i32(stmp, stmp, datatype_size(config.cd_type))
                                 context.v_add_u32(Vgpr(vgprs.gl_offset_d[j][i]), Vgpr(vgprs.gl_offset_d[j][i]), stmp)
@@ -4057,20 +4262,34 @@ def gemm(
                         )
                         context.s_mov_b32(stmp, j * config.wave_group[1] * config.mfma[1])
                         context.v_add_u32(Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), stmp)
-                        context.v_lshrrev_b32(
-                            Vgpr(vgprs.t_row),
-                            int(math.log2(config.mfma[1])),
-                            Vgpr(vgprs.wt_id),
-                        )
-                        context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4, Vgpr(vgprs.t_row))
-                        context.s_mov_b32(stmp, i * config.wave_group[0] * config.mfma[0])
-                        context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
                         context.v_add_i32(
                             Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), Vgpr(vgprs.w_col)
                         )
-                        context.v_add_i32(
-                            Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), Vgpr(vgprs.w_row)
-                        )
+                        if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                            W = config.wave_tiling[0]
+                            context.v_lshrrev_b32(
+                                Vgpr(vgprs.t_row),
+                                int(math.log2(config.mfma[1])),
+                                Vgpr(vgprs.wt_id),
+                            )
+                            context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4 * W, Vgpr(vgprs.t_row))
+                            context.s_mov_b32(stmp, i)
+                            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
+                            vtmp = Vgpr(vgprs.valu_c[0][0])
+                            context.v_mul_lo_u32(vtmp, W, Vgpr(vgprs.w_row))
+                            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
+                        else:
+                            context.v_lshrrev_b32(
+                                Vgpr(vgprs.t_row),
+                                int(math.log2(config.mfma[1])),
+                                Vgpr(vgprs.wt_id),
+                            )
+                            context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4, Vgpr(vgprs.t_row))
+                            context.s_mov_b32(stmp, i * config.wave_group[0] * config.mfma[0])
+                            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
+                            context.v_add_i32(
+                                Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), Vgpr(vgprs.w_row)
+                            )
                         context.comment(f"setup voffset_c_{i}_{j}")
                         context.v_mul_lo_u32(
                             Vgpr(vgprs.gl_offset_c[j][i]),
@@ -4135,7 +4354,10 @@ def gemm(
 
                         if agprs.num_reg_per_thread // agprs.num_reg_contiguous > 1:
                             with alloc_tmp_sgpr(1) as stmp:
-                                increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
+                                if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                                    increments = config.wave_tiling[0]
+                                else:
+                                    increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
                                 context.s_mul_i32(stmp, Sgpr(sgprs.stride_c_0), increments)
                                 context.s_mul_i32(stmp, stmp, datatype_size(config.cd_type))
                                 context.v_add_u32(Vgpr(vgprs.gl_offset_c[j][i]), Vgpr(vgprs.gl_offset_c[j][i]), stmp)
@@ -4165,7 +4387,10 @@ def gemm(
 
                         if agprs.num_reg_per_thread // agprs.num_reg_contiguous > 1:
                             with alloc_tmp_sgpr(1) as stmp:
-                                increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
+                                if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                                    increments = config.wave_tiling[0]
+                                else:
+                                    increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
                                 context.s_mul_i32(stmp, Sgpr(sgprs.stride_d_0), increments)
                                 context.s_mul_i32(stmp, stmp, datatype_size(config.cd_type))
                                 context.v_add_u32(Vgpr(vgprs.gl_offset_d[j][i]), Vgpr(vgprs.gl_offset_d[j][i]), stmp)

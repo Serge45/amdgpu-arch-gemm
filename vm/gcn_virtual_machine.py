@@ -214,14 +214,16 @@ class GcnVirtualMachine:
             return self.s[src.index]
         return int(src)
 
-    def _get_v_inst_src_val(self, src: Vgpr | Sgpr | AccVgpr | int | float):
-        if not isinstance(src, (Vgpr, AccVgpr)):
+    def _get_v_inst_src_val(self, src: Vgpr | Sgpr | AccVgpr | VgprRange | int | float):
+        if not isinstance(src, (Vgpr, AccVgpr, VgprRange)):
             val = self.s[src.index] if isinstance(src, Sgpr) else src
             if isinstance(src, float):
                 val = int.from_bytes(struct.pack("f", src), "little")
             return [val] * self.wavefront_size
         elif isinstance(src, AccVgpr):
             return self.a[src.index][:]
+        elif isinstance(src, VgprRange):
+            return self.v[src.index][:]
         else:
             return self.v[src.index][:]
 
@@ -306,6 +308,38 @@ class GcnVirtualMachine:
                 a[i] * b[i] + c[i]
             )
 
+    def v_perm_b32(
+        self,
+        dst: Vgpr,
+        src0: Vgpr | int,
+        src1: Vgpr | int,
+        src2: Sgpr | Vgpr | int,
+    ):
+        val0 = self._get_v_inst_src_val(src0)
+        val1 = self._get_v_inst_src_val(src1)
+        val2 = self._get_v_inst_src_val(src2)
+        for i in range(self.wavefront_size):
+            b1 = int.to_bytes(val1[i] & 0xFFFFFFFF, 4, "little")
+            b0 = int.to_bytes(val0[i] & 0xFFFFFFFF, 4, "little")
+            src_bytes = b1 + b0
+            sel = int.to_bytes(val2[i] & 0xFFFFFFFF, 4, "little")
+            out_bytes = bytearray(4)
+            for byte_idx in range(4):
+                ctrl = sel[byte_idx] & 0x1F
+                if ctrl < 8:
+                    out_bytes[byte_idx] = src_bytes[ctrl]
+                elif ctrl == 0x0C:
+                    out_bytes[byte_idx] = 0
+                elif ctrl == 0x0D:
+                    out_bytes[byte_idx] = 0xFF
+                elif ctrl == 0x0E:
+                    out_bytes[byte_idx] = 0xFF if (src_bytes[7] & 0x80) else 0
+                elif ctrl == 0x0F:
+                    out_bytes[byte_idx] = 0xFF if (src_bytes[3] & 0x80) else 0
+                else:
+                    out_bytes[byte_idx] = 0
+            self.v[dst.index][i] = int.from_bytes(out_bytes, "little")
+
     def v_mov_b64(self, dst: VgprRange, src: VgprRange | int | float):
         pass
 
@@ -321,7 +355,7 @@ class GcnVirtualMachine:
 
     def buffer_load_dword(
         self,
-        dst: Vgpr,
+        dst: Vgpr | VgprRange,
         voffset: Vgpr,
         srd: SgprRange,
         soffset: Sgpr | int,
@@ -333,13 +367,14 @@ class GcnVirtualMachine:
         voffset_val = self._get_v_inst_src_val(voffset)
         soffset_val = self._get_v_inst_src_val(soffset)
         num_bytes = self._get_v_inst_src_val(srd2)[0]
+        dst_idx = dst.index
         for i in range(self.wavefront_size):
             addr = base + voffset_val[i] + soffset_val[i] + const_offset
             if addr >= (base + soffset_val[0] + num_bytes + const_offset):
                 print(addr, base, num_bytes)
                 print(self.v[16][0])
                 assert False
-            self.v[dst.index][i] = (
+            self.v[dst_idx][i] = (
                 int.from_bytes(self.vmem.mem[addr : addr + 4], "little")
                 if addr < (base + soffset_val[0] + num_bytes + const_offset)
                 else 0
