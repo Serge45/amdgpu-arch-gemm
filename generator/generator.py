@@ -4269,6 +4269,18 @@ def gemm(
                             vtmp = Vgpr(vgprs.valu_c[0][0])
                             context.v_mul_lo_u32(vtmp, W, Vgpr(vgprs.w_row))
                             context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
+                        elif getattr(config, "direct_to_vgpr_a", False):
+                            context.v_lshrrev_b32(
+                                Vgpr(vgprs.t_row),
+                                int(math.log2(config.mfma[1])),
+                                Vgpr(vgprs.wt_id),
+                            )
+                            context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4, Vgpr(vgprs.t_row))
+                            context.s_mov_b32(stmp, i * config.mfma[0])
+                            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
+                            vtmp = Vgpr(vgprs.valu_c[0][0])
+                            context.v_mul_lo_u32(vtmp, config.wave_tiling[0], Vgpr(vgprs.w_row))
+                            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
                         else:
                             context.v_lshrrev_b32(
                                 Vgpr(vgprs.t_row),
@@ -4492,6 +4504,18 @@ def gemm(
                             vtmp = Vgpr(vgprs.valu_c[0][0])
                             context.v_mul_lo_u32(vtmp, W, Vgpr(vgprs.w_row))
                             context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
+                        elif getattr(config, "direct_to_vgpr_a", False):
+                            context.v_lshrrev_b32(
+                                Vgpr(vgprs.t_row),
+                                int(math.log2(config.mfma[1])),
+                                Vgpr(vgprs.wt_id),
+                            )
+                            context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4, Vgpr(vgprs.t_row))
+                            context.s_mov_b32(stmp, i * config.mfma[0])
+                            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
+                            vtmp = Vgpr(vgprs.valu_c[0][0])
+                            context.v_mul_lo_u32(vtmp, config.wave_tiling[0], Vgpr(vgprs.w_row))
+                            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
                         else:
                             context.v_lshrrev_b32(
                                 Vgpr(vgprs.t_row),
@@ -4641,6 +4665,18 @@ def gemm(
                             context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
                             vtmp = Vgpr(vgprs.valu_c[0][0])
                             context.v_mul_lo_u32(vtmp, W, Vgpr(vgprs.w_row))
+                            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
+                        elif getattr(config, "direct_to_vgpr_a", False):
+                            context.v_lshrrev_b32(
+                                Vgpr(vgprs.t_row),
+                                int(math.log2(config.mfma[1])),
+                                Vgpr(vgprs.wt_id),
+                            )
+                            context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4, Vgpr(vgprs.t_row))
+                            context.s_mov_b32(stmp, i * config.mfma[0])
+                            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
+                            vtmp = Vgpr(vgprs.valu_c[0][0])
+                            context.v_mul_lo_u32(vtmp, config.wave_tiling[0], Vgpr(vgprs.w_row))
                             context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
                         else:
                             context.v_lshrrev_b32(

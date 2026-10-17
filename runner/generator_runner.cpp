@@ -434,6 +434,9 @@ int main(int argc, char **argv) {
                 size_t kMismatches = 0;
                 for (size_t i = 0; i < gpuResult.size(); ++i) {
                     if (!almostEqual(gpuResult[i], cpuD[i], atol)) {
+                        if (kMismatches < 5) {
+                            std::cout << "    Mismatch at " << i << " (r=" << (i % m) << ", c=" << (i / m) << "): GPU=" << gpuResult[i] << " CPU=" << cpuD[i] << "\n";
+                        }
                         ++kMismatches;
                     }
                 }
