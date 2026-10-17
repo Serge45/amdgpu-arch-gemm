@@ -254,7 +254,7 @@ hipError_t launchASMKernel(hipFunction_t func, AsmKernelConfig &config, const vo
 
 int main(int argc, char **argv) {
     if (argc <= 8) {
-        std::cerr << "Usage: " << argv[0] << " <coPath> <tomlPath> <m> <n> <k> <warmupRuns> <numRuns> <validation> [kernel_name|--all]\n";
+        std::cerr << "Usage: " << argv[0] << " <coPath> <tomlPath> <m> <n> <k> <warmupRuns> <numRuns> <validation> [kernel_name|--all] [beta]\n";
         return -1;
     }
 
@@ -287,7 +287,8 @@ int main(int argc, char **argv) {
     randomize(begin(cpuB), end(cpuB));
     randomize(begin(cpuC), end(cpuC));
     float alpha{1.f};
-    float beta{1.f};
+    float beta = (argc > 10) ? static_cast<float>(std::atof(argv[10])) : 0.0f;
+    std::cout << "[INFO] Running with alpha=" << alpha << ", beta=" << beta << '\n';
     const uint32_t numRuns = std::atoi(argv[7]);
     const uint32_t numWarmupRuns = std::atoi(argv[6]);
     const bool validation = (std::atoi(argv[8]) != 0);

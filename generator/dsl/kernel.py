@@ -242,7 +242,7 @@ class GemmKernel:
 
         single_lds_base = getattr(self, "single_lds_base", None)
         if single_lds_base is None:
-            single_lds_base = bool(ds_read_b128)
+            single_lds_base = bool(ds_read_b128 or getattr(self, "direct_to_vgpr_a", False))
 
         config = GemmSolutionConfig(
             a_type=a_type,

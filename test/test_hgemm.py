@@ -749,27 +749,28 @@ def test_hgemm_dtva_vm_correctness():
     from generator.atoms import MFMA_F32_16x16x16_F16
     from generator.scheduler import SchedulingPolicy
 
-    for k in (128, 256):
-        vm = GcnVirtualMachine(104, 256, 64)
-        context = GpuContext()
-        m, n = 32, 32
-        gemm_config = GemmSolutionConfig(
-            a_type=DataType.FP16,
-            b_type=DataType.FP16,
-            cd_type=DataType.FP32,
-            scalar_type=DataType.FP32,
-            mfma=(16, 16, 1, 16),
-            wave_group=(1, 1),
-            wave_tiling=(2, 2),
-            depth_k=64,
-            trans_a=True,
-            trans_b=False,
-            vmem_stage=1,
-            single_buffer_lds=False,
-            vector_ds_read=True,
-            ds_read_b128=True,
-            direct_to_vgpr_a=True,
-        )
+    for use_b128 in (True, False):
+        for k in (128, 256):
+            vm = GcnVirtualMachine(104, 256, 64)
+            context = GpuContext()
+            m, n = 32, 32
+            gemm_config = GemmSolutionConfig(
+                a_type=DataType.FP16,
+                b_type=DataType.FP16,
+                cd_type=DataType.FP32,
+                scalar_type=DataType.FP32,
+                mfma=(16, 16, 1, 16),
+                wave_group=(1, 1),
+                wave_tiling=(2, 2),
+                depth_k=64,
+                trans_a=True,
+                trans_b=False,
+                vmem_stage=1,
+                single_buffer_lds=False,
+                vector_ds_read=use_b128,
+                ds_read_b128=use_b128,
+                direct_to_vgpr_a=True,
+            )
         opt = GemmOptimizations(1, scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE)
         opt.plr = 1
         opt.gw = 1
@@ -999,6 +1000,109 @@ def test_hgemm_nn_dtva_vm_simulation():
     d_out = np.frombuffer(raw_d, dtype=np.float32).reshape((n, m)).T
 
     assert np.allclose(d_out, ref_d, atol=1e-2, rtol=1e-2), f"DTVA NN VM failed! Max diff: {np.max(np.abs(d_out - ref_d))}"
+
+
+@pytest.mark.parametrize("beta_val", [0.0, 1.0])
+def test_epilogue_beta_zero_and_nonzero(beta_val):
+    """
+    Verify numerical correctness of epilogue for both beta=0 (fast streaming store)
+    and beta!=0 (accumulate with Matrix C) paths in GCN VM.
+    """
+    vm = GcnVirtualMachine(104, 256, 64)
+    context = GpuContext()
+
+    m, n, k = 32, 32, 128
+    gemm_config = GemmSolutionConfig(
+        a_type=DataType.FP16,
+        b_type=DataType.FP16,
+        cd_type=DataType.FP32,
+        scalar_type=DataType.FP32,
+        mfma=(16, 16, 1, 16),
+        wave_group=(1, 1),
+        wave_tiling=(2, 2),
+        depth_k=64,
+        trans_a=True,
+        trans_b=False,
+        vmem_stage=1,
+        single_buffer_lds=False,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=True,
+    )
+    from generator.scheduler import SchedulingPolicy
+    opt = GemmOptimizations(1, scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE)
+    opt.plr = 1
+    opt.gw = 1
+
+    kern_args = [
+        FunctionArgument("global_buffer", "a", None, 8),
+        FunctionArgument("global_buffer", "b", None, 8),
+        FunctionArgument("global_buffer", "c", None, 8),
+        FunctionArgument("global_buffer", "d", None, 8),
+        FunctionArgument("by_value", "m", None, 4),
+        FunctionArgument("by_value", "n", None, 4),
+        FunctionArgument("by_value", "k", None, 4),
+        FunctionArgument("by_value", "lda", None, 4),
+        FunctionArgument("by_value", "ldb", None, 4),
+        FunctionArgument("by_value", "ldc", None, 4),
+        FunctionArgument("by_value", "ldd", None, 4),
+        FunctionArgument("by_value", "alpha", None, 4),
+        FunctionArgument("by_value", "beta", None, 4),
+        FunctionArgument("by_value", "numWorkgroupX", None, 4),
+        FunctionArgument("by_value", "numWorkgroupY", None, 4),
+    ]
+
+    for i in range(vm.wavefront_size):
+        vm.v[0][i] = i
+    vm.s[0] = vm.s[1] = vm.s[2] = vm.s[3] = 0
+
+    a_size = m * k * 2
+    b_size = k * n * 2
+    c_size = m * n * 4
+    d_size = m * n * 4
+    a_offset, b_offset = 0, a_size
+    c_offset, d_offset = a_size + b_size, a_size + b_size + c_size
+    lda, ldb, ldc, ldd = k, k, m, m
+
+    alpha_val = 1.0
+    vm.smem.mem[:8] = int.to_bytes(a_offset, 8, "little")
+    vm.smem.mem[8:16] = int.to_bytes(b_offset, 8, "little")
+    vm.smem.mem[16:24] = int.to_bytes(c_offset, 8, "little")
+    vm.smem.mem[24:32] = int.to_bytes(d_offset, 8, "little")
+    vm.smem.mem[32:36] = int.to_bytes(m, 4, "little")
+    vm.smem.mem[36:40] = int.to_bytes(n, 4, "little")
+    vm.smem.mem[40:44] = int.to_bytes(k, 4, "little")
+    vm.smem.mem[44:48] = int.to_bytes(lda, 4, "little")
+    vm.smem.mem[48:52] = int.to_bytes(ldb, 4, "little")
+    vm.smem.mem[52:56] = int.to_bytes(ldc, 4, "little")
+    vm.smem.mem[56:60] = int.to_bytes(ldd, 4, "little")
+    vm.smem.mem[60:64] = struct.pack("f", alpha_val)
+    vm.smem.mem[64:68] = struct.pack("f", beta_val)
+    vm.smem.mem[68:72] = int.to_bytes(1, 4, "little")
+    vm.smem.mem[72:76] = int.to_bytes(1, 4, "little")
+
+    np.random.seed(42)
+    a_mat = np.random.uniform(-1.0, 1.0, size=(k, m)).astype(np.float16)
+    b_mat = np.random.uniform(-1.0, 1.0, size=(k, n)).astype(np.float16)
+    c_mat = np.random.uniform(1.0, 5.0, size=(m, n)).astype(np.float32)
+
+    vm.vmem.mem[a_offset:a_offset + a_size] = bytearray(a_mat.tobytes("F"))
+    vm.vmem.mem[b_offset:b_offset + b_size] = bytearray(b_mat.tobytes("F"))
+    vm.vmem.mem[c_offset:c_offset + c_size] = bytearray(c_mat.tobytes("F"))
+    for i in range(16):
+        for j in range(vm.wavefront_size):
+            vm.a[i][j] = 0
+
+    gemm(context, f"test_epilogue_beta_{int(beta_val)}", "gfx942", gemm_config, opt, kern_args)
+    vm.run(context)
+
+    ref_d = alpha_val * (a_mat.T.astype(np.float32) @ b_mat.astype(np.float32)) + beta_val * c_mat
+    raw_d = vm.vmem.mem[d_offset:d_offset + d_size]
+    d_out = np.frombuffer(raw_d, dtype=np.float32).reshape((n, m)).T
+
+    max_diff = np.max(np.abs(d_out - ref_d))
+    assert max_diff < 1e-2, f"Epilogue test failed for beta={beta_val}! Max diff: {max_diff}"
+
 
 
 
