@@ -3596,11 +3596,11 @@ def gemm(
                                     dst = VgprRange(row, 4)
                                     loop_tracker.record_issue(InstructionNode(InstType.LDS_READ, lambda: None, latency=40, def_regs=[dst], desc="prologue_lr_b_0"))
                         else:
-                            for b_idx in (0, 1):
-                                for j, col in enumerate(vgprs.valu_b[b_idx]):
-                                    for i, row in enumerate(col):
+                            for j in range(len(vgprs.valu_b[0])):
+                                for b_idx in (0, 1):
+                                    for i, row in enumerate(vgprs.valu_b[b_idx][j]):
                                         dst = VgprRange(row, 2)
-                                        loop_tracker.record_issue(InstructionNode(InstType.LDS_READ, lambda: None, latency=40, def_regs=[dst], desc=f"prologue_lr_b_{b_idx}"))
+                                        loop_tracker.record_issue(InstructionNode(InstType.LDS_READ, lambda: None, latency=40, def_regs=[dst], desc=f"prologue_lr_b_{b_idx}_{j}"))
                         a_comp_base = (iter_k % 2) * (4 if not config.trans_a else 2)
                         a_load_base = (1 - (iter_k % 2)) * (4 if not config.trans_a else 2)
                         chunk = max(1, config.wave_tiling[0] // 2)
@@ -3617,7 +3617,7 @@ def gemm(
                                     loop_tracker.record_waitcnt(vmcnt=step_wait)
                                 perm_nodes = make_perm_nodes_a(a_comp_base + u)
 
-                            if u == 2 or u == 0:
+                            if (u == 2 or u == 0) and dag_scheduler.policy != SchedulingPolicy.COLUMN_PIPELINE:
                                 context.s_waitcnt(lgkmcnt=0)
                                 loop_tracker.record_waitcnt(lgkmcnt=0)
 

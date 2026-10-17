@@ -12,10 +12,10 @@ def main():
     bundle = GemmKernelBundle("mi300_dtva_v15_gfx942", target=GFX942)
 
     configs = [
-        ("hgemm_tn_256x224x64_wt4x14_dtva_sgl_p16", (256, 224, 64), (4, 1), (4, 14), True),
-        ("hgemm_tn_256x224x64_wt4x14_dtva_sgl_b64", (256, 224, 64), (4, 1), (4, 14), False),
-        ("hgemm_tn_512x112x64_wt8x7_dtva_sgl_p16", (512, 112, 64), (4, 1), (8, 7), True),
-        ("hgemm_tn_512x112x64_wt8x7_dtva_sgl_b64", (512, 112, 64), (4, 1), (8, 7), False),
+        ("hgemm_tn_256x224x64_wt4x14_dtva_dbl_p16", (256, 224, 64), (4, 1), (4, 14), True),
+        ("hgemm_tn_256x224x64_wt4x14_dtva_dbl_b64", (256, 224, 64), (4, 1), (4, 14), False),
+        ("hgemm_tn_512x112x64_wt8x7_dtva_dbl_p16", (512, 112, 64), (4, 1), (8, 7), True),
+        ("hgemm_tn_512x112x64_wt8x7_dtva_dbl_b64", (512, 112, 64), (4, 1), (8, 7), False),
     ]
 
     for name, block_tile, wave_group, wave_tiling, b128 in configs:
@@ -37,7 +37,7 @@ def main():
             mma=MFMA_F32_16x16x16_F16()
         ).set_schedule(
             vmem_stages=1,
-            single_buffer_lds=True,
+            single_buffer_lds=False,
             barrier_reduction=True,
             vector_ds_read=b128,
             ds_read_b128=b128,

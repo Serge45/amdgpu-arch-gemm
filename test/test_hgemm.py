@@ -771,76 +771,76 @@ def test_hgemm_dtva_vm_correctness():
                 ds_read_b128=use_b128,
                 direct_to_vgpr_a=True,
             )
-        opt = GemmOptimizations(1, scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE)
-        opt.plr = 1
-        opt.gw = 1
+            opt = GemmOptimizations(1, scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE)
+            opt.plr = 1
+            opt.gw = 1
 
-        kern_args = [
-            FunctionArgument("global_buffer", "a", None, 8),
-            FunctionArgument("global_buffer", "b", None, 8),
-            FunctionArgument("global_buffer", "c", None, 8),
-            FunctionArgument("global_buffer", "d", None, 8),
-            FunctionArgument("by_value", "m", None, 4),
-            FunctionArgument("by_value", "n", None, 4),
-            FunctionArgument("by_value", "k", None, 4),
-            FunctionArgument("by_value", "lda", None, 4),
-            FunctionArgument("by_value", "ldb", None, 4),
-            FunctionArgument("by_value", "ldc", None, 4),
-            FunctionArgument("by_value", "ldd", None, 4),
-            FunctionArgument("by_value", "alpha", None, 4),
-            FunctionArgument("by_value", "beta", None, 4),
-            FunctionArgument("by_value", "numWorkgroupX", None, 4),
-            FunctionArgument("by_value", "numWorkgroupY", None, 4),
-        ]
+            kern_args = [
+                FunctionArgument("global_buffer", "a", None, 8),
+                FunctionArgument("global_buffer", "b", None, 8),
+                FunctionArgument("global_buffer", "c", None, 8),
+                FunctionArgument("global_buffer", "d", None, 8),
+                FunctionArgument("by_value", "m", None, 4),
+                FunctionArgument("by_value", "n", None, 4),
+                FunctionArgument("by_value", "k", None, 4),
+                FunctionArgument("by_value", "lda", None, 4),
+                FunctionArgument("by_value", "ldb", None, 4),
+                FunctionArgument("by_value", "ldc", None, 4),
+                FunctionArgument("by_value", "ldd", None, 4),
+                FunctionArgument("by_value", "alpha", None, 4),
+                FunctionArgument("by_value", "beta", None, 4),
+                FunctionArgument("by_value", "numWorkgroupX", None, 4),
+                FunctionArgument("by_value", "numWorkgroupY", None, 4),
+            ]
 
-        for i in range(vm.wavefront_size):
-            vm.v[0][i] = i
-        vm.s[0] = vm.s[1] = vm.s[2] = vm.s[3] = 0
+            for i in range(vm.wavefront_size):
+                vm.v[0][i] = i
+            vm.s[0] = vm.s[1] = vm.s[2] = vm.s[3] = 0
 
-        a_size = m * k * 2
-        b_size = k * n * 2
-        c_size = m * n * 4
-        d_size = m * n * 4
-        a_offset, b_offset = 0, a_size
-        c_offset, d_offset = a_size + b_size, a_size + b_size + c_size
-        lda, ldb, ldc, ldd = k, k, m, m
+            a_size = m * k * 2
+            b_size = k * n * 2
+            c_size = m * n * 4
+            d_size = m * n * 4
+            a_offset, b_offset = 0, a_size
+            c_offset, d_offset = a_size + b_size, a_size + b_size + c_size
+            lda, ldb, ldc, ldd = k, k, m, m
 
-        vm.smem.mem[:8] = int.to_bytes(a_offset, 8, "little")
-        vm.smem.mem[8:16] = int.to_bytes(b_offset, 8, "little")
-        vm.smem.mem[16:24] = int.to_bytes(c_offset, 8, "little")
-        vm.smem.mem[24:32] = int.to_bytes(d_offset, 8, "little")
-        vm.smem.mem[32:36] = int.to_bytes(m, 4, "little")
-        vm.smem.mem[36:40] = int.to_bytes(n, 4, "little")
-        vm.smem.mem[40:44] = int.to_bytes(k, 4, "little")
-        vm.smem.mem[44:48] = int.to_bytes(lda, 4, "little")
-        vm.smem.mem[48:52] = int.to_bytes(ldb, 4, "little")
-        vm.smem.mem[52:56] = int.to_bytes(ldc, 4, "little")
-        vm.smem.mem[56:60] = int.to_bytes(ldd, 4, "little")
-        vm.smem.mem[60:64] = struct.pack("f", 1.0)
-        vm.smem.mem[64:68] = struct.pack("f", 0.0)
-        vm.smem.mem[68:72] = int.to_bytes(1, 4, "little")
-        vm.smem.mem[72:76] = int.to_bytes(1, 4, "little")
+            vm.smem.mem[:8] = int.to_bytes(a_offset, 8, "little")
+            vm.smem.mem[8:16] = int.to_bytes(b_offset, 8, "little")
+            vm.smem.mem[16:24] = int.to_bytes(c_offset, 8, "little")
+            vm.smem.mem[24:32] = int.to_bytes(d_offset, 8, "little")
+            vm.smem.mem[32:36] = int.to_bytes(m, 4, "little")
+            vm.smem.mem[36:40] = int.to_bytes(n, 4, "little")
+            vm.smem.mem[40:44] = int.to_bytes(k, 4, "little")
+            vm.smem.mem[44:48] = int.to_bytes(lda, 4, "little")
+            vm.smem.mem[48:52] = int.to_bytes(ldb, 4, "little")
+            vm.smem.mem[52:56] = int.to_bytes(ldc, 4, "little")
+            vm.smem.mem[56:60] = int.to_bytes(ldd, 4, "little")
+            vm.smem.mem[60:64] = struct.pack("f", 1.0)
+            vm.smem.mem[64:68] = struct.pack("f", 0.0)
+            vm.smem.mem[68:72] = int.to_bytes(1, 4, "little")
+            vm.smem.mem[72:76] = int.to_bytes(1, 4, "little")
 
-        np.random.seed(42)
-        a_mat = np.random.uniform(-1.0, 1.0, size=(k, m)).astype(np.float16)
-        b_mat = np.random.uniform(-1.0, 1.0, size=(k, n)).astype(np.float16)
-        c_mat = np.zeros((m, n), dtype=np.float32)
+            np.random.seed(42)
+            a_mat = np.random.uniform(-1.0, 1.0, size=(k, m)).astype(np.float16)
+            b_mat = np.random.uniform(-1.0, 1.0, size=(k, n)).astype(np.float16)
+            c_mat = np.zeros((m, n), dtype=np.float32)
 
-        vm.vmem.mem[a_offset:a_offset + a_size] = bytearray(a_mat.tobytes("F"))
-        vm.vmem.mem[b_offset:b_offset + b_size] = bytearray(b_mat.tobytes("F"))
-        vm.vmem.mem[c_offset:c_offset + c_size] = bytearray(c_mat.tobytes("F"))
-        for i in range(16):
-            for j in range(vm.wavefront_size):
-                vm.a[i][j] = 0
+            vm.vmem.mem[a_offset:a_offset + a_size] = bytearray(a_mat.tobytes("F"))
+            vm.vmem.mem[b_offset:b_offset + b_size] = bytearray(b_mat.tobytes("F"))
+            vm.vmem.mem[c_offset:c_offset + c_size] = bytearray(c_mat.tobytes("F"))
+            for i in range(16):
+                for j in range(vm.wavefront_size):
+                    vm.a[i][j] = 0
 
-        gemm(context, "test_dtva_vm", "gfx942", gemm_config, opt, kern_args)
-        vm.run(context)
+            gemm(context, "test_dtva_vm", "gfx942", gemm_config, opt, kern_args)
+            vm.run(context)
 
-        ref_d = a_mat.T.astype(np.float32) @ b_mat.astype(np.float32) + c_mat
-        raw_d = vm.vmem.mem[d_offset:d_offset + d_size]
-        d_out = np.frombuffer(raw_d, dtype=np.float32).reshape((n, m)).T
+            ref_d = a_mat.T.astype(np.float32) @ b_mat.astype(np.float32) + c_mat
+            raw_d = vm.vmem.mem[d_offset:d_offset + d_size]
+            d_out = np.frombuffer(raw_d, dtype=np.float32).reshape((n, m)).T
 
-        assert np.allclose(d_out, ref_d, atol=1e-2, rtol=1e-2), f"DTVA VM failed for k={k}!"
+            assert np.allclose(d_out, ref_d, atol=1e-2, rtol=1e-2), f"DTVA VM failed for use_b128={use_b128}, k={k}!"
 
 
 def test_hgemm_nn_dtva_assembly_and_compile():
