@@ -347,35 +347,37 @@ int main(int argc, char **argv) {
     hipEvent_t start, stop;
     err = hipEventCreate(&start);
     err = hipEventCreate(&stop);
+    float dur{};
 
     // Warmup & benchmark for HIP naive kernel
-    uint32_t naiveWarmups = (targetKernel == "--all") ? 1 : numWarmupRuns;
-    uint32_t naiveRuns = (targetKernel == "--all") ? 1 : numRuns;
-    for (uint32_t i = 0; i < naiveWarmups; ++i) {
-        if (hasFp16) {
-            launchGpuGemm(static_cast<const __half*>(gpuA), static_cast<const __half*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
-        } else {
-            launchGpuGemm(static_cast<const float*>(gpuA), static_cast<const float*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
+    uint32_t naiveWarmups = (targetKernel == "--all" || !validation) ? 0 : numWarmupRuns;
+    uint32_t naiveRuns = (targetKernel == "--all" || !validation) ? 0 : numRuns;
+    if (naiveRuns > 0) {
+        for (uint32_t i = 0; i < naiveWarmups; ++i) {
+            if (hasFp16) {
+                launchGpuGemm(static_cast<const __half*>(gpuA), static_cast<const __half*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
+            } else {
+                launchGpuGemm(static_cast<const float*>(gpuA), static_cast<const float*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
+            }
         }
-    }
-    err = hipDeviceSynchronize();
-    err = hipEventRecord(start);
-    for (uint32_t i = 0; i < naiveRuns; ++i) {
-        if (hasFp16) {
-            launchGpuGemm(static_cast<const __half*>(gpuA), static_cast<const __half*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
-        } else {
-            launchGpuGemm(static_cast<const float*>(gpuA), static_cast<const float*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
+        err = hipDeviceSynchronize();
+        err = hipEventRecord(start);
+        for (uint32_t i = 0; i < naiveRuns; ++i) {
+            if (hasFp16) {
+                launchGpuGemm(static_cast<const __half*>(gpuA), static_cast<const __half*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
+            } else {
+                launchGpuGemm(static_cast<const float*>(gpuA), static_cast<const float*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
+            }
         }
+        err = hipEventRecord(stop);
+        err = hipDeviceSynchronize();
+        err = hipEventElapsedTime(&dur, start, stop);
+        float naiveBw = hasFp16 ? memBwGiB<__half, __half, float>(m, n, k, dur / naiveRuns)
+                                : memBwGiB<float, float, float>(m, n, k, dur / naiveRuns);
+        std::cout << "HIP gemm: " << dur / naiveRuns << " ms\n"
+                  << "Gflops: " << gflops(m, n, k, dur / naiveRuns) << '\n'
+                  << "GiB/s: " << naiveBw << '\n';
     }
-    err = hipEventRecord(stop);
-    err = hipDeviceSynchronize();
-    float dur{};
-    err = hipEventElapsedTime(&dur, start, stop);
-    float naiveBw = hasFp16 ? memBwGiB<__half, __half, float>(m, n, k, dur / naiveRuns)
-                            : memBwGiB<float, float, float>(m, n, k, dur / naiveRuns);
-    std::cout << "HIP gemm: " << dur / naiveRuns << " ms\n"
-              << "Gflops: " << gflops(m, n, k, dur / naiveRuns) << '\n'
-              << "GiB/s: " << naiveBw << '\n';
 
     size_t numMismatches{};
 

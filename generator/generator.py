@@ -2680,6 +2680,8 @@ def gemm(
             context.comment("DTVA prefetch: sync LDS for B")
             context.s_waitcnt(lgkmcnt=0)
             context.s_barrier()
+            if not config.single_buffer_lds:
+                context.s_waitcnt(vmcnt=0)
         elif config.single_buffer_lds and config.vmem_stage >= 2:
             # Triple-buffered VMEM prefetch for single-buffered LDS:
             # Issue Tile 0 -> buf 0
@@ -3688,7 +3690,8 @@ def gemm(
                             lw_nodes = []
                             reload_nodes = []
                             vmcnt_wait_val = None
-                            if u == 2:
+                            is_lw_step = (u == 0) if not config.single_buffer_lds else (u == 2)
+                            if is_lw_step:
                                 lw_nodes = [
                                     InstructionNode(
                                         inst_type=InstType.LDS_WRITE,
@@ -3712,11 +3715,15 @@ def gemm(
                                     )
                                     for inst_fn, vdata in reload_b_nodes_gen(0)
                                 ]
-                                if not config.trans_a:
-                                    vmcnt_wait_val = 16 if iter_k == 0 else None
+                                if config.single_buffer_lds:
+                                    if not config.trans_a:
+                                        vmcnt_wait_val = 16 if iter_k == 0 else None
+                                    else:
+                                        vmcnt_wait_val = config.wave_tiling[0]
                                 else:
-                                    vmcnt_wait_val = config.wave_tiling[0]
-                            elif u == 0 and iter_k > 0:
+                                    if iter_k > 0:
+                                        vmcnt_wait_val = 2 * config.wave_tiling[0]
+                            elif u == 0 and iter_k > 0 and config.single_buffer_lds:
                                 if not config.trans_a:
                                     vmcnt_wait_val = None
                                 else:
@@ -3738,8 +3745,10 @@ def gemm(
                                 perm_nodes_a=perm_nodes,
                             )
 
-                            if u == 2:
+                            if is_lw_step:
                                 gl_increments_b()
+
+                            if u == 2:
                                 context.s_waitcnt(lgkmcnt=0)
                                 loop_tracker.record_waitcnt(lgkmcnt=0)
                                 context.s_barrier()
