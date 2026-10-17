@@ -1023,7 +1023,9 @@ class GemmSolutionConfig:
         lds_pad_a: Optional[int] = None,
         lds_pad_b: Optional[int] = None,
         direct_to_vgpr_a: bool = False,
+        stagger_u: int = 0,
     ):
+        self.stagger_u = stagger_u
         self.a_type = a_type
         self.b_type = b_type
         self.cd_type = cd_type
@@ -1296,8 +1298,9 @@ class GemmSolutionConfig:
         wgm_str = f"_wgm{self.wgm}" if self.wgm > 1 else ""
         wgmxcc_str = f"_wgmxcc{self.wgm_xcc}" if getattr(self, "wgm_xcc", 1) > 1 else ""
         dtva_str = "_dtva" if getattr(self, "direct_to_vgpr_a", False) else ""
+        su_str = f"_su{self.stagger_u}" if getattr(self, "stagger_u", 0) > 0 else ""
 
-        return f"{gemm_type}_{layout_str}_{tile_str}_{wg_str}_{wt_str}_{mfma_str}_{buf_str}_{vs_str}{wgm_str}{wgmxcc_str}{dtva_str}"
+        return f"{gemm_type}_{layout_str}_{tile_str}_{wg_str}_{wt_str}_{mfma_str}_{buf_str}_{vs_str}{wgm_str}{wgmxcc_str}{dtva_str}{su_str}"
 
     def to_dict(self) -> Dict:
         return {
@@ -1321,6 +1324,7 @@ class GemmSolutionConfig:
             "ds_read_b128": getattr(self, "ds_read_b128", False),
             "single_lds_base": getattr(self, "single_lds_base", False),
             "direct_to_vgpr_a": getattr(self, "direct_to_vgpr_a", False),
+            "stagger_u": getattr(self, "stagger_u", 0),
             "wavefront_size": self.wavefront_size,
             "lds_usage_bytes": self.lds_usage_bytes,
             "name": self.name if self.name else "",
@@ -1338,6 +1342,7 @@ class GemmSolutionConfig:
         self.wave_tiling = d["wave_tiling"]
         self.depth_k = d["depth_k"]
         self.vmem_stage = d.get("vmem_stage", 1)
+        self.stagger_u = d.get("stagger_u", 0)
         self.single_buffer_lds = d.get("single_buffer_lds", False)
         self.wgm = d.get("wgm", 1)
         self.wgm_xcc = d.get("wgm_xcc", 1)
@@ -2464,34 +2469,46 @@ def gemm(
 
         num_gl_insts = len(list(gl_a_gen(0))) + len(list(gl_b_gen(0)))
 
-        def set_next_gl_soffsets_from_k_idx(offset_idx=0):
-            context.comment(f"map k index, offset_idx: {offset_idx}")
+        def set_next_gl_soffset_a_from_k_idx(offset_idx=0):
+            context.comment(f"map k index A, offset_idx: {offset_idx}")
             with alloc_tmp_sgpr(1) as stmp:
-                # mapped_k_idx = k_idx + map_k_offset + offset_idx
                 context.s_add_i32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.k_idx), Sgpr(sgprs.map_k_offset))
                 if offset_idx != 0:
                     context.s_add_i32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.mapped_k_idx), offset_idx)
 
                 # wrap around if mapped_k_idx >= k
-                context.comment(f"wrap around if mapped_k_idx >= k")
                 context.s_sub_i32(stmp, Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.k))
                 context.s_cmp_lt_u32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.k))
                 context.s_cselect_b32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.mapped_k_idx), stmp)
 
                 if not config.trans_a:
-                    # gl_offset_a = gl_offset_a_base + mapped_k_idx * stride_a_1_bytes
                     context.s_mul_i32(stmp, Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.stride_a_1_bytes))
                 else:
                     context.s_lshl_b32(stmp, Sgpr(sgprs.mapped_k_idx), bpe_log_a)
                 context.s_add_i32(Sgpr(sgprs.gl_offset_a), Sgpr(sgprs.gl_offset_a_base), stmp)
 
+        def set_next_gl_soffset_b_from_k_idx(offset_idx=0):
+            context.comment(f"map k index B, offset_idx: {offset_idx}")
+            with alloc_tmp_sgpr(1) as stmp:
+                context.s_add_i32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.k_idx), Sgpr(sgprs.map_k_offset))
+                if offset_idx != 0:
+                    context.s_add_i32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.mapped_k_idx), offset_idx)
+
+                # wrap around if mapped_k_idx >= k
+                context.s_sub_i32(stmp, Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.k))
+                context.s_cmp_lt_u32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.k))
+                context.s_cselect_b32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.mapped_k_idx), stmp)
+
                 if not config.trans_b:
-                    # gl_offset_b = gl_offset_b_base + (mapped_k_idx << bpe_log_b)
                     context.s_lshl_b32(stmp, Sgpr(sgprs.mapped_k_idx), bpe_log_b)
                 else:
                     context.s_lshl_b32(stmp, Sgpr(sgprs.stride_b_1), bpe_log_b)
                     context.s_mul_i32(stmp, Sgpr(sgprs.mapped_k_idx), stmp)
                 context.s_add_i32(Sgpr(sgprs.gl_offset_b), Sgpr(sgprs.gl_offset_b_base), stmp)
+
+        def set_next_gl_soffsets_from_k_idx(offset_idx=0):
+            set_next_gl_soffset_a_from_k_idx(offset_idx)
+            set_next_gl_soffset_b_from_k_idx(offset_idx)
 
         def gl_increments():
             with alloc_tmp_sgpr(1) as stmp:
@@ -2662,18 +2679,18 @@ def gemm(
             lw_b(0)
             swap_lds_write_addr()
 
-            gl_increments_a()
-
             if opt.map_k_idx:
-                set_next_gl_soffsets_from_k_idx(1 * config.depth_k)
+                set_next_gl_soffset_a_from_k_idx(1 * config.depth_k)
+                set_next_gl_soffset_b_from_k_idx(1 * config.depth_k)
             else:
+                gl_increments_a()
                 gl_increments_b()
 
             context.comment("DTVA prefetch: issue Tile 1 B")
             gl_b(0)
 
             if opt.map_k_idx:
-                set_next_gl_soffsets_from_k_idx(2 * config.depth_k)
+                set_next_gl_soffset_b_from_k_idx(2 * config.depth_k)
             else:
                 gl_increments_b()
 
@@ -3746,7 +3763,10 @@ def gemm(
                             )
 
                             if is_lw_step:
-                                gl_increments_b()
+                                if opt.map_k_idx:
+                                    set_next_gl_soffset_b_from_k_idx(3 * config.depth_k)
+                                else:
+                                    gl_increments_b()
 
                             if u == 2:
                                 context.s_waitcnt(lgkmcnt=0)
@@ -3991,7 +4011,10 @@ def gemm(
                 context.s_add_i32(Sgpr(sgprs.k_idx), Sgpr(sgprs.k_idx), config.depth_k)
 
                 if getattr(config, "direct_to_vgpr_a", False):
-                    gl_increments_a()
+                    if opt.map_k_idx:
+                        set_next_gl_soffset_a_from_k_idx(1 * config.depth_k)
+                    else:
+                        gl_increments_a()
                 elif opt.map_k_idx:
                     set_next_gl_soffsets_from_k_idx(2 * config.depth_k)
                 else:

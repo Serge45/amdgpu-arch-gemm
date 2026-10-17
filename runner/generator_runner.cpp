@@ -127,6 +127,7 @@ struct AsmKernelConfig {
     bool transB;
     int wgm;
     int wgmXcc;
+    int staggerU;
 };
 
 AsmKernelConfig parseKernelConfigFromTable(const toml::table &tbl, const std::string &defaultName = "") {
@@ -160,6 +161,7 @@ AsmKernelConfig parseKernelConfigFromTable(const toml::table &tbl, const std::st
     config.transB = tbl["trans_b"].value_or(false);
     config.wgm = tbl["wgm"].value_or(1);
     config.wgmXcc = tbl["wgm_xcc"].value_or(1);
+    config.staggerU = tbl["stagger_u"].value_or(0);
     config.wavefrontSize = tbl["wavefront_size"].value_or(64);
     config.ldsUsageBytes = tbl["lds_usage_bytes"].value_or(0);
     return config;

@@ -90,6 +90,7 @@ class GemmKernel:
         self.trans_a: Optional[bool] = None
         self.trans_b: Optional[bool] = None
         self.direct_to_vgpr_a: bool = False
+        self.stagger_u: Optional[int] = None
 
         # Custom epilogue function
         self._epilogue_fn: Optional[Callable] = None
@@ -162,6 +163,7 @@ class GemmKernel:
         ds_read_b128: Optional[bool] = None,
         single_lds_base: Optional[bool] = None,
         direct_to_vgpr_a: bool = False,
+        stagger_u: Optional[int] = None,
         lds_pad_a: Optional[int] = None,
         lds_pad_b: Optional[int] = None,
     ) -> GemmKernel:
@@ -175,6 +177,7 @@ class GemmKernel:
         self.ds_read_b128 = ds_read_b128
         self.single_lds_base = single_lds_base
         self.direct_to_vgpr_a = direct_to_vgpr_a
+        self.stagger_u = stagger_u
         self.lds_pad_a = lds_pad_a
         self.lds_pad_b = lds_pad_b
         return self
@@ -265,6 +268,7 @@ class GemmKernel:
             ds_read_b128=bool(ds_read_b128),
             single_lds_base=bool(single_lds_base),
             direct_to_vgpr_a=bool(getattr(self, "direct_to_vgpr_a", False)),
+            stagger_u=self.stagger_u or 0,
             lds_pad_a=getattr(self, "lds_pad_a", None),
             lds_pad_b=getattr(self, "lds_pad_b", None),
         )
@@ -275,6 +279,7 @@ class GemmKernel:
             scheduling_policy=self.scheduling_policy,
             wgm=self.wgm,
             wgm_xcc=getattr(self, "wgm_xcc", 1),
+            map_k_idx=self.stagger_u or 0,
         )
         opt.plr = 1 if is_pipelined else 0
         opt.gw = 1
