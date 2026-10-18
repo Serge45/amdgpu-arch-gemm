@@ -24,8 +24,9 @@ void cpuGemmTyped(
 ) {
     const uint32_t lda = transA ? k : m;
     const uint32_t ldb = transB ? n : k;
-    for (std::uint32_t i = 0; i < m; ++i) {
-        for (std::uint32_t j = 0; j < n; ++j) {
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (std::int64_t i = 0; i < static_cast<std::int64_t>(m); ++i) {
+        for (std::int64_t j = 0; j < static_cast<std::int64_t>(n); ++j) {
             float acc{};
 
             for (std::uint32_t l = 0; l < k; ++l) {
@@ -387,6 +388,10 @@ int main(int argc, char **argv) {
         std::string bestKernel;
         float minDur = std::numeric_limits<float>::max();
         double maxGflops = 0.0;
+        bool cpuD_computed = false;
+        bool cachedTransA = false;
+        bool cachedTransB = false;
+        uint32_t cachedAType = 0;
 
         for (auto &[kName, cfg] : allConfigs) {
             hipFunction_t func;
@@ -427,10 +432,16 @@ int main(int argc, char **argv) {
             std::cout << "[BATCH_BENCH] " << kName << " | " << avgMs << " ms | " << gf << " Gflops\n";
 
             if (validation) {
-                if (cfg.aType == 1) {
-                    cpuGemmTyped(cpuA_half.data(), cpuB_half.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, cfg.transA, cfg.transB);
-                } else {
-                    cpuGemmTyped(cpuA.data(), cpuB.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, cfg.transA, cfg.transB);
+                if (!cpuD_computed || cachedTransA != cfg.transA || cachedTransB != cfg.transB || cachedAType != cfg.aType) {
+                    if (cfg.aType == 1) {
+                        cpuGemmTyped(cpuA_half.data(), cpuB_half.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, cfg.transA, cfg.transB);
+                    } else {
+                        cpuGemmTyped(cpuA.data(), cpuB.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, cfg.transA, cfg.transB);
+                    }
+                    cpuD_computed = true;
+                    cachedTransA = cfg.transA;
+                    cachedTransB = cfg.transB;
+                    cachedAType = cfg.aType;
                 }
                 std::vector<float> gpuResult(m * n, 0);
                 err = hipMemcpyDtoH(gpuResult.data(), gpuD, m * n * sizeof(float));
