@@ -37,7 +37,7 @@ def main():
                 mma=MFMA_F32_16x16x16_F16()
             ).set_schedule(
                 vmem_stages=1,
-                single_buffer_lds=True,
+                single_buffer_lds=False,
                 barrier_reduction=True,
                 vector_ds_read=True,
                 ds_read_b128=True,

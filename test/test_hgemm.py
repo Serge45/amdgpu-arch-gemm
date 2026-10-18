@@ -1305,6 +1305,65 @@ def test_hgemm_dtva_pgr2():
         assert ret == 0, "Failed to compile dtva_pgr2 kernel with clang++!"
 
 
+def test_hgemm_dtva_pgr2_double_buffer_lds():
+    """
+    Verify DTVA PGR2 double-buffered LDS assembly, barrier elimination, and compilation.
+    """
+    from generator.atoms import MFMA_F32_16x16x16_F16
+    from generator.target_spec import GFX942
+    from generator.scheduler import SchedulingPolicy
+    import tempfile
+
+    kernel = GemmKernel(name="hgemm_tn_dtva_pgr2_dbl_lds_test", target=GFX942)
+    kernel.set_inputs(
+        A=Tensor(shape=(512, 128), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        B=Tensor(shape=(128, 128), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        C=Tensor(shape=(512, 128), dtype=DataType.FP32, layout=LayoutType.COL_MAJOR),
+    ).set_transposes(
+        trans_a=True, trans_b=False
+    ).set_tiling(
+        block_tile=(512, 128, 64),
+        wave_group=(4, 1),
+        wave_tiling=(8, 8),
+    ).bind_atoms(
+        mma=MFMA_F32_16x16x16_F16()
+    ).set_schedule(
+        vmem_stages=1,
+        single_buffer_lds=False,
+        barrier_reduction=True,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=True,
+        dtva_pgr2=True,
+        stagger_u=0,
+        lds_pad_b=16,
+        split_lds_write_b32=True,
+        scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
+    )
+
+    asm = kernel.generate_assembly()
+    assert "PGR2 DTVA prefetch: issue Tile 1 A pair 0" in asm or "DTVA PGR2 prefetch: issue Tile 1 A" in asm
+    assert "ds_write_b32" in asm
+
+    # Verify that there is exactly 1 s_barrier per unrolled K tile (2 in 2-unrolled outer_loop)
+    lines = asm.splitlines()
+    in_outer = False
+    barriers_in_outer = 0
+    for line in lines:
+        if "label_" in line and "outer_loop" in line:
+            in_outer = True
+        elif "label_" in line and "prefetch_last_loop_1" in line:
+            in_outer = False
+        if in_outer and "s_barrier" in line:
+            barriers_in_outer += 1
+
+    assert barriers_in_outer == 2, f"Expected 2 s_barrier in 2-unrolled outer_loop, found {barriers_in_outer}"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ret = kernel.compile(tmpdir)
+        assert ret == 0, "Failed to compile dtva_pgr2 double-buffered LDS kernel with clang++!"
+
+
 
 
 

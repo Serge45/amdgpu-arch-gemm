@@ -2886,6 +2886,11 @@ def gemm(
                 context.s_waitcnt(lgkmcnt=0)
                 context.s_barrier()
 
+                if getattr(config, "dtva_pgr2", False):
+                    context.comment("DTVA PGR2 prefetch: issue Tile 1 A pair 0 -> valu_a[2]")
+                    for inst in gl_a_pair_gen(0, const_base=0, target_buf_idx=2):
+                        inst()
+
                 # Issue Tile 2 B into gl_data_b[0] and Tile 3 B into gl_data_b[1] (staged in VGPR!)
                 if opt.map_k_idx:
                     set_next_gl_soffset_b_from_k_idx(2 * config.depth_k)
@@ -3297,7 +3302,10 @@ def gemm(
             context.s_mov_b32(Sgpr(sgprs.lds_write_diff), 0)
         elif config.vmem_stage == 1 or getattr(config, "direct_to_vgpr_a", False):
             context.s_mov_b32(Sgpr(sgprs.lds_read_diff), -config.lds_swap_offset_bytes)
-            context.s_mov_b32(Sgpr(sgprs.lds_write_diff), config.lds_swap_offset_bytes)
+            context.s_mov_b32(
+                Sgpr(sgprs.lds_write_diff),
+                -config.lds_swap_offset_bytes if getattr(config, "direct_to_vgpr_a", False) else config.lds_swap_offset_bytes,
+            )
 
         from generator.scheduler import SchedulingPolicy
         is_cross_plr = bool(
@@ -3852,7 +3860,7 @@ def gemm(
                                     n_loads_a = 2 * config.wave_tiling[0]
                                     n_loads_b = len(vgprs.lw_addr_b)
                                     if getattr(config, "dtva_pgr2", False):
-                                        step_wait = n_loads_a + n_loads_b
+                                        step_wait = ((n_loads_a // 2) + len(vgprs.lw_addr_b)) if not config.single_buffer_lds else (n_loads_a + n_loads_b)
                                     else:
                                         step_wait = (n_loads_a // 2) + n_loads_b
                                     context.s_waitcnt(vmcnt=step_wait)
@@ -3954,7 +3962,7 @@ def gemm(
                                 ]
                                 if getattr(config, "direct_to_vgpr_a", False):
                                     if not config.single_buffer_lds:
-                                        vmcnt_wait_val = 2 * config.wave_tiling[0]
+                                        vmcnt_wait_val = (config.wave_tiling[0] + len(vgprs.lw_addr_b)) if iter_k == 0 else (2 * config.wave_tiling[0] + len(vgprs.lw_addr_b))
                                     else:
                                         if not config.trans_a:
                                             vmcnt_wait_val = 16 if iter_k == 0 else None
