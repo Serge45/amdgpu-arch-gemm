@@ -766,7 +766,7 @@ def test_hgemm_dtva_vm_correctness():
                 trans_a=True,
                 trans_b=False,
                 vmem_stage=1,
-                single_buffer_lds=False,
+                single_buffer_lds=True,
                 vector_ds_read=use_b128,
                 ds_read_b128=use_b128,
                 direct_to_vgpr_a=True,
@@ -1212,6 +1212,99 @@ def test_vm_hgemm_dtva_stagger_u():
 
     max_diff = np.max(np.abs(d_out_tile - ref_d_tile))
     assert max_diff < 1e-2, f"DTVA Stagger U test failed! Max diff: {max_diff}"
+
+
+def test_hgemm_split_lds_write_b32():
+    """
+    Verify that enabling split_lds_write_b32 emits 4x ds_write_b32 instructions
+    interleaved between MFMAs instead of ds_write_b128, and compiles cleanly.
+    """
+    import tempfile
+    from generator.target_spec import GFX942
+    from generator.atoms import MFMA_F32_16x16x16_F16
+    from generator.scheduler import SchedulingPolicy
+    kernel = GemmKernel(name="hgemm_tn_split_b32_test", target=GFX942)
+    kernel.set_inputs(
+        A=Tensor(shape=(512, 128), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        B=Tensor(shape=(128, 128), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        C=Tensor(shape=(512, 128), dtype=DataType.FP32, layout=LayoutType.COL_MAJOR),
+    ).set_transposes(
+        trans_a=True, trans_b=False
+    ).set_tiling(
+        block_tile=(512, 128, 64),
+        wave_group=(4, 1),
+        wave_tiling=(8, 8),
+    ).bind_atoms(
+        mma=MFMA_F32_16x16x16_F16()
+    ).set_schedule(
+        vmem_stages=1,
+        single_buffer_lds=True,
+        barrier_reduction=True,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=True,
+        stagger_u=0,
+        lds_pad_b=16,
+        split_lds_write_b32=True,
+        scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
+    )
+
+    asm = kernel.generate_assembly()
+    assert "ds_write_b32" in asm, "Expected ds_write_b32 in generated assembly"
+    assert "buffer_load_dwordx4" in asm
+    assert "v_mfma_f32_16x16x16f16" in asm
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ret = kernel.compile(tmpdir)
+        assert ret == 0, "Failed to compile split_lds_write_b32 kernel with clang++!"
+
+
+def test_hgemm_dtva_pgr2():
+    """
+    Verify DTVA PGR2 double-buffered cross-iteration prefetching assembly and compilation.
+    """
+    from generator.atoms import MFMA_F32_16x16x16_F16
+    from generator.target_spec import GFX942
+    from generator.scheduler import SchedulingPolicy
+    import tempfile
+
+    kernel = GemmKernel(name="hgemm_tn_dtva_pgr2_test", target=GFX942)
+    kernel.set_inputs(
+        A=Tensor(shape=(512, 128), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        B=Tensor(shape=(128, 128), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        C=Tensor(shape=(512, 128), dtype=DataType.FP32, layout=LayoutType.COL_MAJOR),
+    ).set_transposes(
+        trans_a=True, trans_b=False
+    ).set_tiling(
+        block_tile=(512, 128, 64),
+        wave_group=(4, 1),
+        wave_tiling=(8, 8),
+    ).bind_atoms(
+        mma=MFMA_F32_16x16x16_F16()
+    ).set_schedule(
+        vmem_stages=1,
+        single_buffer_lds=True,
+        barrier_reduction=True,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=True,
+        dtva_pgr2=True,
+        stagger_u=0,
+        lds_pad_b=16,
+        split_lds_write_b32=True,
+        scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
+    )
+
+    asm = kernel.generate_assembly()
+    assert "DTVA PGR2 prefetch: issue Tile 1 A" in asm
+    assert "ds_write_b32" in asm
+    assert "buffer_load_dwordx4" in asm
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ret = kernel.compile(tmpdir)
+        assert ret == 0, "Failed to compile dtva_pgr2 kernel with clang++!"
+
+
 
 
 

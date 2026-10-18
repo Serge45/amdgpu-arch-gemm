@@ -117,6 +117,11 @@ class GcnVirtualMachine:
         val1 = src1 if isinstance(src1, int) else self.s[src1.index]
         self.s[dst.index] = val0 * val1
 
+    def s_mul_hi_u32(self, dst: Sgpr, src0: int | Sgpr, src1: int | Sgpr):
+        val0 = (src0 if isinstance(src0, int) else self.s[src0.index]) & 0xFFFFFFFF
+        val1 = (src1 if isinstance(src1, int) else self.s[src1.index]) & 0xFFFFFFFF
+        self.s[dst.index] = ((val0 * val1) >> 32) & 0xFFFFFFFF
+
     def s_add_i32(self, dst: Sgpr, src0: int | Sgpr, src1: int | Sgpr):
         val0 = src0 if isinstance(src0, int) else self.s[src0.index]
         val1 = src1 if isinstance(src1, int) else self.s[src1.index]

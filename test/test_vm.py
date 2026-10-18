@@ -84,6 +84,15 @@ def test_s_div_u32_equal():
     assert vm.s[2] == 1
     assert vm.s[3] == 0
 
+def test_s_div_u32_exact_multiple():
+    context = GpuContext()
+    context.s_mov_b32(Sgpr(0), 16)
+    context.s_mov_b32(Sgpr(1), 8)
+    context.s_div_u32(Sgpr(2), Sgpr(3), Sgpr(0), Sgpr(1))
+    vm.run(context)
+    assert vm.s[2] == 2
+    assert vm.s[3] == 0
+
 def test_s_div_u32_zero_quotient():
     context = GpuContext()
     context.s_mov_b32(Sgpr(0), 4)
@@ -1091,3 +1100,25 @@ def test_v_perm_b32():
     for i in range(64):
         assert vm.v[2][i] == 0x05040100
         assert vm.v[3][i] == 0x07060302
+
+
+def test_s_mul_hi_u32():
+    context = GpuContext()
+    vm = GcnVirtualMachine(104, 256, 64)
+
+    context.s_mov_b32(Sgpr(0), 12345678)
+    context.s_mov_b32(Sgpr(1), 87654321)
+    context.s_mul_hi_u32(Sgpr(2), Sgpr(0), Sgpr(1))
+
+    vm.run(context)
+    expected = (12345678 * 87654321) >> 32
+    assert vm.s[2] == expected
+
+
+def test_wgmxcc_remapping_simulation():
+    from generator.generator import get_magic_u32
+
+    m = get_magic_u32(304)
+    assert m == 14128182
+    for n in [0, 1, 303, 304, 305, 912, 1184]:
+        assert (n * m) >> 32 == n // 304

@@ -79,6 +79,8 @@ class InstructionNode:
         issue_latency: int = 4,
         desc: str = "",
         is_post_mfma: bool = False,
+        group_idx: Optional[int] = None,
+        dword_idx: Optional[int] = None,
     ):
         self.inst_type = inst_type
         self.emit_fn = emit_fn
@@ -90,6 +92,8 @@ class InstructionNode:
         self.issue_latency = issue_latency
         self.desc = desc
         self.is_post_mfma = is_post_mfma
+        self.group_idx = group_idx
+        self.dword_idx = dword_idx
 
         # Graph connectivity for DAG scheduling
         self.predecessors: Set[InstructionNode] = set()
@@ -639,52 +643,95 @@ class ModuloPipelineScheduler:
             col_gl_post: List[List[InstructionNode]] = [[] for _ in range(num_cols)]
             n_gl = len(gl_nodes)
             for idx, gl in enumerate(gl_nodes):
+                target_col = (idx * (num_cols - 1) // (n_gl - 1)) if n_gl > 1 else (num_cols // 2)
                 if getattr(gl, "is_post_mfma", False):
-                    col_gl_post[num_cols - 1].append(gl)
+                    col_gl_post[target_col].append(gl)
                 else:
-                    target_col = (idx * (num_cols - 1) // (n_gl - 1)) if n_gl > 1 else (num_cols // 2)
                     col_gl_pre[target_col].append(gl)
 
-            # Distribute LDS writes early (in the first half of columns) so all writes complete
-            # well before the end-of-step s_waitcnt lgkmcnt(0) and s_barrier!
+            # Distribute LDS writes and reloads across columns:
             col_lw: List[List[InstructionNode]] = [[] for _ in range(num_cols)]
-            start_lw_col = 0
-            num_lw_cols = max(1, num_cols // 2) if (num_cols >= 4 and lw_nodes) else num_cols
-            for idx, lw in enumerate(lw_nodes):
-                target_col = idx % num_lw_cols
-                col_lw[target_col].append(lw)
-
-            # Distribute reload VMEM loads smoothly across columns to decouple from ds_write and prevent TA FIFO saturation
             col_reload: List[List[InstructionNode]] = [[] for _ in range(num_cols)]
-            if reload_nodes:
-                n_reload = len(reload_nodes)
-                if num_cols >= num_lw_cols + n_reload:
-                    for idx, rn in enumerate(reload_nodes):
-                        target_col = num_lw_cols + idx
-                        col_reload[target_col].append(rn)
-                elif num_cols > num_lw_cols:
-                    for idx, rn in enumerate(reload_nodes):
-                        target_col = num_lw_cols + (idx % (num_cols - num_lw_cols))
-                        col_reload[target_col].append(rn)
-                else:
-                    for idx, rn in enumerate(reload_nodes):
-                        target_col = idx % num_cols
-                        col_reload[target_col].append(rn)
+            per_col_vmcnt: Dict[int, int] = {}
+            start_lw_col = 0
+
+            n_reload = len(reload_nodes)
+            is_split_b32 = (
+                lw_nodes
+                and reload_nodes
+                and len(lw_nodes) == 4 * n_reload
+                and num_cols >= n_reload
+            )
+            is_1to1 = (
+                lw_nodes
+                and reload_nodes
+                and len(lw_nodes) == n_reload
+                and num_cols >= len(lw_nodes)
+            )
+
+            if is_split_b32:
+                # Fine-grained pipelined issue with 4x ds_write_b32 per reload:
+                # Distribute write groups & reloads evenly across columns.
+                col_stride = num_cols // n_reload
+                for g in range(n_reload):
+                    c = g * col_stride
+                    group_writes = [node for node in lw_nodes if getattr(node, "group_idx", None) == g]
+                    if not group_writes:
+                        group_writes = lw_nodes[g * 4 : (g + 1) * 4]
+                    col_lw[c].extend(group_writes)
+                    col_reload[c].append(reload_nodes[g])
+                    if vmcnt_wait is not None:
+                        per_col_vmcnt[c] = vmcnt_wait
+                vmcnt_wait = None
+            elif is_1to1:
+                # Fine-grained pipelined issue:
+                # Distribute write & reload pairs evenly across columns.
+                # Each target column c waits for its in-flight B load (vmcnt_wait),
+                # issues ds_write, executes MFMAs, and issues buffer_load reload.
+                col_stride = num_cols // len(lw_nodes)
+                for idx in range(len(lw_nodes)):
+                    c = idx * col_stride
+                    col_lw[c].append(lw_nodes[idx])
+                    col_reload[c].append(reload_nodes[idx])
+                    if vmcnt_wait is not None:
+                        per_col_vmcnt[c] = vmcnt_wait
+                vmcnt_wait = None
+            else:
+                num_lw_cols = max(1, num_cols // 2) if (num_cols >= 4 and lw_nodes) else num_cols
+                for idx, lw in enumerate(lw_nodes):
+                    target_col = idx % num_lw_cols
+                    col_lw[target_col].append(lw)
+
+                # Distribute reload VMEM loads smoothly across columns to decouple from ds_write and prevent TA FIFO saturation
+                if reload_nodes:
+                    if num_cols >= num_lw_cols + n_reload:
+                        for idx, rn in enumerate(reload_nodes):
+                            target_col = num_lw_cols + idx
+                            col_reload[target_col].append(rn)
+                    elif num_cols > num_lw_cols:
+                        for idx, rn in enumerate(reload_nodes):
+                            target_col = num_lw_cols + (idx % (num_cols - num_lw_cols))
+                            col_reload[target_col].append(rn)
+                    else:
+                        for idx, rn in enumerate(reload_nodes):
+                            target_col = idx % num_cols
+                            col_reload[target_col].append(rn)
 
             # Issue column by column with fine-grained intra-column interleaving:
             for c in range(num_cols):
-                if vmcnt_wait is not None and c == start_lw_col:
+                if c in per_col_vmcnt:
+                    ctx.s_waitcnt(vmcnt=per_col_vmcnt[c])
+                    tracker.record_waitcnt(vmcnt=per_col_vmcnt[c])
+                elif vmcnt_wait is not None and c == start_lw_col:
                     ctx.s_waitcnt(vmcnt=vmcnt_wait)
                     tracker.record_waitcnt(vmcnt=vmcnt_wait)
                     vmcnt_wait = None
 
-                # Per-column fine-grained wait for LDS reads consumed by this column's MFMAs:
-                # Column 0 only waits for Column 0's read (e.g. lgkmcnt(6)), allowing
-                # subsequent column reads (1..6) to be completely hidden behind Column 0..5 MFMAs!
+                # Progressive wait for only current column's MFMA input reads:
                 if mfma_cols[c]:
                     tracker.wait_all_reads_for_nodes(ctx, mfma_cols[c])
 
-                mem_ops_pre = col_reads[c] + col_gl_pre[c] + col_lw[c]
+                mem_ops_pre = col_reads[c] + col_gl_pre[c]
                 mem_ops_post = col_gl_post[c]
                 num_mfmas = len(mfma_cols[c])
                 if num_mfmas > 0:
@@ -692,10 +739,25 @@ class ModuloPipelineScheduler:
                     for idx, op in enumerate(mem_ops_pre):
                         ops_per_mfma_pre[idx % num_mfmas].append(op)
 
-                    if col_reload[c]:
-                        mid_slot = max(1, num_mfmas // 2)
-                        for rn in col_reload[c]:
-                            ops_per_mfma_pre[mid_slot].append(rn)
+                    if len(col_lw[c]) == 4 and getattr(col_lw[c][0], "dword_idx", None) is not None:
+                        # 4x ds_write_b32 scheduled across MFMAs 0, 2, 4, 6
+                        writes_sorted = sorted(col_lw[c], key=lambda x: getattr(x, "dword_idx", 0))
+                        for d, w_node in enumerate(writes_sorted):
+                            mfma_slot = min(d * (num_mfmas // 4), num_mfmas - 1)
+                            ops_per_mfma_pre[mfma_slot].append(w_node)
+
+                        if col_reload[c]:
+                            # In-place reload placed after the 4th ds_write_b32
+                            reload_slot = min(6 + 1, num_mfmas - 1) if num_mfmas >= 8 else (num_mfmas - 1)
+                            for rn in col_reload[c]:
+                                ops_per_mfma_pre[reload_slot].append(rn)
+                    else:
+                        for idx, op in enumerate(col_lw[c]):
+                            ops_per_mfma_pre[idx % num_mfmas].append(op)
+                        if col_reload[c]:
+                            mid_slot = max(1, num_mfmas // 2)
+                            for rn in col_reload[c]:
+                                ops_per_mfma_pre[mid_slot].append(rn)
 
                     if c == 0 and perm_nodes_a:
                         for p, p_node in enumerate(perm_nodes_a):
@@ -719,7 +781,7 @@ class ModuloPipelineScheduler:
                             op.emit(ctx)
                             tracker.record_issue(op)
                 else:
-                    for node in mem_ops_pre + col_reload[c] + mem_ops_post:
+                    for node in mem_ops_pre + col_lw[c] + col_reload[c] + mem_ops_post:
                         tracker.check_and_emit_wait_for_uses(ctx, node)
                         node.emit(ctx)
                         tracker.record_issue(node)

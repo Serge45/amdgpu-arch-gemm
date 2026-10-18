@@ -549,6 +549,12 @@ class GpuContext:
         )
 
     @count_gprs
+    def s_mul_hi_u32(self, dst: Sgpr, src0: Sgpr, src1: int | Sgpr):
+        self.instructions.append(
+            [lambda: f"s_mul_hi_u32 {str(dst)}, {str(src0)}, {str(src1)}", dst, src0, src1]
+        )
+
+    @count_gprs
     def s_add_i32(self, dst: Sgpr, src0: Sgpr, src1: int | Sgpr):
         self.instructions.append(
             [lambda: f"s_add_i32 {str(dst)}, {str(src0)}, {str(src1)}", dst, src0, src1]
@@ -629,7 +635,7 @@ class GpuContext:
         div_beg_sub_label_name = f"{pfx}s_division_sub_{self.s_div_u32._num_calls}"
         div_end_sub_label_name = f"{pfx}s_division_sub_end_{self.s_div_u32._num_calls}"
         self.label(div_beg_sub_label_name)
-        self.s_cmp_lt_u32(remainder, dividend)
+        self.s_cmp_le_u32(remainder, dividend)
         self.s_cbranch_scc1(div_end_sub_label_name)
         self.s_sub_i32(remainder, remainder, divisor)
         self.s_sub_i32(dst, dst, 1)
@@ -1024,7 +1030,11 @@ class GemmSolutionConfig:
         lds_pad_b: Optional[int] = None,
         direct_to_vgpr_a: bool = False,
         stagger_u: int = 0,
+        split_lds_write_b32: bool = False,
+        dtva_pgr2: bool = False,
     ):
+        self.dtva_pgr2 = dtva_pgr2
+        self.split_lds_write_b32 = split_lds_write_b32
         self.stagger_u = stagger_u
         self.a_type = a_type
         self.b_type = b_type
@@ -1324,6 +1334,7 @@ class GemmSolutionConfig:
             "ds_read_b128": getattr(self, "ds_read_b128", False),
             "single_lds_base": getattr(self, "single_lds_base", False),
             "direct_to_vgpr_a": getattr(self, "direct_to_vgpr_a", False),
+            "dtva_pgr2": getattr(self, "dtva_pgr2", False),
             "stagger_u": getattr(self, "stagger_u", 0),
             "wavefront_size": self.wavefront_size,
             "lds_usage_bytes": self.lds_usage_bytes,
@@ -1353,6 +1364,8 @@ class GemmSolutionConfig:
         self.vector_ds_read = d.get("vector_ds_read", False) or self.ds_read_b128
         self.single_lds_base = self.single_lds_base or self.ds_read_b128
         self.direct_to_vgpr_a = d.get("direct_to_vgpr_a", False)
+        self.dtva_pgr2 = d.get("dtva_pgr2", False)
+        self.split_lds_write_b32 = d.get("split_lds_write_b32", False)
         self.wavefront_size = d["wavefront_size"]
         self.lds_usage_bytes = d["lds_usage_bytes"]
         self.name = d["name"]
@@ -1431,6 +1444,15 @@ class GemmSolutionConfig:
             elif max_conf_across_beats == min_conflict and pad < best_pad:
                 best_pad = pad
         return best_pad
+
+
+def get_magic_u32(d: int) -> int:
+    m = (1 << 32) // d + 1
+    if all(((n * m) >> 32) == n // d for n in range(65536)):
+        return m
+    raise ValueError(f"Could not find magic multiplier for divisor {d}")
+
+
 @gpu_function
 def gemm(
     context: GpuContext,
@@ -1651,14 +1673,21 @@ def gemm(
             lw_voffset_a = gl_read_data(num_loads_a_0, num_loads_a_1, 1)
 
         gl_data_b = []
-        num_gl_b_buffers = 1 if getattr(config, "direct_to_vgpr_a", False) else num_gl_buffers
+        if getattr(config, "direct_to_vgpr_a", False):
+            num_gl_b_buffers = 1 if config.single_buffer_lds else 2
+        else:
+            num_gl_b_buffers = num_gl_buffers
         for _ in range(num_gl_b_buffers):
             if (glvw_num_vgpr_b := (glvw_bytes_b // 4)) > 1:
                 vgpr_counter = (vgpr_counter + 1) // 2 * 2
             gl_data_b.append(gl_read_data(num_loads_b_0, num_loads_b_1, glvw_num_vgpr_b))
 
         gl_voffset_b = gl_read_data(num_loads_b_0, num_loads_b_1, 1)
-        lw_voffset_b = gl_read_data(num_loads_b_0, num_loads_b_1, 1)
+        if getattr(config, "direct_to_vgpr_a", False):
+            lw_base_b = gl_read_data(1, 1, 1)[0][0]
+            lw_voffset_b = [[lw_base_b] for _ in range(num_loads_b_1)]
+        else:
+            lw_voffset_b = gl_read_data(num_loads_b_0, num_loads_b_1, 1)
 
         if not getattr(config, "direct_to_vgpr_a", False):
             if getattr(config, "single_lds_base", False):
@@ -1869,47 +1898,102 @@ def gemm(
             context.label(lbl("wgm_remap_beg"))
             num_workgroups_x = sgprs.kern_args + 17
             num_workgroups_y = sgprs.kern_args + 18
-            with alloc_tmp_sgpr(8) as stmps:
-                s_1d, s_w, s_q, s_rem, s_macro_col, s_wgm_eff, s_log_wgm, stmp = stmps.split()
-                # 1D linear hardware dispatch index: s_1d = wg_id_x + wg_id_y * num_workgroups_x
-                context.s_mul_i32(s_1d, Sgpr(sgprs.wg_id_y), Sgpr(num_workgroups_x))
-                context.s_add_i32(s_1d, s_1d, Sgpr(sgprs.wg_id_x))
+            if wgm_xcc > 1:
+                with alloc_tmp_sgpr(8) as stmps:
+                    s_1d, s_total_wg, s_lim, s_q, s_r, s_57, s_stride, stmp = stmps.split()
+                    # 1D linear hardware dispatch index: s_1d = wg_id_x + wg_id_y * num_workgroups_x
+                    context.s_mul_i32(s_1d, Sgpr(sgprs.wg_id_y), Sgpr(num_workgroups_x))
+                    context.s_add_i32(s_1d, s_1d, Sgpr(sgprs.wg_id_x))
 
-                assert (target_wgm & (target_wgm - 1)) == 0, f"WGM must be a power of 2, got {target_wgm}"
-                # Dynamically clamp wgm_eff <= num_workgroups_x to prevent out-of-bounds mapping
-                context.s_mov_b32(s_wgm_eff, target_wgm)
-                context.s_mov_b32(s_log_wgm, int(math.log2(target_wgm)))
+                    # Total workgroups: s_total_wg = num_workgroups_x * num_workgroups_y
+                    context.s_mul_i32(s_total_wg, Sgpr(num_workgroups_x), Sgpr(num_workgroups_y))
 
-                context.label(lbl("clamp_wgm_loop"))
-                context.s_cmp_le_u32(s_wgm_eff, Sgpr(num_workgroups_x))
-                context.s_cbranch_scc1(lbl("clamp_wgm_done"))
-                context.s_cmp_eq_u32(s_wgm_eff, 1)
-                context.s_cbranch_scc1(lbl("clamp_wgm_done"))
-                context.s_lshr_b32(s_wgm_eff, s_wgm_eff, 1)
-                context.s_sub_i32(s_log_wgm, s_log_wgm, 1)
-                context.s_branch(lbl("clamp_wgm_loop"))
-                context.label(lbl("clamp_wgm_done"))
+                    # MI300X (gfx942) has 304 CUs total (8 XCCs * 38 CUs)
+                    xccg = wgm_xcc * 38 if wgm_xcc <= 8 else wgm_xcc
+                    magic_m = get_magic_u32(xccg)
+                    effective_wgm = target_wgm if (target_wgm & (target_wgm - 1)) == 0 and target_wgm > 1 else 8
+                    log2_wgm = int(math.log2(effective_wgm))
 
-                # If clamped wgm_eff == 1, fallback to 2D decomposition
-                context.s_cmp_eq_u32(s_wgm_eff, 1)
-                context.s_cbranch_scc1(lbl("wgm_fallback_2d"))
+                    # Tail check: if s_1d >= (s_total_wg >> log2_wgm) << log2_wgm: skip WGMXCC permutation
+                    context.s_lshr_b32(s_lim, s_total_wg, log2_wgm)
+                    context.s_lshl_b32(s_lim, s_lim, log2_wgm)
+                    context.s_cmp_ge_u32(s_1d, s_lim)
+                    context.s_cbranch_scc1(lbl("wgmxcc_skip"))
 
-                # Standard WGM macro-tile mapping:
-                # x_offset = s_1d & (wgm_eff - 1)
-                context.s_sub_i32(stmp, s_wgm_eff, 1)
-                context.s_and_b32(s_rem, s_1d, stmp)
-                # t = s_1d >> log_wgm
-                context.s_lshr_b32(s_q, s_1d, s_log_wgm)
-                # macro_x = t // num_workgroups_y (in s_macro_col)
-                # y_new = t % num_workgroups_y (in sgprs.wg_id_y)
-                context.s_div_u32(s_macro_col, Sgpr(sgprs.wg_id_y), s_q, Sgpr(num_workgroups_y), label_prefix=lbl("wgm_div_"))
-                # x_new = x_offset + (macro_x << log_wgm)
-                context.s_lshl_b32(stmp, s_macro_col, s_log_wgm)
-                context.s_add_i32(Sgpr(sgprs.wg_id_x), s_rem, stmp)
-                context.s_branch(lbl("wgm_remap_end"))
+                    # q = s_1d // xccg
+                    # r = s_1d % xccg
+                    context.s_mul_hi_u32(s_q, s_1d, magic_m)
+                    context.s_mul_i32(stmp, s_q, xccg)
+                    context.s_sub_i32(s_r, s_1d, stmp)
 
-                context.label(lbl("wgm_fallback_2d"))
-                context.s_div_u32(Sgpr(sgprs.wg_id_y), Sgpr(sgprs.wg_id_x), s_1d, Sgpr(num_workgroups_x), label_prefix=lbl("wgm_fallback_div_"))
+                    # s_57 = (q * xccg) + (r >> log2_wgm)
+                    context.s_lshr_b32(s_57, s_r, log2_wgm)
+                    context.s_add_i32(s_57, stmp, s_57)
+
+                    # full_chunk = (s_total_wg // xccg) * xccg
+                    # tail = s_total_wg - full_chunk
+                    # chunk = tail if s_1d >= full_chunk else xccg
+                    context.s_mul_hi_u32(s_stride, s_total_wg, magic_m)
+                    context.s_mul_i32(s_stride, s_stride, xccg)
+                    context.s_sub_i32(stmp, s_total_wg, s_stride)
+                    context.s_cmp_ge_u32(s_1d, s_stride)
+                    context.s_cselect_b32(s_stride, stmp, xccg)
+
+                    # stride = chunk >> log2_wgm
+                    context.s_lshr_b32(s_stride, s_stride, log2_wgm)
+                    # local_rem = s_1d & (effective_wgm - 1)
+                    context.s_and_b32(stmp, s_1d, effective_wgm - 1)
+                    context.s_mul_i32(stmp, s_stride, stmp)
+                    # s_1d = s_57 + stride * local_rem
+                    context.s_add_i32(s_1d, s_57, stmp)
+
+                    context.label(lbl("wgmxcc_skip"))
+                    # Decompose permuted 1D index into (wg_id_x, wg_id_y):
+                    # wg_id_m = s_1d % num_workgroups_x  (row index in sgprs.wg_id_x)
+                    # wg_id_n = s_1d // num_workgroups_x (col index in sgprs.wg_id_y)
+                    context.s_div_u32(Sgpr(sgprs.wg_id_y), Sgpr(sgprs.wg_id_x), s_1d, Sgpr(num_workgroups_x), label_prefix=lbl("wgmxcc_div_"))
+            else:
+                with alloc_tmp_sgpr(8) as stmps:
+                    s_1d, s_w, s_q, s_rem, s_macro_col, s_wgm_eff, s_log_wgm, stmp = stmps.split()
+                    # 1D linear hardware dispatch index: s_1d = wg_id_x + wg_id_y * num_workgroups_x
+                    context.s_mul_i32(s_1d, Sgpr(sgprs.wg_id_y), Sgpr(num_workgroups_x))
+                    context.s_add_i32(s_1d, s_1d, Sgpr(sgprs.wg_id_x))
+
+                    assert (target_wgm & (target_wgm - 1)) == 0, f"WGM must be a power of 2, got {target_wgm}"
+                    # Dynamically clamp wgm_eff <= num_workgroups_x to prevent out-of-bounds mapping
+                    context.s_mov_b32(s_wgm_eff, target_wgm)
+                    context.s_mov_b32(s_log_wgm, int(math.log2(target_wgm)))
+
+                    context.label(lbl("clamp_wgm_loop"))
+                    context.s_cmp_le_u32(s_wgm_eff, Sgpr(num_workgroups_x))
+                    context.s_cbranch_scc1(lbl("clamp_wgm_done"))
+                    context.s_cmp_eq_u32(s_wgm_eff, 1)
+                    context.s_cbranch_scc1(lbl("clamp_wgm_done"))
+                    context.s_lshr_b32(s_wgm_eff, s_wgm_eff, 1)
+                    context.s_sub_i32(s_log_wgm, s_log_wgm, 1)
+                    context.s_branch(lbl("clamp_wgm_loop"))
+                    context.label(lbl("clamp_wgm_done"))
+
+                    # If clamped wgm_eff == 1, fallback to 2D decomposition
+                    context.s_cmp_eq_u32(s_wgm_eff, 1)
+                    context.s_cbranch_scc1(lbl("wgm_fallback_2d"))
+
+                    # Standard WGM macro-tile mapping:
+                    # x_offset = s_1d & (wgm_eff - 1)
+                    context.s_sub_i32(stmp, s_wgm_eff, 1)
+                    context.s_and_b32(s_rem, s_1d, stmp)
+                    # t = s_1d >> log_wgm
+                    context.s_lshr_b32(s_q, s_1d, s_log_wgm)
+                    # macro_x = t // num_workgroups_y (in s_macro_col)
+                    # y_new = t % num_workgroups_y (in sgprs.wg_id_y)
+                    context.s_div_u32(s_macro_col, Sgpr(sgprs.wg_id_y), s_q, Sgpr(num_workgroups_y), label_prefix=lbl("wgm_div_"))
+                    # x_new = x_offset + (macro_x << log_wgm)
+                    context.s_lshl_b32(stmp, s_macro_col, s_log_wgm)
+                    context.s_add_i32(Sgpr(sgprs.wg_id_x), s_rem, stmp)
+                    context.s_branch(lbl("wgm_remap_end"))
+
+                    context.label(lbl("wgm_fallback_2d"))
+                    context.s_div_u32(Sgpr(sgprs.wg_id_y), Sgpr(sgprs.wg_id_x), s_1d, Sgpr(num_workgroups_x), label_prefix=lbl("wgm_fallback_div_"))
             context.label(lbl("wgm_remap_end"))
 
         context.comment("Setup Srd{A, B}")
@@ -2037,9 +2121,25 @@ def gemm(
                 Vgpr(row), vdata, config.lds_offset_bytes[0]
             )
 
-        def make_lw_b_write(row, vdata):
+        stride_lds_elem_b = (
+            config.tile_size[1] + config.lds_pad_bytes[1] // datatype_size(config.b_type)
+            if config.trans_b
+            else config.depth_k + config.lds_pad_bytes[1] // datatype_size(config.b_type)
+        )
+        glvw_bytes_b = config.num_bytes_per_buffer_load[1]
+        dim0_b = config.depth_k if not config.trans_b else config.tile_size[1]
+        num_load_threads0_b = (dim0_b * datatype_size(config.b_type)) // glvw_bytes_b
+        num_load_threads1_b = config.num_workitems // num_load_threads0_b
+        gl_num_elements_b = glvw_bytes_b // datatype_size(config.b_type)
+
+        def make_lw_b_write(row, vdata, const_offset=0):
             return lambda: context.ds_write_inst(config.num_bytes_per_buffer_load[1])(
-                Vgpr(row), vdata, config.lds_offset_bytes[1]
+                Vgpr(row), vdata, config.lds_offset_bytes[1] + const_offset
+            )
+
+        def make_lw_b_write_b32(row, vdata_single, const_offset=0):
+            return lambda: context.ds_write_b32(
+                Vgpr(row), vdata_single, config.lds_offset_bytes[1] + const_offset
             )
 
         def lw_a_gen(g_buf_idx: int = 0):
@@ -2066,7 +2166,13 @@ def gemm(
                         if config.num_bytes_per_buffer_load[1] > 4
                         else Vgpr(vgprs.gl_data_b[g_buf_idx][j][i])
                     )
-                    yield make_lw_b_write(row, vdata)
+                    const_offset = (
+                        (j * num_load_threads1_b * stride_lds_elem_b + i * num_load_threads0_b * gl_num_elements_b)
+                        * datatype_size(config.b_type)
+                        if getattr(config, "direct_to_vgpr_a", False)
+                        else 0
+                    )
+                    yield make_lw_b_write(row, vdata, const_offset)
 
         def make_lw_b_and_reload_write(row, vdata, j, i, num_dwords_per_load):
             def emit():
@@ -2097,6 +2203,7 @@ def gemm(
                     yield make_lw_b_and_reload_write(row, vdata, j, i, num_dwords_b)
 
         def lw_b_write_nodes_gen(g_buf_idx: int = 0):
+            group_idx = 0
             for j, col in enumerate(vgprs.lw_addr_b):
                 for i, row in enumerate(col):
                     vdata = (
@@ -2107,9 +2214,23 @@ def gemm(
                         if config.num_bytes_per_buffer_load[1] > 4
                         else Vgpr(vgprs.gl_data_b[g_buf_idx][j][i])
                     )
-                    yield make_lw_b_write(row, vdata), row, vdata
+                    const_offset = (
+                        (j * num_load_threads1_b * stride_lds_elem_b + i * num_load_threads0_b * gl_num_elements_b)
+                        * datatype_size(config.b_type)
+                        if getattr(config, "direct_to_vgpr_a", False)
+                        else 0
+                    )
+                    if getattr(config, "split_lds_write_b32", False) and config.num_bytes_per_buffer_load[1] == 16:
+                        base_v = vgprs.gl_data_b[g_buf_idx][j][i]
+                        for d in range(4):
+                            v_single = Vgpr(base_v + d)
+                            yield make_lw_b_write_b32(row, v_single, const_offset + d * 4), row, v_single, group_idx, d
+                    else:
+                        yield make_lw_b_write(row, vdata, const_offset), row, vdata, group_idx, 0
+                    group_idx += 1
 
         def reload_b_nodes_gen(g_buf_idx: int = 0):
+            group_idx = 0
             for j, col in enumerate(vgprs.lw_addr_b):
                 for i, row in enumerate(col):
                     num_dwords_b = config.num_bytes_per_buffer_load[1] // 4
@@ -2121,7 +2242,8 @@ def gemm(
                         if num_dwords_b > 1
                         else Vgpr(vgprs.gl_data_b[g_buf_idx][j][i])
                     )
-                    yield make_gl_b_load(vdata, j, i, num_dwords_b), vdata
+                    yield make_gl_b_load(vdata, j, i, num_dwords_b), vdata, group_idx
+                    group_idx += 1
 
         def lw_a(g_buf_idx: int = 0):
             for inst in lw_a_gen(g_buf_idx):
@@ -2591,9 +2713,12 @@ def gemm(
                 for i, row in enumerate(col):
                     context.v_add_u32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_start_addr))
 
-            for j, col in enumerate(vgprs.lw_addr_b):
-                for i, row in enumerate(col):
-                    context.v_add_u32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_start_addr))
+            if getattr(config, "direct_to_vgpr_a", False):
+                context.v_add_u32(Vgpr(vgprs.lw_addr_b[0][0]), Vgpr(vgprs.lw_addr_b[0][0]), Sgpr(sgprs.lds_start_addr))
+            else:
+                for j, col in enumerate(vgprs.lw_addr_b):
+                    for i, row in enumerate(col):
+                        context.v_add_u32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_start_addr))
 
         if not getattr(config, "direct_to_vgpr_a", False):
             # First calculate the write offsets base (which starts at buffer index 0)
@@ -2641,64 +2766,148 @@ def gemm(
             if config.trans_b
             else config.depth_k + config.lds_pad_bytes[1] // datatype_size(config.b_type)
         )
-        for j, col in enumerate(vgprs.lw_addr_b):
-            for i, row in enumerate(col):
-                with alloc_tmp_sgpr(1) as stmp:
-                    context.comment(f"lw_addr_b_{i}_{j}")
-                    context.s_mov_b32(stmp, j * num_load_threads1_b)
-                    context.v_add_u32(Vgpr(row), Vgpr(vgprs.t_col), stmp)
-                    context.s_mov_b32(stmp, stride_lds_elem_b)
-                    context.v_mul_lo_u32(Vgpr(row), Vgpr(row), stmp)
-                    context.s_mov_b32(stmp, i * num_load_threads0_b * gl_num_elements_b)
-                    context.v_add_u32(Vgpr(row), Vgpr(row), stmp)
-                context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_row))
-                context.v_mul_lo_u32(Vgpr(row), Vgpr(row), datatype_size(config.b_type))
+        if getattr(config, "direct_to_vgpr_a", False):
+            row = vgprs.lw_addr_b[0][0]
+            with alloc_tmp_sgpr(1) as stmp:
+                context.s_mov_b32(stmp, stride_lds_elem_b)
+                context.v_mul_lo_u32(Vgpr(row), Vgpr(vgprs.t_col), stmp)
+            context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_row))
+            context.v_mul_lo_u32(Vgpr(row), Vgpr(row), datatype_size(config.b_type))
+        else:
+            for j, col in enumerate(vgprs.lw_addr_b):
+                for i, row in enumerate(col):
+                    with alloc_tmp_sgpr(1) as stmp:
+                        context.comment(f"lw_addr_b_{i}_{j}")
+                        context.s_mov_b32(stmp, j * num_load_threads1_b)
+                        context.v_add_u32(Vgpr(row), Vgpr(vgprs.t_col), stmp)
+                        context.s_mov_b32(stmp, stride_lds_elem_b)
+                        context.v_mul_lo_u32(Vgpr(row), Vgpr(row), stmp)
+                        context.s_mov_b32(stmp, i * num_load_threads0_b * gl_num_elements_b)
+                        context.v_add_u32(Vgpr(row), Vgpr(row), stmp)
+                    context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_row))
+                    context.v_mul_lo_u32(Vgpr(row), Vgpr(row), datatype_size(config.b_type))
 
         # Perform prefetch loop config.vmem_stage times
         if opt.map_k_idx:
             set_next_gl_soffsets_from_k_idx(0)
 
         if getattr(config, "direct_to_vgpr_a", False):
-            if not config.trans_a:
-                context.comment("DTVA NN prefetch: issue Tile 0 A (all 4 steps) and B")
-                for u in range(config.num_unrolled_iters):
-                    for inst in gl_a_nn_step_gen(target_buf=u, u=u):
+            if config.single_buffer_lds:
+                if not config.trans_a:
+                    context.comment("DTVA NN prefetch: issue Tile 0 A (all 4 steps) and B")
+                    for u in range(config.num_unrolled_iters):
+                        for inst in gl_a_nn_step_gen(target_buf=u, u=u):
+                            inst()
+                else:
+                    context.comment("DTVA prefetch: issue Tile 0 A pair 0, pair 1 and B")
+                    for inst in gl_a_pair_gen(0, const_base=0):
                         inst()
-            else:
-                context.comment("DTVA prefetch: issue Tile 0 A pair 0, pair 1 and B")
-                for inst in gl_a_pair_gen(0, const_base=0):
-                    inst()
-                for inst in gl_a_pair_gen(1, const_base=0):
-                    inst()
-            gl_b(0)
+                    for inst in gl_a_pair_gen(1, const_base=0):
+                        inst()
+                gl_b(0)
 
-            context.comment("DTVA prefetch: wait for Tile 0 loads")
-            context.s_waitcnt(vmcnt=0)
-
-            context.comment("DTVA prefetch: write Tile 0 B to LDS")
-            lw_b(0)
-            swap_lds_write_addr()
-
-            if opt.map_k_idx:
-                set_next_gl_soffset_a_from_k_idx(1 * config.depth_k)
-                set_next_gl_soffset_b_from_k_idx(1 * config.depth_k)
-            else:
-                gl_increments_a()
-                gl_increments_b()
-
-            context.comment("DTVA prefetch: issue Tile 1 B")
-            gl_b(0)
-
-            if opt.map_k_idx:
-                set_next_gl_soffset_b_from_k_idx(2 * config.depth_k)
-            else:
-                gl_increments_b()
-
-            context.comment("DTVA prefetch: sync LDS for B")
-            context.s_waitcnt(lgkmcnt=0)
-            context.s_barrier()
-            if not config.single_buffer_lds:
+                context.comment("DTVA prefetch: wait for Tile 0 loads")
                 context.s_waitcnt(vmcnt=0)
+
+                context.comment("DTVA prefetch: write Tile 0 B to LDS")
+                lw_b(0)
+                swap_lds_write_addr()
+
+                if opt.map_k_idx:
+                    set_next_gl_soffset_a_from_k_idx(1 * config.depth_k)
+                    set_next_gl_soffset_b_from_k_idx(1 * config.depth_k)
+                else:
+                    gl_increments_a()
+                    gl_increments_b()
+
+                context.comment("DTVA prefetch: issue Tile 1 B")
+                gl_b(0)
+
+                if opt.map_k_idx:
+                    set_next_gl_soffset_b_from_k_idx(2 * config.depth_k)
+                else:
+                    gl_increments_b()
+
+                if getattr(config, "dtva_pgr2", False):
+                    context.comment("DTVA PGR2 prefetch: issue Tile 1 A pair 0 -> valu_a[2]")
+                    for inst in gl_a_pair_gen(0, const_base=0, target_buf_idx=2):
+                        inst()
+
+                context.comment("DTVA prefetch: sync LDS for B")
+                context.s_waitcnt(lgkmcnt=0)
+                context.s_barrier()
+            else:
+                # PGR2 Double-Buffered LDS + 2-Stage VGPR Staging Prologue
+                context.comment("PGR2 DTVA prefetch: issue Tile 0 A and Tile 0 B")
+                if not config.trans_a:
+                    for u in range(config.num_unrolled_iters):
+                        for inst in gl_a_nn_step_gen(target_buf=u, u=u):
+                            inst()
+                else:
+                    for inst in gl_a_pair_gen(0, const_base=0):
+                        inst()
+                    for inst in gl_a_pair_gen(1, const_base=0):
+                        inst()
+                gl_b(0)
+
+                context.comment("PGR2 DTVA prefetch: wait for Tile 0 loads")
+                context.s_waitcnt(vmcnt=0)
+
+                context.comment("PGR2 DTVA prefetch: write Tile 0 B to LDS Buffer 0")
+                lw_b(0)
+
+                # Advance lw_addr_b to LDS Buffer 1
+                swap_lds_write_addr()
+
+                if opt.map_k_idx:
+                    set_next_gl_soffset_a_from_k_idx(1 * config.depth_k)
+                    set_next_gl_soffset_b_from_k_idx(1 * config.depth_k)
+                else:
+                    gl_increments_a()
+                    gl_increments_b()
+
+                context.comment("PGR2 DTVA prefetch: issue Tile 1 B -> gl_data_b[1]")
+                gl_b(1)
+
+                context.comment("PGR2 DTVA prefetch: wait for Tile 1 B")
+                context.s_waitcnt(vmcnt=0)
+
+                context.comment("PGR2 DTVA prefetch: write Tile 1 B to LDS Buffer 1")
+                lw_b(1)
+
+                # Reset lw_addr_b back to LDS Buffer 0
+                context.comment("PGR2 DTVA prefetch: reset lw_addr_b back to Buffer 0")
+                with alloc_tmp_sgpr(1) as stmp:
+                    context.s_mov_b32(stmp, -config.lds_swap_offset_bytes)
+                    context.v_add_i32(Vgpr(vgprs.lw_addr_b[0][0]), Vgpr(vgprs.lw_addr_b[0][0]), stmp)
+
+                # Wait for both LDS writes to complete and sync workgroup
+                context.comment("PGR2 DTVA prefetch: sync LDS for Buffer 0 & Buffer 1")
+                context.s_waitcnt(lgkmcnt=0)
+                context.s_barrier()
+
+                # Issue Tile 2 B into gl_data_b[0] and Tile 3 B into gl_data_b[1] (staged in VGPR!)
+                if opt.map_k_idx:
+                    set_next_gl_soffset_b_from_k_idx(2 * config.depth_k)
+                else:
+                    gl_increments_b()
+
+                context.comment("PGR2 DTVA prefetch: issue Tile 2 B -> gl_data_b[0] (VGPR staged)")
+                gl_b(0)
+
+                if opt.map_k_idx:
+                    set_next_gl_soffset_b_from_k_idx(3 * config.depth_k)
+                else:
+                    gl_increments_b()
+
+                context.comment("PGR2 DTVA prefetch: issue Tile 3 B -> gl_data_b[1] (VGPR staged)")
+                gl_b(1)
+
+                # Set next reload offset ready for Tile 4 in Iteration 0 Step 2
+                if opt.map_k_idx:
+                    set_next_gl_soffset_b_from_k_idx(4 * config.depth_k)
+                else:
+                    gl_increments_b()
         elif config.single_buffer_lds and config.vmem_stage >= 2:
             # Triple-buffered VMEM prefetch for single-buffered LDS:
             # Issue Tile 0 -> buf 0
@@ -3357,9 +3566,12 @@ def gemm(
                     for i, row in enumerate(col):
                         context.v_add_i32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_write_diff))
 
-            for j, col in enumerate(vgprs.lw_addr_b):
-                for i, row in enumerate(col):
-                    context.v_add_i32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_write_diff))
+            if getattr(config, "direct_to_vgpr_a", False):
+                context.v_add_i32(Vgpr(vgprs.lw_addr_b[0][0]), Vgpr(vgprs.lw_addr_b[0][0]), Sgpr(sgprs.lds_write_diff))
+            else:
+                for j, col in enumerate(vgprs.lw_addr_b):
+                    for i, row in enumerate(col):
+                        context.v_add_i32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_write_diff))
 
         from generator.scheduler import (
             InstructionNode,
@@ -3635,6 +3847,16 @@ def gemm(
                                     context.s_waitcnt(vmcnt=step_wait)
                                     loop_tracker.record_waitcnt(vmcnt=step_wait)
                                 perm_nodes = make_perm_nodes_a(a_comp_base + u)
+                            else:
+                                if u == 0:
+                                    n_loads_a = 2 * config.wave_tiling[0]
+                                    n_loads_b = len(vgprs.lw_addr_b)
+                                    if getattr(config, "dtva_pgr2", False):
+                                        step_wait = n_loads_a + n_loads_b
+                                    else:
+                                        step_wait = (n_loads_a // 2) + n_loads_b
+                                    context.s_waitcnt(vmcnt=step_wait)
+                                    loop_tracker.record_waitcnt(vmcnt=step_wait)
 
                             if (u == 2 or u == 0) and dag_scheduler.policy != SchedulingPolicy.COLUMN_PIPELINE:
                                 context.s_waitcnt(lgkmcnt=0)
@@ -3669,28 +3891,23 @@ def gemm(
                                 else:
                                     gl_a_insts = []
                             else:
-                                if u == 0:
-                                    target_buf = a_load_base + 0
-                                    pair_idx = 0
-                                    start_row = 0
-                                    count = chunk
-                                elif u == 1:
-                                    target_buf = a_load_base + 0
-                                    pair_idx = 0
-                                    start_row = chunk
-                                    count = max(0, config.wave_tiling[0] - chunk)
-                                elif u == 2:
-                                    target_buf = a_load_base + 1
-                                    pair_idx = 1
-                                    start_row = 0
-                                    count = chunk
-                                else:  # u == 3
-                                    target_buf = a_load_base + 1
-                                    pair_idx = 1
-                                    start_row = chunk
-                                    count = max(0, config.wave_tiling[0] - chunk)
-
-                                gl_a_insts = list(gl_a_chunk_gen(target_buf, pair_idx, start_row, count, const_base=0))
+                                if getattr(config, "dtva_pgr2", False):
+                                    tile_k_bytes = config.depth_k * datatype_size(config.a_type)
+                                    if u == 0:
+                                        # Issue next tile's pair 1 into the other buffer's second slot (retired at u=3 of prev iter)
+                                        gl_a_insts = list(gl_a_pair_gen(1, const_base=0, target_buf_idx=a_load_base + 1))
+                                    elif u == 2:
+                                        # Issue next-next tile's pair 0 into current buffer's first slot (retired at u=1 of curr iter)
+                                        gl_a_insts = list(gl_a_pair_gen(0, const_base=tile_k_bytes, target_buf_idx=a_comp_base + 0))
+                                    else:
+                                        gl_a_insts = []
+                                else:
+                                    if u == 0:
+                                        gl_a_insts = list(gl_a_pair_gen(0, const_base=0, target_buf_idx=a_load_base + 0))
+                                    elif u == 1:
+                                        gl_a_insts = list(gl_a_pair_gen(1, const_base=0, target_buf_idx=a_load_base + 1))
+                                    else:
+                                        gl_a_insts = []
 
                             gl_nodes = [
                                 InstructionNode(
@@ -3707,7 +3924,7 @@ def gemm(
                             lw_nodes = []
                             reload_nodes = []
                             vmcnt_wait_val = None
-                            is_lw_step = (u == 0) if not config.single_buffer_lds else (u == 2)
+                            is_lw_step = (u == 2) if getattr(config, "direct_to_vgpr_a", False) else ((u == 0) if not config.single_buffer_lds else (u == 2))
                             if is_lw_step:
                                 lw_nodes = [
                                     InstructionNode(
@@ -3715,11 +3932,13 @@ def gemm(
                                         emit_fn=inst_fn,
                                         latency=20,
                                         use_regs=[Vgpr(row), vdata],
-                                        consumed_tokens=[BufferToken(BufferTokenType.VMEM_VGPR, slot_id=0, version=u)],
-                                        produced_tokens=[BufferToken(BufferTokenType.LDS_PARTITION, slot_id=0, version=u)],
-                                        desc=f"lw_b_u{u}",
+                                        consumed_tokens=[BufferToken(BufferTokenType.VMEM_VGPR, slot_id=lw_buf_idx, version=u)],
+                                        produced_tokens=[BufferToken(BufferTokenType.LDS_PARTITION, slot_id=lw_buf_idx, version=u)],
+                                        desc=f"lw_b_u{u}_g{g}_d{d}",
+                                        group_idx=g,
+                                        dword_idx=d,
                                     )
-                                    for inst_fn, row, vdata in lw_b_write_nodes_gen(0)
+                                    for inst_fn, row, vdata, g, d in lw_b_write_nodes_gen(lw_buf_idx)
                                 ]
                                 reload_nodes = [
                                     InstructionNode(
@@ -3727,12 +3946,23 @@ def gemm(
                                         emit_fn=inst_fn,
                                         latency=300,
                                         def_regs=[vdata],
-                                        produced_tokens=[BufferToken(BufferTokenType.VMEM_VGPR, slot_id=0, version=u)],
-                                        desc=f"reload_b_u{u}",
+                                        produced_tokens=[BufferToken(BufferTokenType.VMEM_VGPR, slot_id=lw_buf_idx, version=u)],
+                                        desc=f"reload_b_u{u}_g{g}",
+                                        group_idx=g,
                                     )
-                                    for inst_fn, vdata in reload_b_nodes_gen(0)
+                                    for inst_fn, vdata, g in reload_b_nodes_gen(lw_buf_idx)
                                 ]
-                                if config.single_buffer_lds:
+                                if getattr(config, "direct_to_vgpr_a", False):
+                                    if not config.single_buffer_lds:
+                                        vmcnt_wait_val = 2 * config.wave_tiling[0]
+                                    else:
+                                        if not config.trans_a:
+                                            vmcnt_wait_val = 16 if iter_k == 0 else None
+                                        else:
+                                            n_loads_a = 2 * config.wave_tiling[0]
+                                            n_loads_b = len(vgprs.lw_addr_b)
+                                            vmcnt_wait_val = (n_loads_a + n_loads_b) - 1
+                                elif config.single_buffer_lds:
                                     if not config.trans_a:
                                         vmcnt_wait_val = 16 if iter_k == 0 else None
                                     else:
@@ -3740,7 +3970,7 @@ def gemm(
                                 else:
                                     if iter_k > 0:
                                         vmcnt_wait_val = 2 * config.wave_tiling[0]
-                            elif u == 0 and iter_k > 0 and config.single_buffer_lds:
+                            elif u == 0 and iter_k > 0 and config.single_buffer_lds and not getattr(config, "direct_to_vgpr_a", False):
                                 if not config.trans_a:
                                     vmcnt_wait_val = None
                                 else:
@@ -3764,7 +3994,8 @@ def gemm(
 
                             if is_lw_step:
                                 if opt.map_k_idx:
-                                    set_next_gl_soffset_b_from_k_idx(3 * config.depth_k)
+                                    offset_k = (4 if (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds) else 3) * config.depth_k
+                                    set_next_gl_soffset_b_from_k_idx(offset_k)
                                 else:
                                     gl_increments_b()
 
@@ -3846,9 +4077,11 @@ def gemm(
                                             use_regs=[Vgpr(row), vdata],
                                             consumed_tokens=[BufferToken(BufferTokenType.VMEM_VGPR, slot_id=0, version=u)],
                                             produced_tokens=[BufferToken(BufferTokenType.LDS_PARTITION, slot_id=0, version=u)],
-                                            desc=f"lw_b_u{u}",
+                                            desc=f"lw_b_u{u}_g{g}_d{d}",
+                                            group_idx=g,
+                                            dword_idx=d,
                                         )
-                                        for inst_fn, row, vdata in lw_b_write_nodes_gen(0)
+                                        for inst_fn, row, vdata, g, d in lw_b_write_nodes_gen(0)
                                     ]
                                     reload_nodes = [
                                         InstructionNode(
@@ -3857,9 +4090,10 @@ def gemm(
                                             latency=300,
                                             def_regs=[vdata],
                                             produced_tokens=[BufferToken(BufferTokenType.VMEM_VGPR, slot_id=0, version=u)],
-                                            desc=f"reload_b_u{u}",
+                                            desc=f"reload_b_u{u}_g{g}",
+                                            group_idx=g,
                                         )
-                                        for inst_fn, vdata in reload_b_nodes_gen(0)
+                                        for inst_fn, vdata, g in reload_b_nodes_gen(0)
                                     ]
                                     vmcnt_wait_val = len(list(gl_a_pair_gen(0)))
 
@@ -4035,8 +4269,9 @@ def gemm(
 
         if getattr(config, "direct_to_vgpr_a", False):
             context.label(lbl("outer_loop"))
+            lw_idx_1 = 0 if config.single_buffer_lds else 1
             generate_loop_iteration(lw_buf_idx=0, gl_buf_idx=0, iter_k=0)
-            generate_loop_iteration(lw_buf_idx=0, gl_buf_idx=1, jump_target=lbl("outer_loop"), iter_k=1)
+            generate_loop_iteration(lw_buf_idx=lw_idx_1, gl_buf_idx=1, jump_target=lbl("outer_loop"), iter_k=1)
 
             context.label(lbl("prefetch_last_loop_1"))
             emit_dtva_last_loop(comp_base=0)
