@@ -18,7 +18,7 @@ def main():
 
     for wgm in [1, 4, 8, 16, 32]:
         for xcc in [1, 8]:
-            name = f"hgemm_tn_512x128x64_wt8x8_p16_wgm{wgm}_xcc{xcc}"
+            name = f"hgemm_tn_512x128x64_wt8x8_p8_wgm{wgm}_xcc{xcc}"
             k = GemmKernel(name=name, target=GFX942)
             k.set_inputs(
                 A=Tensor(shape=(block_tile[0], block_tile[1]), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
@@ -43,7 +43,7 @@ def main():
                 ds_read_b128=True,
                 direct_to_vgpr_a=True,
                 stagger_u=0,
-                lds_pad_b=16,
+                lds_pad_b=8,
                 split_lds_write_b32=True,
                 dtva_pgr2=True,
                 scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,

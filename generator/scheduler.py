@@ -298,6 +298,39 @@ class WaitcntTracker:
                         self.pending_defs.pop(k, None)
             self.active_lgkm_ops = len(self.in_flight_lgkm)
 
+    def get_needed_lgkm_wait(self, nodes: List[InstructionNode]) -> Optional[int]:
+        """Calculates needed lgkmcnt threshold for consumed LDS reads without emitting."""
+        needed: Optional[int] = None
+        for node in nodes:
+            for reg in node.use_regs:
+                for k in self._get_reg_keys(reg):
+                    op = self.reg_producer.get(k)
+                    if op is not None and op in self.in_flight_lgkm:
+                        idx = self.in_flight_lgkm.index(op)
+                        remaining = len(self.in_flight_lgkm) - 1 - idx
+                        if needed is None or remaining < needed:
+                            needed = remaining
+                    elif self.pending_defs.get(k) == InstType.LDS_READ:
+                        needed = 0
+        return needed
+
+    def emit_combined_waitcnt(self, ctx: GpuContext, vmcnt: Optional[int] = None, lgkmcnt: Optional[int] = None):
+        """Emits a single s_waitcnt combining vmcnt and lgkmcnt, updating internal scoreboard."""
+        emit_vm = vmcnt
+        if emit_vm is not None and self.guaranteed_vmcnt is not None and emit_vm >= self.guaranteed_vmcnt:
+            emit_vm = None
+
+        emit_lgkm = lgkmcnt
+        if emit_lgkm is not None and self.guaranteed_lgkmcnt is not None and emit_lgkm >= self.guaranteed_lgkmcnt:
+            emit_lgkm = None
+
+        if emit_vm is not None or emit_lgkm is not None:
+            ctx.s_waitcnt(vmcnt=emit_vm, lgkmcnt=emit_lgkm)
+            if emit_vm is not None:
+                self.record_waitcnt(vmcnt=emit_vm)
+            if emit_lgkm is not None:
+                self.record_waitcnt(lgkmcnt=emit_lgkm)
+
     def wait_all_reads_for_nodes(self, ctx: GpuContext, nodes: List[InstructionNode]):
         """
         Batches waitcnt for all in-flight LDS reads consumed by a set of nodes (e.g. all MFMAs in a step).
@@ -719,17 +752,23 @@ class ModuloPipelineScheduler:
 
             # Issue column by column with fine-grained intra-column interleaving:
             for c in range(num_cols):
-                if c in per_col_vmcnt:
-                    ctx.s_waitcnt(vmcnt=per_col_vmcnt[c])
-                    tracker.record_waitcnt(vmcnt=per_col_vmcnt[c])
-                elif vmcnt_wait is not None and c == start_lw_col:
-                    ctx.s_waitcnt(vmcnt=vmcnt_wait)
-                    tracker.record_waitcnt(vmcnt=vmcnt_wait)
+                # Optimize waitcnt: Batch wait for all step's LDS read inputs at column 0
+                # Combine vmcnt and lgkmcnt into a single s_waitcnt if both are pending at the same column.
+                c_vmcnt = per_col_vmcnt.get(c, vmcnt_wait if c == start_lw_col else None)
+                if c == start_lw_col and vmcnt_wait is not None:
                     vmcnt_wait = None
 
-                # Progressive wait for only current column's MFMA input reads:
-                if mfma_cols[c]:
-                    tracker.wait_all_reads_for_nodes(ctx, mfma_cols[c])
+                c_lgkmcnt = None
+                if c == 0:
+                    # At column 0, wait for all MFMA inputs of the step (LDS reads from prior step completed long ago)
+                    all_step_mfmas = [m for col in mfma_cols for m in col]
+                    c_lgkmcnt = tracker.get_needed_lgkm_wait(all_step_mfmas)
+                elif mfma_cols[c]:
+                    # For later columns, only check if anything unexpected is still unretired
+                    c_lgkmcnt = tracker.get_needed_lgkm_wait(mfma_cols[c])
+
+                if c_vmcnt is not None or c_lgkmcnt is not None:
+                    tracker.emit_combined_waitcnt(ctx, vmcnt=c_vmcnt, lgkmcnt=c_lgkmcnt)
 
                 mem_ops_pre = col_reads[c] + col_gl_pre[c]
                 mem_ops_post = col_gl_post[c]

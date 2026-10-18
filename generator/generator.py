@@ -2155,7 +2155,7 @@ def gemm(
                     )
                     yield make_lw_a_write(row, vdata)
 
-        def lw_b_gen(g_buf_idx: int = 0):
+        def lw_b_gen(g_buf_idx: int = 0, lds_buf_idx: int = 0):
             for j, col in enumerate(vgprs.lw_addr_b):
                 for i, row in enumerate(col):
                     vdata = (
@@ -2172,6 +2172,8 @@ def gemm(
                         if getattr(config, "direct_to_vgpr_a", False)
                         else 0
                     )
+                    if getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds:
+                        const_offset += lds_buf_idx * config.lds_swap_offset_bytes
                     yield make_lw_b_write(row, vdata, const_offset)
 
         def make_lw_b_and_reload_write(row, vdata, j, i, num_dwords_per_load):
@@ -2202,7 +2204,7 @@ def gemm(
                     )
                     yield make_lw_b_and_reload_write(row, vdata, j, i, num_dwords_b)
 
-        def lw_b_write_nodes_gen(g_buf_idx: int = 0):
+        def lw_b_write_nodes_gen(g_buf_idx: int = 0, lds_buf_idx: int = 0):
             group_idx = 0
             for j, col in enumerate(vgprs.lw_addr_b):
                 for i, row in enumerate(col):
@@ -2220,6 +2222,8 @@ def gemm(
                         if getattr(config, "direct_to_vgpr_a", False)
                         else 0
                     )
+                    if getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds:
+                        const_offset += lds_buf_idx * config.lds_swap_offset_bytes
                     if getattr(config, "split_lds_write_b32", False) and config.num_bytes_per_buffer_load[1] == 16:
                         base_v = vgprs.gl_data_b[g_buf_idx][j][i]
                         for d in range(4):
@@ -2249,8 +2253,8 @@ def gemm(
             for inst in lw_a_gen(g_buf_idx):
                 inst()
 
-        def lw_b(g_buf_idx: int = 0):
-            for inst in lw_b_gen(g_buf_idx):
+        def lw_b(g_buf_idx: int = 0, lds_buf_idx: int = 0):
+            for inst in lw_b_gen(g_buf_idx, lds_buf_idx):
                 inst()
         context.label(lbl("addr_calculations"))
         if getattr(config, "direct_to_vgpr_a", False):
@@ -2854,10 +2858,12 @@ def gemm(
                 context.s_waitcnt(vmcnt=0)
 
                 context.comment("PGR2 DTVA prefetch: write Tile 0 B to LDS Buffer 0")
-                lw_b(0)
-
-                # Advance lw_addr_b to LDS Buffer 1
-                swap_lds_write_addr()
+                if getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds:
+                    lw_b(0, lds_buf_idx=0)
+                else:
+                    lw_b(0)
+                    # Advance lw_addr_b to LDS Buffer 1
+                    swap_lds_write_addr()
 
                 if opt.map_k_idx:
                     set_next_gl_soffset_a_from_k_idx(1 * config.depth_k)
@@ -2873,13 +2879,15 @@ def gemm(
                 context.s_waitcnt(vmcnt=0)
 
                 context.comment("PGR2 DTVA prefetch: write Tile 1 B to LDS Buffer 1")
-                lw_b(1)
-
-                # Reset lw_addr_b back to LDS Buffer 0
-                context.comment("PGR2 DTVA prefetch: reset lw_addr_b back to Buffer 0")
-                with alloc_tmp_sgpr(1) as stmp:
-                    context.s_mov_b32(stmp, -config.lds_swap_offset_bytes)
-                    context.v_add_i32(Vgpr(vgprs.lw_addr_b[0][0]), Vgpr(vgprs.lw_addr_b[0][0]), stmp)
+                if getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds:
+                    lw_b(1, lds_buf_idx=1)
+                else:
+                    lw_b(1)
+                    # Reset lw_addr_b back to LDS Buffer 0
+                    context.comment("PGR2 DTVA prefetch: reset lw_addr_b back to Buffer 0")
+                    with alloc_tmp_sgpr(1) as stmp:
+                        context.s_mov_b32(stmp, -config.lds_swap_offset_bytes)
+                        context.v_add_i32(Vgpr(vgprs.lw_addr_b[0][0]), Vgpr(vgprs.lw_addr_b[0][0]), stmp)
 
                 # Wait for both LDS writes to complete and sync workgroup
                 context.comment("PGR2 DTVA prefetch: sync LDS for Buffer 0 & Buffer 1")
@@ -3301,11 +3309,12 @@ def gemm(
             context.s_mov_b32(Sgpr(sgprs.lds_read_diff), 0)
             context.s_mov_b32(Sgpr(sgprs.lds_write_diff), 0)
         elif config.vmem_stage == 1 or getattr(config, "direct_to_vgpr_a", False):
-            context.s_mov_b32(Sgpr(sgprs.lds_read_diff), -config.lds_swap_offset_bytes)
-            context.s_mov_b32(
-                Sgpr(sgprs.lds_write_diff),
-                -config.lds_swap_offset_bytes if getattr(config, "direct_to_vgpr_a", False) else config.lds_swap_offset_bytes,
-            )
+            if not (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds):
+                context.s_mov_b32(Sgpr(sgprs.lds_read_diff), -config.lds_swap_offset_bytes)
+                context.s_mov_b32(
+                    Sgpr(sgprs.lds_write_diff),
+                    -config.lds_swap_offset_bytes if getattr(config, "direct_to_vgpr_a", False) else config.lds_swap_offset_bytes,
+                )
 
         from generator.scheduler import SchedulingPolicy
         is_cross_plr = bool(
@@ -3682,12 +3691,21 @@ def gemm(
                 unrolled_lr_offset_a += config.mfma[3] * datatype_size(config.a_type)
             return nodes
 
-        def make_lr_nodes_b(k: int, u: int, g_buf: int):
+        def make_lr_nodes_b(k: int, u: int, g_buf: int, lds_buf_idx: Optional[int] = None):
             nodes = []
             nonlocal unrolled_lr_offset_b
+            if getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds and lds_buf_idx is not None:
+                buf_offset = lds_buf_idx * config.lds_swap_offset_bytes
+                if getattr(config, "ds_read_b128", False):
+                    curr_offset = buf_offset + (2 * step_k_bytes_b if k == 1 else 0)
+                else:
+                    curr_offset = buf_offset + unrolled_lr_offset_b
+            else:
+                curr_offset = unrolled_lr_offset_b
+
             for j, col in enumerate(vgprs.valu_b[k]):
                 for i, row in enumerate(col):
-                    fn = make_lr_b_read(row, j, i, unrolled_lr_offset_b)
+                    fn = make_lr_b_read(row, j, i, curr_offset)
                     dst = (
                         VgprRange(row, 4)
                         if config.vector_ds_read
@@ -3723,13 +3741,13 @@ def gemm(
                 )
             return nodes
 
-        def emit_dtva_last_loop(comp_base: int):
+        def emit_dtva_last_loop(comp_base: int, lds_buf_idx: int = 0):
             nonlocal unrolled_lr_offset_b
             if getattr(config, "ds_read_b128", False):
                 unrolled_lr_offset_b = 2 * step_k_bytes_b if config.vector_ds_read else 0
             else:
                 unrolled_lr_offset_b = 64
-            context.comment(f"DTVA last loop (comp_base={comp_base})")
+            context.comment(f"DTVA last loop (comp_base={comp_base}, lds_buf_idx={lds_buf_idx})")
             context.s_waitcnt(vmcnt=0, lgkmcnt=0)
             loop_tracker = WaitcntTracker()
             for u in range(config.num_unrolled_iters):
@@ -3743,7 +3761,8 @@ def gemm(
                 lr_nodes_b = []
                 if getattr(config, "ds_read_b128", False):
                     if u == 1:
-                        lr_nodes_b = make_lr_nodes_b(1, u, 0)
+                        lds_buf = lds_buf_idx if (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds) else None
+                        lr_nodes_b = make_lr_nodes_b(1, u, 0, lds_buf_idx=lds_buf)
                 else:
                     if u == 0:
                         lr_nodes_b = make_lr_nodes_b(2, u, 0)
@@ -3845,6 +3864,7 @@ def gemm(
                         chunk = max(1, config.wave_tiling[0] // 2)
 
                         for u in range(config.num_unrolled_iters):
+                            vmcnt_wait_val = None
                             if getattr(config, "direct_to_vgpr_a", False) and not getattr(config, "ds_read_b128", False):
                                 if u == 0:
                                     unrolled_lr_offset_b = 64
@@ -3863,8 +3883,13 @@ def gemm(
                                         step_wait = ((n_loads_a // 2) + len(vgprs.lw_addr_b)) if not config.single_buffer_lds else (n_loads_a + n_loads_b)
                                     else:
                                         step_wait = (n_loads_a // 2) + n_loads_b
-                                    context.s_waitcnt(vmcnt=step_wait)
-                                    loop_tracker.record_waitcnt(vmcnt=step_wait)
+                                    # For COLUMN_PIPELINE, step_wait will be handled inside schedule_loop_step at col 0
+                                    # to allow combining s_waitcnt vmcnt(...) lgkmcnt(...)
+                                    if dag_scheduler.policy != SchedulingPolicy.COLUMN_PIPELINE:
+                                        context.s_waitcnt(vmcnt=step_wait)
+                                        loop_tracker.record_waitcnt(vmcnt=step_wait)
+                                    else:
+                                        vmcnt_wait_val = step_wait
 
                             if (u == 2 or u == 0) and dag_scheduler.policy != SchedulingPolicy.COLUMN_PIPELINE:
                                 context.s_waitcnt(lgkmcnt=0)
@@ -3880,9 +3905,11 @@ def gemm(
                             lr_nodes_b = []
                             if getattr(config, "ds_read_b128", False):
                                 if u == 1:
-                                    lr_nodes_b = make_lr_nodes_b(1, u, lw_buf_idx)
+                                    lds_buf = (iter_k % 2) if (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds) else None
+                                    lr_nodes_b = make_lr_nodes_b(1, u, lw_buf_idx, lds_buf_idx=lds_buf)
                                 elif u == 3:
-                                    lr_nodes_b = make_lr_nodes_b(0, u, lw_buf_idx)
+                                    lds_buf = ((iter_k + 1) % 2) if (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds) else None
+                                    lr_nodes_b = make_lr_nodes_b(0, u, lw_buf_idx, lds_buf_idx=lds_buf)
                             else:
                                 if u == 0:
                                     lr_nodes_b = make_lr_nodes_b(2, u, lw_buf_idx)
@@ -3931,9 +3958,9 @@ def gemm(
 
                             lw_nodes = []
                             reload_nodes = []
-                            vmcnt_wait_val = None
                             is_lw_step = (u == 2) if getattr(config, "direct_to_vgpr_a", False) else ((u == 0) if not config.single_buffer_lds else (u == 2))
                             if is_lw_step:
+                                lds_w_buf = lw_buf_idx if (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds) else 0
                                 lw_nodes = [
                                     InstructionNode(
                                         inst_type=InstType.LDS_WRITE,
@@ -3946,7 +3973,7 @@ def gemm(
                                         group_idx=g,
                                         dword_idx=d,
                                     )
-                                    for inst_fn, row, vdata, g, d in lw_b_write_nodes_gen(lw_buf_idx)
+                                    for inst_fn, row, vdata, g, d in lw_b_write_nodes_gen(lw_buf_idx, lds_buf_idx=lds_w_buf)
                                 ]
                                 reload_nodes = [
                                     InstructionNode(
@@ -4011,8 +4038,9 @@ def gemm(
                                 context.s_waitcnt(lgkmcnt=0)
                                 loop_tracker.record_waitcnt(lgkmcnt=0)
                                 context.s_barrier()
-                                swap_lds_addr()
-                                unrolled_lr_offset_b = 0
+                                if not (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds):
+                                    swap_lds_addr()
+                                    unrolled_lr_offset_b = 0
                     else:
                         if is_cross_plr:
                             if config.vector_ds_read:
@@ -4282,12 +4310,12 @@ def gemm(
             generate_loop_iteration(lw_buf_idx=lw_idx_1, gl_buf_idx=1, jump_target=lbl("outer_loop"), iter_k=1)
 
             context.label(lbl("prefetch_last_loop_1"))
-            emit_dtva_last_loop(comp_base=0)
+            emit_dtva_last_loop(comp_base=0, lds_buf_idx=0)
             context.s_branch(lbl("end_last_loop"))
 
             context.label(lbl("prefetch_last_loop_0"))
             base_0 = 4 if not config.trans_a else 2
-            emit_dtva_last_loop(comp_base=base_0)
+            emit_dtva_last_loop(comp_base=base_0, lds_buf_idx=1)
 
             context.s_branch(lbl("end_last_loop"))
         elif config.single_buffer_lds and config.vmem_stage >= 2:
