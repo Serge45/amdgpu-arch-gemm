@@ -695,6 +695,12 @@ class ModuloPipelineScheduler:
                 and len(lw_nodes) == 4 * n_reload
                 and num_cols >= n_reload
             )
+            is_split_b64 = (
+                lw_nodes
+                and reload_nodes
+                and len(lw_nodes) == 2 * n_reload
+                and num_cols >= n_reload
+            )
             is_1to1 = (
                 lw_nodes
                 and reload_nodes
@@ -702,15 +708,16 @@ class ModuloPipelineScheduler:
                 and num_cols >= len(lw_nodes)
             )
 
-            if is_split_b32:
-                # Fine-grained pipelined issue with 4x ds_write_b32 per reload:
+            if is_split_b32 or is_split_b64:
+                # Fine-grained pipelined issue with 4x ds_write_b32 or 2x ds_write_b64 per reload:
                 # Distribute write groups & reloads evenly across columns.
                 col_stride = num_cols // n_reload
+                writes_per_group = 4 if is_split_b32 else 2
                 for g in range(n_reload):
                     c = g * col_stride
                     group_writes = [node for node in lw_nodes if getattr(node, "group_idx", None) == g]
                     if not group_writes:
-                        group_writes = lw_nodes[g * 4 : (g + 1) * 4]
+                        group_writes = lw_nodes[g * writes_per_group : (g + 1) * writes_per_group]
                     col_lw[c].extend(group_writes)
                     col_reload[c].append(reload_nodes[g])
                     if vmcnt_wait is not None:
@@ -776,9 +783,22 @@ class ModuloPipelineScheduler:
                 if num_mfmas > 0:
                     ops_per_mfma_pre = [[] for _ in range(num_mfmas)]
                     for idx, op in enumerate(mem_ops_pre):
-                        ops_per_mfma_pre[idx % num_mfmas].append(op)
+                        slot = (idx * num_mfmas) // len(mem_ops_pre) if len(mem_ops_pre) > 1 else (idx % num_mfmas)
+                        ops_per_mfma_pre[slot].append(op)
 
-                    if len(col_lw[c]) == 4 and getattr(col_lw[c][0], "dword_idx", None) is not None:
+                    if len(col_lw[c]) == 2 and getattr(col_lw[c][0], "dword_idx", None) is not None:
+                        # 2x ds_write_b64 scheduled across MFMAs: d=0 at slot 0, d=1 at slot (num_mfmas // 2)
+                        writes_sorted = sorted(col_lw[c], key=lambda x: getattr(x, "dword_idx", 0))
+                        for d, w_node in enumerate(writes_sorted):
+                            mfma_slot = min(d * (num_mfmas // 2), num_mfmas - 1)
+                            ops_per_mfma_pre[mfma_slot].append(w_node)
+
+                        if col_reload[c]:
+                            # In-place reload placed after the 2nd ds_write_b64 (e.g. slot 6 in an 8-MFMA col)
+                            reload_slot = min((num_mfmas // 2) + 2, num_mfmas - 1) if num_mfmas >= 6 else (num_mfmas - 1)
+                            for rn in col_reload[c]:
+                                ops_per_mfma_pre[reload_slot].append(rn)
+                    elif len(col_lw[c]) == 4 and getattr(col_lw[c][0], "dword_idx", None) is not None:
                         # 4x ds_write_b32 scheduled across MFMAs 0, 2, 4, 6
                         writes_sorted = sorted(col_lw[c], key=lambda x: getattr(x, "dword_idx", 0))
                         for d, w_node in enumerate(writes_sorted):

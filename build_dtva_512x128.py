@@ -44,7 +44,8 @@ def main():
                 direct_to_vgpr_a=True,
                 stagger_u=0,
                 lds_pad_b=8,
-                split_lds_write_b32=True,
+                split_lds_write_b32=False,
+                split_lds_write_b64=True,
                 dtva_pgr2=True,
                 scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
             )
