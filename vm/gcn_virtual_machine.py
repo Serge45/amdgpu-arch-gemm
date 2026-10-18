@@ -199,6 +199,11 @@ class GcnVirtualMachine:
             else:
                 self.lds.waitcnt(0)
                 self.smem.waitcnt(0)
+    def s_memrealtime(self, dst: SgprRange):
+        assert dst.size == 2
+        s0, s1 = dst.split()
+        self.s[s0.index] = self.pc & 0xFFFFFFFF
+        self.s[s1.index] = (self.pc >> 32) & 0xFFFFFFFF
 
     def s_endpgm(self):
         assert len(self.lds.inst_fifo) == 0

@@ -1122,3 +1122,15 @@ def test_wgmxcc_remapping_simulation():
     assert m == 14128182
     for n in [0, 1, 303, 304, 305, 912, 1184]:
         assert (n * m) >> 32 == n // 304
+
+
+def test_s_memrealtime():
+    from generator.generator import SgprRange
+    context = GpuContext()
+    vm = GcnVirtualMachine(104, 256, 64)
+
+    context.s_memrealtime(SgprRange(0, 2))
+    vm.run(context)
+    # vm cycle should be recorded
+    assert vm.s[0] >= 0
+

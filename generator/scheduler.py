@@ -720,8 +720,8 @@ class ModuloPipelineScheduler:
                         group_writes = lw_nodes[g * writes_per_group : (g + 1) * writes_per_group]
                     col_lw[c].extend(group_writes)
                     col_reload[c].append(reload_nodes[g])
-                    if vmcnt_wait is not None:
-                        per_col_vmcnt[c] = vmcnt_wait
+                if vmcnt_wait is not None:
+                    per_col_vmcnt[0] = vmcnt_wait
                 vmcnt_wait = None
             elif is_1to1:
                 # Fine-grained pipelined issue:

@@ -680,6 +680,11 @@ class GpuContext:
             [lambda: f"s_cselect_b32 {str(dst)}, {str(lhs)}, {str(rhs)}", dst, lhs, rhs]
         )
 
+    @count_gprs
+    def s_memrealtime(self, dst: SgprRange):
+        assert dst.size == 2
+        self.instructions.append([lambda: f"s_memrealtime {str(dst)}", dst])
+
     def s_waitcnt(self, vmcnt: int = None, lgkmcnt: int = None):
         assert (vmcnt, lgkmcnt) != (None, None)
 
