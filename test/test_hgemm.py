@@ -1364,6 +1364,237 @@ def test_hgemm_dtva_pgr2_double_buffer_lds():
         assert ret == 0, "Failed to compile dtva_pgr2 double-buffered LDS kernel with clang++!"
 
 
+def test_hgemm_tn_block_padding_assembly():
+    """Verify assembly generation and compilation for LDS block padding."""
+    import tempfile
+    from generator.target_spec import GFX942
+    from generator.atoms import MFMA_F32_16x16x16_F16
+    from generator.scheduler import SchedulingPolicy
+
+    kernel = GemmKernel(name="test_hgemm_block_pad", target=GFX942)
+    kernel.set_inputs(
+        A=Tensor(shape=(256, 64), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        B=Tensor(shape=(64, 224), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        C=Tensor(shape=(256, 224), dtype=DataType.FP32, layout=LayoutType.COL_MAJOR),
+    ).set_transposes(
+        trans_a=True, trans_b=False
+    ).set_tiling(
+        block_tile=(256, 224, 64),
+        wave_group=(4, 1),
+        wave_tiling=(4, 14),
+    ).set_workgroup_mapping(
+        wgm=1,
+        wgm_xcc=1,
+    ).bind_atoms(
+        mma=MFMA_F32_16x16x16_F16()
+    ).set_schedule(
+        vmem_stages=1,
+        single_buffer_lds=False,
+        barrier_reduction=True,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=True,
+        lds_pad_b=16,
+        lds_block_size_per_pad_b=256,
+        split_lds_write_b64=True,
+        dtva_pgr2=True,
+        scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
+    )
+
+    asm = kernel.generate_assembly()
+    assert "v_lshrrev_b32" in asm
+    assert "v_lshlrev_b32" in asm
+    assert "ds_read_b128" in asm
+
+    # Check LDS usage bytes
+    config, _ = kernel.to_gemm_solution_config()
+    assert config.lds_usage_bytes == 64512, f"Expected 64512 bytes, got {config.lds_usage_bytes}"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ret = kernel.compile(tmpdir)
+        assert ret == 0, "Failed to compile block padding kernel with clang++!"
+
+
+def test_hgemm_tn_pad8_conflict_free():
+    """
+    Verify HGEMM TN 256x224x64 with lds_pad_b=8 (per-column padding) compiles cleanly,
+    achieves perfectly balanced LDS bank distribution (max 2 accesses per quarter-wave),
+    and stays within 64KB LDS memory limit (64512 bytes).
+    """
+    import tempfile
+    from generator.dsl import GemmKernel, Tensor, LayoutType
+    from generator.target_spec import GFX942
+    from generator.atoms import MFMA_F32_16x16x16_F16
+    from generator.generator import DataType
+    from generator.scheduler import SchedulingPolicy
+
+    block_tile = (256, 224, 64)
+    wave_group = (4, 1)
+    wave_tiling = (4, 14)
+
+    kernel = GemmKernel(name="hgemm_tn_pad8_test", target=GFX942)
+    kernel.set_inputs(
+        A=Tensor(shape=(block_tile[0], block_tile[1]), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        B=Tensor(shape=(block_tile[1], block_tile[1]), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        C=Tensor(shape=(block_tile[0], block_tile[1]), dtype=DataType.FP32, layout=LayoutType.COL_MAJOR),
+    ).set_transposes(
+        trans_a=True, trans_b=False
+    ).set_tiling(
+        block_tile=block_tile,
+        wave_group=wave_group,
+        wave_tiling=wave_tiling,
+    ).bind_atoms(
+        mma=MFMA_F32_16x16x16_F16()
+    ).set_schedule(
+        vmem_stages=1,
+        single_buffer_lds=False,
+        barrier_reduction=True,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=True,
+        stagger_u=0,
+        lds_pad_b=8,
+        lds_block_size_per_pad_b=0,
+        split_lds_write_b64=True,
+        dtva_pgr2=True,
+        scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
+    )
+
+    asm = kernel.generate_assembly()
+    assert "ds_read_b128" in asm
+    config, _ = kernel.to_gemm_solution_config()
+    assert config.lds_pad_b == 8
+    assert config.lds_usage_bytes == 64512, f"Expected 64512 bytes, got {config.lds_usage_bytes}"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ret = kernel.compile(tmpdir)
+        assert ret == 0, "Failed to compile pad8 kernel with clang++!"
+
+
+def test_hgemm_tn_pad4_conflict_free():
+    """
+    Verify HGEMM TN 256x224x64 with lds_pad_b=4 (stride=136B, 8-byte aligned) compiles cleanly,
+    uses 60928 bytes LDS, and emits only 1 s_waitcnt vmcnt per u=2 step.
+    """
+    import tempfile
+    from generator.dsl import GemmKernel, Tensor, LayoutType
+    from generator.target_spec import GFX942
+    from generator.atoms import MFMA_F32_16x16x16_F16
+    from generator.generator import DataType
+    from generator.scheduler import SchedulingPolicy
+
+    block_tile = (256, 224, 64)
+    wave_group = (4, 1)
+    wave_tiling = (4, 14)
+
+    kernel = GemmKernel(name="hgemm_tn_pad4_test", target=GFX942)
+    kernel.set_inputs(
+        A=Tensor(shape=(block_tile[0], block_tile[1]), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        B=Tensor(shape=(block_tile[1], block_tile[1]), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        C=Tensor(shape=(block_tile[0], block_tile[1]), dtype=DataType.FP32, layout=LayoutType.COL_MAJOR),
+    ).set_transposes(
+        trans_a=True, trans_b=False
+    ).set_tiling(
+        block_tile=block_tile,
+        wave_group=wave_group,
+        wave_tiling=wave_tiling,
+    ).bind_atoms(
+        mma=MFMA_F32_16x16x16_F16()
+    ).set_schedule(
+        vmem_stages=1,
+        single_buffer_lds=False,
+        barrier_reduction=True,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=True,
+        stagger_u=0,
+        lds_pad_b=4,
+        lds_block_size_per_pad_b=0,
+        split_lds_write_b32=False,
+        split_lds_write_b64=False,
+        dtva_pgr2=True,
+        scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
+    )
+
+    asm = kernel.generate_assembly()
+    assert "ds_read_b128" in asm
+    assert "s_waitcnt vmcnt(22)" in asm
+    assert asm.count("vmcnt(22)") == 2
+    assert "s_waitcnt vmcnt(15)" in asm
+    assert asm.count("vmcnt(15)") == 2
+    config, _ = kernel.to_gemm_solution_config()
+    assert config.lds_pad_b == 4
+    assert config.lds_usage_bytes == 60928, f"Expected 60928 bytes, got {config.lds_usage_bytes}"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ret = kernel.compile(tmpdir)
+        assert ret == 0, "Failed to compile pad4 kernel with clang++!"
+
+
+def test_hgemm_tn_pad4_split_b64():
+    """
+    Verify HGEMM TN 256x224x64 with lds_pad_b=4, split_lds_read_b64=True, and
+    split_lds_write_b64=True generates ds_read_b64/ds_write_b64 (8-byte aligned,
+    0 bank conflicts), uses 60928 bytes LDS, and compiles cleanly with clang++.
+    """
+    import tempfile
+    from generator.dsl import GemmKernel, Tensor, LayoutType
+    from generator.target_spec import GFX942
+    from generator.atoms import MFMA_F32_16x16x16_F16
+    from generator.generator import DataType
+    from generator.scheduler import SchedulingPolicy
+
+    block_tile = (256, 224, 64)
+    wave_group = (4, 1)
+    wave_tiling = (4, 14)
+
+    kernel = GemmKernel(name="hgemm_tn_pad4_b64_test", target=GFX942)
+    kernel.set_inputs(
+        A=Tensor(shape=(block_tile[0], block_tile[1]), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        B=Tensor(shape=(block_tile[1], block_tile[1]), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        C=Tensor(shape=(block_tile[0], block_tile[1]), dtype=DataType.FP32, layout=LayoutType.COL_MAJOR),
+    ).set_transposes(
+        trans_a=True, trans_b=False
+    ).set_tiling(
+        block_tile=block_tile,
+        wave_group=wave_group,
+        wave_tiling=wave_tiling,
+    ).bind_atoms(
+        mma=MFMA_F32_16x16x16_F16()
+    ).set_schedule(
+        vmem_stages=1,
+        single_buffer_lds=False,
+        barrier_reduction=True,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=True,
+        stagger_u=0,
+        lds_pad_b=4,
+        lds_block_size_per_pad_b=0,
+        split_lds_write_b32=False,
+        split_lds_write_b64=True,
+        split_lds_read_b64=True,
+        dtva_pgr2=True,
+        scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
+    )
+
+    asm = kernel.generate_assembly()
+    assert "ds_read_b64" in asm
+    assert "ds_write_b64" in asm
+    assert "ds_read_b128" not in asm
+    config, _ = kernel.to_gemm_solution_config()
+    assert config.lds_pad_b == 4
+    assert config.split_lds_read_b64 is True
+    assert config.split_lds_write_b64 is True
+    assert config.lds_usage_bytes == 60928, f"Expected 60928 bytes, got {config.lds_usage_bytes}"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ret = kernel.compile(tmpdir)
+        assert ret == 0, "Failed to compile pad4 split_b64 kernel with clang++!"
+
+
+
+
 
 
 

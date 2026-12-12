@@ -16,9 +16,15 @@ def main():
     wave_group = (4, 1)
     wave_tiling = (4, 14)
 
-    # Sweep WGM settings with wgm_xcc=1
-    for wgm in [1, 2, 4, 8, 16, 32]:
-        name = f"hgemm_tn_256x224x64_wt4x14_p8_b64_wgm{wgm}"
+    # Clean p8_b128 champion configs
+    configs = [
+        ("p8_b128", 8, False, False, 1, 1),
+        ("p8_b128", 8, False, False, 8, 1),
+        ("p8_b128", 8, False, False, 16, 1),
+        ("p8_b128", 8, False, False, 32, 1),
+    ]
+    for tag, pad_b, split_w64, split_r64, wgm, wgm_xcc in configs:
+        name = f"hgemm_tn_256x224x64_wt4x14_{tag}_wgm{wgm}_xcc{wgm_xcc}"
         k = GemmKernel(name=name, target=GFX942)
         k.set_inputs(
             A=Tensor(shape=(block_tile[0], block_tile[1]), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
@@ -32,7 +38,7 @@ def main():
             wave_tiling=wave_tiling,
         ).set_workgroup_mapping(
             wgm=wgm,
-            wgm_xcc=1,
+            wgm_xcc=wgm_xcc,
         ).bind_atoms(
             mma=MFMA_F32_16x16x16_F16()
         ).set_schedule(
@@ -43,9 +49,11 @@ def main():
             ds_read_b128=True,
             direct_to_vgpr_a=True,
             stagger_u=0,
-            lds_pad_b=8,
+            lds_pad_b=pad_b,
+            lds_block_size_per_pad_b=0,
             split_lds_write_b32=False,
-            split_lds_write_b64=True,
+            split_lds_write_b64=split_w64,
+            split_lds_read_b64=split_r64,
             dtva_pgr2=True,
             scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
         )

@@ -263,6 +263,9 @@ class WaitcntTracker:
         if emit_vm is not None and self.guaranteed_vmcnt is not None and emit_vm >= self.guaranteed_vmcnt:
             emit_vm = None
 
+        if needed_lgkm_wait is not None and needed_lgkm_wait > 15:
+            needed_lgkm_wait = 15
+
         emit_lgkm = needed_lgkm_wait
         if emit_lgkm is not None and self.guaranteed_lgkmcnt is not None and emit_lgkm >= self.guaranteed_lgkmcnt:
             emit_lgkm = None
@@ -312,6 +315,8 @@ class WaitcntTracker:
                             needed = remaining
                     elif self.pending_defs.get(k) == InstType.LDS_READ:
                         needed = 0
+        if needed is not None and needed > 15:
+            needed = 15
         return needed
 
     def emit_combined_waitcnt(self, ctx: GpuContext, vmcnt: Optional[int] = None, lgkmcnt: Optional[int] = None):
@@ -352,6 +357,9 @@ class WaitcntTracker:
                         needed_lgkm_wait = 0
 
         if needed_lgkm_wait is not None:
+            if needed_lgkm_wait > 15:
+                needed_lgkm_wait = 15
+
             emit_lgkm = needed_lgkm_wait
             if emit_lgkm is not None and self.guaranteed_lgkmcnt is not None and emit_lgkm >= self.guaranteed_lgkmcnt:
                 emit_lgkm = None
@@ -725,16 +733,20 @@ class ModuloPipelineScheduler:
                 vmcnt_wait = None
             elif is_1to1:
                 # Fine-grained pipelined issue:
-                # Distribute write & reload pairs evenly across columns.
-                # Each target column c waits for its in-flight B load (vmcnt_wait),
-                # issues ds_write, executes MFMAs, and issues buffer_load reload.
-                col_stride = num_cols // len(lw_nodes)
-                for idx in range(len(lw_nodes)):
-                    c = idx * col_stride
-                    col_lw[c].append(lw_nodes[idx])
-                    col_reload[c].append(reload_nodes[idx])
-                    if vmcnt_wait is not None:
-                        per_col_vmcnt[c] = vmcnt_wait
+                # Place ds_writes in early columns (0..N-1) and reloads in later columns
+                # when enough columns exist, hiding LDS write latency before s_barrier.
+                if num_cols >= 2 * len(lw_nodes):
+                    for idx in range(len(lw_nodes)):
+                        col_lw[idx].append(lw_nodes[idx])
+                        col_reload[len(lw_nodes) + idx].append(reload_nodes[idx])
+                else:
+                    col_stride = num_cols // len(lw_nodes)
+                    for idx in range(len(lw_nodes)):
+                        c = idx * col_stride
+                        col_lw[c].append(lw_nodes[idx])
+                        col_reload[c].append(reload_nodes[idx])
+                if vmcnt_wait is not None:
+                    per_col_vmcnt[0] = vmcnt_wait
                 vmcnt_wait = None
             else:
                 num_lw_cols = max(1, num_cols // 2) if (num_cols >= 4 and lw_nodes) else num_cols
@@ -766,13 +778,13 @@ class ModuloPipelineScheduler:
                     vmcnt_wait = None
 
                 c_lgkmcnt = None
-                if c == 0:
-                    # At column 0, wait for all MFMA inputs of the step (LDS reads from prior step completed long ago)
-                    all_step_mfmas = [m for col in mfma_cols for m in col]
-                    c_lgkmcnt = tracker.get_needed_lgkm_wait(all_step_mfmas)
-                elif mfma_cols[c]:
-                    # For later columns, only check if anything unexpected is still unretired
-                    c_lgkmcnt = tracker.get_needed_lgkm_wait(mfma_cols[c])
+                if lw_nodes:
+                    if c == 0 and mfma_cols[c]:
+                        all_step_mfmas = [m for col in mfma_cols for m in col]
+                        c_lgkmcnt = tracker.get_needed_lgkm_wait(all_step_mfmas)
+                elif mfma_cols[c] and (c % 4 == 0):
+                    batch_mfmas = [m for col in mfma_cols[c : min(c + 4, num_cols)] for m in col]
+                    c_lgkmcnt = tracker.get_needed_lgkm_wait(batch_mfmas)
 
                 if c_vmcnt is not None or c_lgkmcnt is not None:
                     tracker.emit_combined_waitcnt(ctx, vmcnt=c_vmcnt, lgkmcnt=c_lgkmcnt)

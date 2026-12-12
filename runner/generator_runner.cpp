@@ -257,8 +257,15 @@ hipError_t launchASMKernel(hipFunction_t func, AsmKernelConfig &config, const vo
 
 int main(int argc, char **argv) {
     if (argc <= 8) {
-        std::cerr << "Usage: " << argv[0] << " <coPath> <tomlPath> <m> <n> <k> <warmupRuns> <numRuns> <validation> [kernel_name|--all] [beta]\n";
+        std::cerr << "Usage: " << argv[0] << " <coPath> <tomlPath> <m> <n> <k> <warmupRuns> <numRuns> <validation> [kernel_name|--all] [beta] [--init-const]\n";
         return -1;
+    }
+
+    bool initConst = false;
+    for (int i = 10; i < argc; ++i) {
+        if (std::string(argv[i]) == "--init-const") {
+            initConst = true;
+        }
     }
 
     auto allConfigs = getAsmKernelConfigs(argv[2]);
@@ -290,11 +297,14 @@ int main(int argc, char **argv) {
     randomize(begin(cpuB), end(cpuB));
     randomize(begin(cpuC), end(cpuC));
     float alpha{1.f};
-    float beta = (argc > 10) ? static_cast<float>(std::atof(argv[10])) : 0.0f;
+    float beta = (argc > 10 && std::string(argv[10]) != "--init-const") ? static_cast<float>(std::atof(argv[10])) : 0.0f;
     std::cout << "[INFO] Running with alpha=" << alpha << ", beta=" << beta << '\n';
     const uint32_t numRuns = std::atoi(argv[7]);
     const uint32_t numWarmupRuns = std::atoi(argv[6]);
     const bool validation = (std::atoi(argv[8]) != 0);
+    if (initConst && !validation) {
+        std::cout << "[INFO] Input init: const 0x3c (matching hipBLASLt benchmark)\n";
+    }
 
     bool hasFp16 = false;
     for (const auto &[kName, cfg] : allConfigs) {
@@ -339,7 +349,10 @@ int main(int argc, char **argv) {
     (void)hipMemset(gpuB, 0, allocBytesB);
     (void)hipMemset(gpuC, 0, allocBytesC);
     (void)hipMemset(gpuD, 0, allocBytesD);
-    if (hasFp16) {
+    if (initConst && !validation) {
+        (void)hipMemset(gpuA, 0x3c, allocBytesA);
+        (void)hipMemset(gpuB, 0x3c, allocBytesB);
+    } else if (hasFp16) {
         err = hipMemcpyHtoD(gpuA, cpuA_half.data(), m * k * sizeof(__half));
         err = hipMemcpyHtoD(gpuB, cpuB_half.data(), n * k * sizeof(__half));
     } else {
@@ -405,7 +418,10 @@ int main(int argc, char **argv) {
             }
 
             (void)hipMemset(gpuD, 0, allocBytesD);
-            if (cfg.aType == 1) {
+            if (initConst && !validation) {
+                (void)hipMemset(gpuA, 0x3c, allocBytesA);
+                (void)hipMemset(gpuB, 0x3c, allocBytesB);
+            } else if (cfg.aType == 1) {
                 (void)hipMemcpyHtoD(gpuA, cpuA_half.data(), m * k * sizeof(__half));
                 (void)hipMemcpyHtoD(gpuB, cpuB_half.data(), n * k * sizeof(__half));
             } else {
@@ -490,7 +506,10 @@ int main(int argc, char **argv) {
         }
 
         (void)hipMemset(gpuD, 0, sizeof(float) * m * n);
-        if (gemmConfig.aType == 1) {
+        if (initConst && !validation) {
+            (void)hipMemset(gpuA, 0x3c, allocBytesA);
+            (void)hipMemset(gpuB, 0x3c, allocBytesB);
+        } else if (gemmConfig.aType == 1) {
             (void)hipMemcpyHtoD(gpuA, cpuA_half.data(), m * k * sizeof(__half));
             (void)hipMemcpyHtoD(gpuB, cpuB_half.data(), n * k * sizeof(__half));
         } else {
