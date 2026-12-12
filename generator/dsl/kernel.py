@@ -170,6 +170,7 @@ class GemmKernel:
         split_lds_write_b32: bool = False,
         split_lds_write_b64: bool = False,
         split_lds_read_b64: bool = False,
+        vwb: int = 1,
         dtva_pgr2: bool = False,
     ) -> GemmKernel:
         self.vmem_stages = vmem_stages
@@ -189,6 +190,7 @@ class GemmKernel:
         self.split_lds_write_b32 = split_lds_write_b32
         self.split_lds_write_b64 = split_lds_write_b64
         self.split_lds_read_b64 = split_lds_read_b64
+        self.vwb = vwb
         self.dtva_pgr2 = dtva_pgr2
         return self
 
@@ -285,6 +287,7 @@ class GemmKernel:
             split_lds_write_b32=bool(getattr(self, "split_lds_write_b32", False)),
             split_lds_write_b64=bool(getattr(self, "split_lds_write_b64", False)),
             split_lds_read_b64=bool(getattr(self, "split_lds_read_b64", False)),
+            vwb=int(getattr(self, "vwb", 1)),
             dtva_pgr2=bool(getattr(self, "dtva_pgr2", False)),
         )
 

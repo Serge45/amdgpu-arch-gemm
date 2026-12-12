@@ -1593,6 +1593,67 @@ def test_hgemm_tn_pad4_split_b64():
         assert ret == 0, "Failed to compile pad4 split_b64 kernel with clang++!"
 
 
+def test_hgemm_tn_vwb2_lbsppb256():
+    """
+    Verify HGEMM TN 256x224x64 with vwb=2, lds_block_size_per_pad_b=256, lds_pad_b=16
+    (hipBLASLt LBSPPB256+LPB16+VWB2 layout) compiles cleanly, uses 64512 bytes LDS,
+    and emits 16-byte-aligned ds_read_b128 with offsets 0, 128, 4608, 4736.
+    """
+    import tempfile
+    from generator.dsl import GemmKernel, Tensor, LayoutType
+    from generator.target_spec import GFX942
+    from generator.atoms import MFMA_F32_16x16x16_F16
+    from generator.generator import DataType
+    from generator.scheduler import SchedulingPolicy
+
+    block_tile = (256, 224, 64)
+    wave_group = (4, 1)
+    wave_tiling = (4, 14)
+
+    kernel = GemmKernel(name="hgemm_tn_vwb2_test", target=GFX942)
+    kernel.set_inputs(
+        A=Tensor(shape=(block_tile[0], block_tile[1]), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        B=Tensor(shape=(block_tile[1], block_tile[1]), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        C=Tensor(shape=(block_tile[0], block_tile[1]), dtype=DataType.FP32, layout=LayoutType.COL_MAJOR),
+    ).set_transposes(
+        trans_a=True, trans_b=False
+    ).set_tiling(
+        block_tile=block_tile,
+        wave_group=wave_group,
+        wave_tiling=wave_tiling,
+    ).bind_atoms(
+        mma=MFMA_F32_16x16x16_F16()
+    ).set_schedule(
+        vmem_stages=1,
+        single_buffer_lds=False,
+        barrier_reduction=True,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=True,
+        stagger_u=0,
+        lds_pad_b=16,
+        lds_block_size_per_pad_b=256,
+        vwb=2,
+        split_lds_write_b32=False,
+        split_lds_write_b64=False,
+        split_lds_read_b64=False,
+        dtva_pgr2=True,
+        scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
+    )
+
+    asm = kernel.generate_assembly()
+    assert "offset:128" in asm
+    assert "offset:4608" in asm
+    assert "offset:4736" in asm
+    config, _ = kernel.to_gemm_solution_config()
+    assert config.vwb == 2
+    assert config.lds_usage_bytes == 64512, f"Expected 64512 bytes, got {config.lds_usage_bytes}"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ret = kernel.compile(tmpdir)
+        assert ret == 0, "Failed to compile vwb2 LBSPPB256 kernel with clang++!"
+
+
 
 
 

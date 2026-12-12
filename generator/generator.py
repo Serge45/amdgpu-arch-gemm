@@ -1039,12 +1039,14 @@ class GemmSolutionConfig:
         split_lds_write_b32: bool = False,
         split_lds_write_b64: bool = False,
         split_lds_read_b64: bool = False,
+        vwb: int = 1,
         dtva_pgr2: bool = False,
     ):
         self.dtva_pgr2 = dtva_pgr2
         self.split_lds_write_b32 = split_lds_write_b32
         self.split_lds_write_b64 = split_lds_write_b64
         self.split_lds_read_b64 = split_lds_read_b64
+        self.vwb = vwb
         self.stagger_u = stagger_u
         self.a_type = a_type
         self.b_type = b_type
@@ -1357,6 +1359,7 @@ class GemmSolutionConfig:
             "split_lds_write_b32": getattr(self, "split_lds_write_b32", False),
             "split_lds_write_b64": getattr(self, "split_lds_write_b64", False),
             "split_lds_read_b64": getattr(self, "split_lds_read_b64", False),
+            "vwb": getattr(self, "vwb", 1),
             "stagger_u": getattr(self, "stagger_u", 0),
             "lds_block_size_per_pad_b": getattr(self, "lds_block_size_per_pad_b", 0),
             "wavefront_size": self.wavefront_size,
@@ -1392,6 +1395,7 @@ class GemmSolutionConfig:
         self.split_lds_write_b32 = d.get("split_lds_write_b32", False)
         self.split_lds_write_b64 = d.get("split_lds_write_b64", False)
         self.split_lds_read_b64 = d.get("split_lds_read_b64", False)
+        self.vwb = d.get("vwb", 1)
         self.wavefront_size = d["wavefront_size"]
         self.lds_usage_bytes = d["lds_usage_bytes"]
         self.name = d["name"]
@@ -3091,6 +3095,11 @@ def gemm(
 
         context.comment("lds read addresses: thread offsets b")
         context.v_and_b32(Vgpr(vgprs.t_col), config.mfma[1] - 1, Vgpr(vgprs.wt_id))
+        vwb = getattr(config, "vwb", 1)
+        if vwb > 1 and not config.trans_b:
+            context.v_lshlrev_b32(
+                Vgpr(vgprs.t_col), int(math.log2(vwb)), Vgpr(vgprs.t_col)
+            )
         context.v_lshrrev_b32(
             Vgpr(vgprs.t_row), int(math.log2(config.mfma[1])), Vgpr(vgprs.wt_id)
         )
@@ -3230,11 +3239,16 @@ def gemm(
 
         def make_lr_b_read(row, j, i, offset, sub_half: Optional[int] = None):
             if getattr(config, "single_lds_base", False):
-                static_offset = (
-                    j * config.wave_group[1] * config.mfma[1] * stride_lds_elem_b * datatype_size(config.b_type)
-                    if not config.trans_b
-                    else j * config.wave_group[1] * config.mfma[1] * datatype_size(config.b_type)
-                )
+                vwb = getattr(config, "vwb", 1)
+                if not config.trans_b:
+                    col_step = (
+                        ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb))
+                        if vwb > 1
+                        else (j * config.wave_group[1] * config.mfma[1])
+                    )
+                    static_offset = col_step * stride_lds_elem_b * datatype_size(config.b_type)
+                else:
+                    static_offset = j * config.wave_group[1] * config.mfma[1] * datatype_size(config.b_type)
                 total_offset = offset + static_offset
                 if getattr(config, "lds_block_size_per_pad_b", 0) > 0 and getattr(config, "lds_pad_b", 0) > 0:
                     pad_bytes = config.lds_pad_b * datatype_size(config.b_type)
@@ -4631,10 +4645,18 @@ def gemm(
                 for i, row in enumerate(col):
                     context.comment(f"gw_addr_{i}_{j}")
                     with alloc_tmp_sgpr(1) as stmp:
+                        vwb = getattr(config, "vwb", 1)
                         context.v_and_b32(
                             Vgpr(vgprs.t_col), config.mfma[1] - 1, Vgpr(vgprs.wt_id)
                         )
-                        context.s_mov_b32(stmp, j * config.wave_group[1] * config.mfma[1])
+                        if vwb > 1:
+                            context.v_lshlrev_b32(
+                                Vgpr(vgprs.t_col), int(math.log2(vwb)), Vgpr(vgprs.t_col)
+                            )
+                            col_base = (j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb)
+                            context.s_mov_b32(stmp, col_base)
+                        else:
+                            context.s_mov_b32(stmp, j * config.wave_group[1] * config.mfma[1])
                         context.v_add_u32(Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), stmp)
                         context.v_add_i32(
                             Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), Vgpr(vgprs.w_col)
@@ -4730,7 +4752,9 @@ def gemm(
                             context.s_cbranch_scc1(skip_lbl)
                     if needs_boundary_check_n:
                         with alloc_tmp_sgpr(1) as stmp:
-                            context.s_add_i32(stmp, Sgpr(sgprs.col_idx), j * config.wave_group[1] * config.mfma[1])
+                            vwb = getattr(config, "vwb", 1)
+                            col_base = ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb)) if vwb > 1 else (j * config.wave_group[1] * config.mfma[1])
+                            context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_base)
                             context.s_cmp_ge_u32(stmp, Sgpr(sgprs.n))
                             context.s_cbranch_scc1(skip_lbl)
 
@@ -4813,7 +4837,9 @@ def gemm(
                             context.s_cbranch_scc1(skip_lbl)
                     if needs_boundary_check_n:
                         with alloc_tmp_sgpr(1) as stmp:
-                            context.s_add_i32(stmp, Sgpr(sgprs.col_idx), j * config.wave_group[1] * config.mfma[1])
+                            vwb = getattr(config, "vwb", 1)
+                            col_base = ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb)) if vwb > 1 else (j * config.wave_group[1] * config.mfma[1])
+                            context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_base)
                             context.s_cmp_ge_u32(stmp, Sgpr(sgprs.n))
                             context.s_cbranch_scc1(skip_lbl)
 
@@ -4856,10 +4882,15 @@ def gemm(
             context.s_waitcnt(vmcnt=0)
 
         def gw_vgpr_minimized():
+            vwb = getattr(config, "vwb", 1)
             # 1. Compute base t_col and base t_row at (i=0, j=0)
             context.v_and_b32(
                 Vgpr(vgprs.t_col), config.mfma[1] - 1, Vgpr(vgprs.wt_id)
             )
+            if vwb > 1:
+                context.v_lshlrev_b32(
+                    Vgpr(vgprs.t_col), int(math.log2(vwb)), Vgpr(vgprs.t_col)
+                )
             context.v_add_i32(
                 Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), Vgpr(vgprs.w_col)
             )
@@ -4948,18 +4979,26 @@ def gemm(
                 datatype_size(config.cd_type),
             )
 
-            with alloc_tmp_sgpr(2) as srange_cols:
-                stmp_col_d, stmp_col_c = srange_cols.split()
-                context.s_mul_i32(
-                    stmp_col_d,
-                    Sgpr(sgprs.stride_d_1),
-                    col_step_elem * datatype_size(config.cd_type),
-                )
-                context.s_mul_i32(
-                    stmp_col_c,
-                    Sgpr(sgprs.stride_c_1),
-                    col_step_elem * datatype_size(config.cd_type),
-                )
+            with alloc_tmp_sgpr(4 if vwb > 1 else 2) as srange_cols:
+                if vwb > 1:
+                    stmp_col_d, stmp_col_c, stmp_col_d_jump, stmp_col_c_jump = srange_cols.split()
+                    jump_elem = vwb * col_step_elem - (vwb - 1)
+                    context.s_mul_i32(stmp_col_d, Sgpr(sgprs.stride_d_1), datatype_size(config.cd_type))
+                    context.s_mul_i32(stmp_col_c, Sgpr(sgprs.stride_c_1), datatype_size(config.cd_type))
+                    context.s_mul_i32(stmp_col_d_jump, Sgpr(sgprs.stride_d_1), jump_elem * datatype_size(config.cd_type))
+                    context.s_mul_i32(stmp_col_c_jump, Sgpr(sgprs.stride_c_1), jump_elem * datatype_size(config.cd_type))
+                else:
+                    stmp_col_d, stmp_col_c = srange_cols.split()
+                    context.s_mul_i32(
+                        stmp_col_d,
+                        Sgpr(sgprs.stride_d_1),
+                        col_step_elem * datatype_size(config.cd_type),
+                    )
+                    context.s_mul_i32(
+                        stmp_col_c,
+                        Sgpr(sgprs.stride_c_1),
+                        col_step_elem * datatype_size(config.cd_type),
+                    )
 
                 for j in range(len(vgprs.gl_offset_d)):
                     for i in range(len(vgprs.gl_offset_d[j])):
@@ -4974,7 +5013,8 @@ def gemm(
                                 context.s_cbranch_scc1(skip_lbl)
                         if needs_boundary_check_n:
                             with alloc_tmp_sgpr(1) as stmp:
-                                context.s_add_i32(stmp, Sgpr(sgprs.col_idx), j * config.wave_group[1] * config.mfma[1])
+                                col_base = ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb)) if vwb > 1 else (j * config.wave_group[1] * config.mfma[1])
+                                context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_base)
                                 context.s_cmp_ge_u32(stmp, Sgpr(sgprs.n))
                                 context.s_cbranch_scc1(skip_lbl)
 
@@ -5023,8 +5063,12 @@ def gemm(
                             context.label(skip_lbl)
 
                     if j < len(vgprs.gl_offset_d) - 1:
-                        context.s_add_i32(Sgpr(gw_offset_d), Sgpr(gw_offset_d), stmp_col_d)
-                        context.s_add_i32(Sgpr(gl_offset_c), Sgpr(gl_offset_c), stmp_col_c)
+                        if vwb > 1 and (j + 1) % vwb == 0:
+                            context.s_add_i32(Sgpr(gw_offset_d), Sgpr(gw_offset_d), stmp_col_d_jump)
+                            context.s_add_i32(Sgpr(gl_offset_c), Sgpr(gl_offset_c), stmp_col_c_jump)
+                        else:
+                            context.s_add_i32(Sgpr(gw_offset_d), Sgpr(gw_offset_d), stmp_col_d)
+                            context.s_add_i32(Sgpr(gl_offset_c), Sgpr(gl_offset_c), stmp_col_c)
 
             context.s_branch(lbl("gw_min_end"))
 
@@ -5032,12 +5076,19 @@ def gemm(
             # Path for beta == 0 (Fast streaming store path)
             # ----------------------------------------------------
             context.label(lbl("gw_min_beta_zero"))
-            with alloc_tmp_sgpr(1) as stmp_col_d:
-                context.s_mul_i32(
-                    stmp_col_d,
-                    Sgpr(sgprs.stride_d_1),
-                    col_step_elem * datatype_size(config.cd_type),
-                )
+            with alloc_tmp_sgpr(2 if vwb > 1 else 1) as srange_cols_zero:
+                if vwb > 1:
+                    stmp_col_d, stmp_col_d_jump = srange_cols_zero.split()
+                    jump_elem = vwb * col_step_elem - (vwb - 1)
+                    context.s_mul_i32(stmp_col_d, Sgpr(sgprs.stride_d_1), datatype_size(config.cd_type))
+                    context.s_mul_i32(stmp_col_d_jump, Sgpr(sgprs.stride_d_1), jump_elem * datatype_size(config.cd_type))
+                else:
+                    stmp_col_d = srange_cols_zero
+                    context.s_mul_i32(
+                        stmp_col_d,
+                        Sgpr(sgprs.stride_d_1),
+                        col_step_elem * datatype_size(config.cd_type),
+                    )
 
                 for j in range(len(vgprs.gl_offset_d)):
                     for i in range(len(vgprs.gl_offset_d[j])):
@@ -5052,7 +5103,8 @@ def gemm(
                                 context.s_cbranch_scc1(skip_lbl)
                         if needs_boundary_check_n:
                             with alloc_tmp_sgpr(1) as stmp:
-                                context.s_add_i32(stmp, Sgpr(sgprs.col_idx), j * config.wave_group[1] * config.mfma[1])
+                                col_base = ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb)) if vwb > 1 else (j * config.wave_group[1] * config.mfma[1])
+                                context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_base)
                                 context.s_cmp_ge_u32(stmp, Sgpr(sgprs.n))
                                 context.s_cbranch_scc1(skip_lbl)
 
@@ -5083,7 +5135,10 @@ def gemm(
                             context.label(skip_lbl)
 
                     if j < len(vgprs.gl_offset_d) - 1:
-                        context.s_add_i32(Sgpr(gw_offset_d), Sgpr(gw_offset_d), stmp_col_d)
+                        if vwb > 1 and (j + 1) % vwb == 0:
+                            context.s_add_i32(Sgpr(gw_offset_d), Sgpr(gw_offset_d), stmp_col_d_jump)
+                        else:
+                            context.s_add_i32(Sgpr(gw_offset_d), Sgpr(gw_offset_d), stmp_col_d)
 
             context.label(lbl("gw_min_end"))
             context.s_waitcnt(vmcnt=0)
