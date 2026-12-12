@@ -11,3 +11,6 @@ venv
 out_*/
 test_out*/
 bench/
+build_*.py
+run_fastest_*.sh
+test_wgm_variants.py
