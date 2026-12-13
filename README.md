@@ -13,8 +13,8 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 
 | Architecture & Workload | Peak Throughput | vs. Vendor BLAS | Numerical Verification |
 | :--- | :---: | :---: | :---: |
-| **MI300X (`gfx942`) FP8 GEMM TN** (`init-const`, `0x3c`) | **1,513.8 TFLOPS** | **89.9% – 124.8%** vs. `hipBLASLt` | Exact (`0 / 67,108,864` mismatches) |
-| **MI300X (`gfx942`) FP8 GEMM TN** (`init-random`, `E4M3FNUZ`) | **1,130.0 TFLOPS** | **100.5% – 281.9%** vs. `hipBLASLt` | Exact (`0 / 67,108,864` mismatches) |
+| **MI300X (`gfx942`) FP8 GEMM TN** (`init-const`, `0x3c`) | **1,513.8 TFLOPS** | **90.8% – 102.0%** vs. `hipBLASLt` (Best of 256, >=4K) | Exact (`0 / 67,108,864` mismatches) |
+| **MI300X (`gfx942`) FP8 GEMM TN** (`init-random`, `E4M3FNUZ`) | **1,130.0 TFLOPS** | **97.4% – 104.9%** vs. `hipBLASLt` (Best of 256, >=4K) | Exact (`0 / 67,108,864` mismatches) |
 | **MI300X (`gfx942`) HGEMM TN** (`init-random`, FP16 `[-1, 1]`) | **605.1 TFLOPS** | **101.0% – 102.9%** vs. `hipBLASLt` | Exact (`0 / 67,108,864` mismatches) |
 | **MI300X (`gfx942`) HGEMM TN** (`init-const`, `0x3c`) | **798.4 TFLOPS** | **97.5% – 100.8%** vs. `hipBLASLt` | Exact (`0 / 67,108,864` mismatches) |
 | **MI300X (`gfx942`) BF16 GEMM TN** (`init-const` / `init-random`) | **792.7 / 571.8 TFLOPS** | — | Exact (`0 / 67,108,864` mismatches) |
@@ -44,35 +44,35 @@ graph LR
 
 ## Performance Benchmarks — AMD Instinct MI300X (`gfx942`) FP8, BF16 & Fused Epilogue
 
-### 1. FP8 (`E4M3FNUZ`) Multi-Size Comparison vs. `hipBLASLt`
+### 1. FP8 (`E4M3FNUZ`) Multi-Size Comparison vs. `hipBLASLt` (Best of 256)
 
-Evaluated on **AMD Instinct MI300X** (`v_mfma_f32_16x16x32_fp8_fp8`, `TN`, FP8 inputs, FP32 accumulation) using a 3-tile bundle (`256x224x128`, `256x128x128`, `128x128x128`) with `dtva_pgr2` and zero-conflict `VWB=2` LDS layout.
+Evaluated on **AMD Instinct MI300X** (`v_mfma_f32_16x16x32_fp8_fp8`, `TN`, FP8 inputs, FP32 accumulation) against **`hipBLASLt` (Best of 256 heuristic solutions)** using a 3-tile bundle (`256x224x128`, `256x128x128`, `128x128x128`) with `dtva_pgr2` and zero-conflict `VWB=2` LDS layout.
 
 ```
 init-random (Real FP8 E4M3FNUZ [-1, 1] Workload) — Throughput (TFLOPS)
-  8192x8192x8192  | Ours:      [███████████████████████████████▏    ] 1130.0 TFLOPS (136.7%)
-                  | hipBLASLt: [██████████████████████▊             ]  826.4 TFLOPS
-  4096x4096x14336 | Ours:      [███████████████████████████████▏    ] 1127.7 TFLOPS (146.3%)
-                  | hipBLASLt: [█████████████████████▏              ]  770.8 TFLOPS
-  4096x8192x8192  | Ours:      [██████████████████████████████▍     ] 1106.4 TFLOPS (105.5%)
-                  | hipBLASLt: [████████████████████████████▊       ] 1048.6 TFLOPS
+  8192x8192x8192  | Ours:      [███████████████████████████████▏    ] 1130.0 TFLOPS (104.9%)
+                  | hipBLASLt: [█████████████████████████████▋      ] 1077.3 TFLOPS
+  4096x4096x14336 | Ours:      [███████████████████████████████▏    ] 1127.7 TFLOPS (98.6%)
+                  | hipBLASLt: [███████████████████████████████▌    ] 1143.7 TFLOPS
+  4096x8192x8192  | Ours:      [██████████████████████████████▍     ] 1106.4 TFLOPS (97.4%)
+                  | hipBLASLt: [███████████████████████████████▎    ] 1135.8 TFLOPS
 
 init-const (0x3c Constant Fill) — Throughput (TFLOPS)
-  4096x4096x14336 | Ours:      [███████████████████████████████████  ] 1513.8 TFLOPS (124.8%)
-                  | hipBLASLt: [████████████████████████████        ] 1212.9 TFLOPS
-  8192x8192x8192  | Ours:      [█████████████████████████████████▍  ] 1444.4 TFLOPS (101.4%)
-                  | hipBLASLt: [████████████████████████████████▉   ] 1423.9 TFLOPS
+  4096x4096x14336 | Ours:      [██████████████████████████████████▏  ] 1513.8 TFLOPS (97.7%)
+                  | hipBLASLt: [███████████████████████████████████  ] 1548.8 TFLOPS
+  8192x8192x8192  | Ours:      [█████████████████████████████████▍  ] 1444.4 TFLOPS (102.0%)
+                  | hipBLASLt: [████████████████████████████████▋   ] 1416.0 TFLOPS
 ```
 
 | Matrix Size (`M x N x K`) | Best Bundle Tile | `init-const` Ours / `hipBLASLt` (TFLOPS) | `% of hipBLASLt` | `init-random` Ours / `hipBLASLt` (TFLOPS) | `% of hipBLASLt` |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| `8192 x 8192 x 8192` | `256x224x128` (`wgm2_xcc8`) | **1,444.4** / 1,423.9 | **101.4%** | **1,130.0** / 826.4 | **136.7%** |
-| `4096 x 8192 x 8192` | `256x224x128` (`wgm1` / `wgm2`) | **1,426.9** / 1,299.0 | **109.8%** | **1,106.4** / 1,048.6 | **105.5%** |
-| `8192 x 4096 x 8192` | `256x224x128` (`wgm1_xcc1`) | 1,430.6 / 1,435.5 | **99.7%** | **1,103.1** / 999.0 | **110.4%** |
-| `4096 x 4096 x 14336` | `256x224x128` (`wgm1` / `wgm2`) | **1,513.8** / 1,212.9 | **124.8%** | **1,127.7** / 770.8 | **146.3%** |
-| `4096 x 4096 x 4096` | `256x224x128` (`wgm1_xcc1`) | 1,239.4 / 1,378.6 | 89.9% | **1,036.3** / 1,030.8 | **100.5%** |
-| `8192 x 2432 x 8192` | `256x128x128` (`wgm1_xcc1`) | 1,148.6 / 1,239.3 | 92.7% | **923.9** / 908.0 | **101.7%** |
-| `2048 x 2048 x 2048` | `128x128x128` (`wgm2_xcc8`) | **748.3** / 667.1 | **112.2%** | **642.7** / 228.0 | **281.9%** |
+| `8192 x 8192 x 8192` | `256x224x128` (`wgm2_xcc8`) | **1,444.4** / 1,416.0 | **102.0%** | **1,130.0** / 1,077.3 | **104.9%** |
+| `4096 x 8192 x 8192` | `256x224x128` (`wgm1` / `wgm2`) | 1,426.9 / 1,539.5 | 92.7% | 1,106.4 / 1,135.8 | **97.4%** |
+| `8192 x 4096 x 8192` | `256x224x128` (`wgm1_xcc1`) | 1,430.6 / 1,498.9 | 95.4% | 1,103.1 / 1,104.4 | **99.9%** |
+| `4096 x 4096 x 14336` | `256x224x128` (`wgm1` / `wgm2`) | 1,513.8 / 1,548.8 | **97.7%** | 1,127.7 / 1,143.7 | **98.6%** |
+| `4096 x 4096 x 4096` | `256x224x128` (`wgm1_xcc1`) | 1,239.4 / 1,365.0 | 90.8% | **1,036.3** / 1,003.5 | **103.3%** |
+| `8192 x 2432 x 8192` | `256x128x128` (`wgm1_xcc1`) | 1,148.6 / 1,429.3 | 80.4% | 923.9 / 1,048.9 | 88.1% |
+| `2048 x 2048 x 2048` | `128x128x128` (`wgm2_xcc8`) | 748.3 / 963.2 | 77.7% | 642.7 / 701.9 | 91.6% |
 
 ### 2. Fused Epilogue & BF16 (`8192 x 8192 x 8192`, `256x224`)
 
