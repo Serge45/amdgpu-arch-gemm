@@ -841,6 +841,27 @@ class GpuContext:
         )
 
     @count_gprs
+    def v_cvt_pkrtz_f16_f32(self, dst: Vgpr, src0: Vgpr, src1: Vgpr):
+        self.instructions.append(
+            [
+                lambda: f"v_cvt_pkrtz_f16_f32 {str(dst)}, {str(src0)}, {str(src1)}",
+                dst,
+                src0,
+                src1,
+            ]
+        )
+
+    @count_gprs
+    def v_cvt_f32_f16(self, dst: Vgpr, src: Vgpr):
+        self.instructions.append(
+            [
+                lambda: f"v_cvt_f32_f16 {str(dst)}, {str(src)}",
+                dst,
+                src,
+            ]
+        )
+
+    @count_gprs
     def v_fma_f32(
         self,
         dst: Vgpr,

@@ -1,7 +1,66 @@
 from __future__ import annotations
 import math
 from generator.isa import GpuContext, Vgpr, Sgpr, AccVgpr, VgprRange, SgprRange
-from generator.config import GemmSolutionConfig, GemmOptimizations, datatype_size
+from generator.config import DataType, GemmSolutionConfig, GemmOptimizations, datatype_size
+
+
+def _emit_unpack_c(
+    context: GpuContext,
+    base_reg: int,
+    num_regs: int,
+    cd_type: DataType,
+) -> None:
+    """Unpack packed 16-bit C elements (FP16 or BF16) in-place into FP32 VGPRs."""
+    if cd_type == DataType.FP32:
+        return
+    if cd_type not in (DataType.FP16, DataType.BF16):
+        raise ValueError(f"Unsupported cd_type for C unpack: {cd_type}")
+    for l in range(0, num_regs, 4):
+        c0, c1, c2, c3 = Vgpr(base_reg + l), Vgpr(base_reg + l + 1), Vgpr(base_reg + l + 2), Vgpr(base_reg + l + 3)
+        if cd_type == DataType.FP16:
+            context.v_lshrrev_b32(c3, 16, c1)
+            context.v_cvt_f32_f16(c3, c3)
+            context.v_cvt_f32_f16(c2, c1)
+            context.v_lshrrev_b32(c1, 16, c0)
+            context.v_cvt_f32_f16(c1, c1)
+            context.v_cvt_f32_f16(c0, c0)
+        else:
+            context.v_and_b32(c3, 0xFFFF0000, c1)
+            context.v_lshlrev_b32(c2, 16, c1)
+            context.v_and_b32(c1, 0xFFFF0000, c0)
+            context.v_lshlrev_b32(c0, 16, c0)
+
+
+def _emit_pack_d(
+    context: GpuContext,
+    base_reg: int,
+    num_regs: int,
+    cd_type: DataType,
+    scratch_v: Vgpr,
+    alloc_tmp_sgpr,
+) -> None:
+    """Pack FP32 accumulator VGPRs in-place into packed FP16 or RNE BF16 dwords."""
+    if cd_type == DataType.FP32:
+        return
+    if cd_type == DataType.FP16:
+        for l in range(0, num_regs, 4):
+            context.v_cvt_pkrtz_f16_f32(Vgpr(base_reg + l), Vgpr(base_reg + l), Vgpr(base_reg + l + 1))
+            context.v_cvt_pkrtz_f16_f32(Vgpr(base_reg + l + 1), Vgpr(base_reg + l + 2), Vgpr(base_reg + l + 3))
+        return
+    if cd_type == DataType.BF16:
+        with alloc_tmp_sgpr(1) as s_perm:
+            context.s_mov_b32(s_perm, 0x07060302)
+            for l in range(0, num_regs, 4):
+                for r in range(4):
+                    v = Vgpr(base_reg + l + r)
+                    context.v_lshrrev_b32(scratch_v, 16, v)
+                    context.v_and_b32(scratch_v, 1, scratch_v)
+                    context.v_add_u32(v, 0x7FFF, v)
+                    context.v_add_u32(v, scratch_v, v)
+                context.v_perm_b32(Vgpr(base_reg + l), Vgpr(base_reg + l + 1), Vgpr(base_reg + l), s_perm)
+                context.v_perm_b32(Vgpr(base_reg + l + 1), Vgpr(base_reg + l + 3), Vgpr(base_reg + l + 2), s_perm)
+        return
+    raise ValueError(f"Unsupported cd_type for D pack: {cd_type}")
 
 
 def _emit_activation(
@@ -180,9 +239,10 @@ def emit_epilogue(
                         Vgpr(vgprs.valu_acc[j][i] + r), AccVgpr(row + r)
                     )
                 
+                cd_dwords = (agprs.num_reg_contiguous * datatype_size(config.cd_type)) // 4
                 for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
-                    context.buffer_load_inst(agprs.num_reg_contiguous)(
-                        VgprRange(vgprs.valu_c[j][i]+l, agprs.num_reg_contiguous),
+                    context.buffer_load_inst(cd_dwords)(
+                        VgprRange(vgprs.valu_c[j][i] + l, cd_dwords),
                         Vgpr(vgprs.gl_offset_c[j][i]),
                         SgprRange(sgprs.srd_c, 4),
                         Sgpr(gl_offset_c),
@@ -205,6 +265,7 @@ def emit_epilogue(
                         Sgpr(sgprs.alpha),
                     )
                 context.s_waitcnt(vmcnt=0)
+                _emit_unpack_c(context, vgprs.valu_c[j][i], agprs.num_reg_per_thread, config.cd_type)
                 for r in range(agprs.num_reg_per_thread):
                     context.v_fma_f32(
                         Vgpr(vgprs.valu_acc[j][i] + r),
@@ -218,11 +279,12 @@ def emit_epilogue(
                     getattr(config, "activation", "none"),
                     [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
                 )
+                _emit_pack_d(context, vgprs.valu_acc[j][i], agprs.num_reg_per_thread, config.cd_type, Vgpr(vgprs.valu_d[0][0]), alloc_tmp_sgpr)
 
                 use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"]) and agprs.num_reg_contiguous == 4
                 for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
-                    context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
-                        VgprRange(vgprs.valu_acc[j][i]+l, agprs.num_reg_contiguous),
+                    context.buffer_store_inst(cd_dwords, nt=use_nt)(
+                        VgprRange(vgprs.valu_acc[j][i] + l, cd_dwords),
                         Vgpr(vgprs.gl_offset_d[j][i]),
                         SgprRange(sgprs.srd_d, 4),
                         Sgpr(gw_offset_d),
@@ -283,11 +345,13 @@ def emit_epilogue(
                     getattr(config, "activation", "none"),
                     [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
                 )
+                _emit_pack_d(context, vgprs.valu_acc[j][i], agprs.num_reg_per_thread, config.cd_type, Vgpr(vgprs.valu_d[0][0]), alloc_tmp_sgpr)
 
+                cd_dwords = (agprs.num_reg_contiguous * datatype_size(config.cd_type)) // 4
                 use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"]) and agprs.num_reg_contiguous == 4
                 for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
-                    context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
-                        VgprRange(vgprs.valu_acc[j][i]+l, agprs.num_reg_contiguous),
+                    context.buffer_store_inst(cd_dwords, nt=use_nt)(
+                        VgprRange(vgprs.valu_acc[j][i] + l, cd_dwords),
                         Vgpr(vgprs.gl_offset_d[j][i]),
                         SgprRange(sgprs.srd_d, 4),
                         Sgpr(gw_offset_d),
@@ -452,10 +516,11 @@ def emit_epilogue(
                             Vgpr(vgprs.valu_acc[j][i] + r), AccVgpr(agprs.arpgs[j][i] + r)
                         )
 
+                    cd_dwords = (agprs.num_reg_contiguous * datatype_size(config.cd_type)) // 4
                     for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
                         c_offset = i * row_step_bytes + (l // agprs.num_reg_contiguous) * chunk_step_bytes
-                        context.buffer_load_inst(agprs.num_reg_contiguous)(
-                            VgprRange(vgprs.valu_c[j][i] + l, agprs.num_reg_contiguous),
+                        context.buffer_load_inst(cd_dwords)(
+                            VgprRange(vgprs.valu_c[j][i] + l, cd_dwords),
                             Vgpr(base_voffset_c),
                             SgprRange(sgprs.srd_c, 4),
                             Sgpr(gl_offset_c),
@@ -469,6 +534,7 @@ def emit_epilogue(
                             Sgpr(sgprs.alpha),
                         )
                     context.s_waitcnt(vmcnt=0)
+                    _emit_unpack_c(context, vgprs.valu_c[j][i], agprs.num_reg_per_thread, config.cd_type)
                     for r in range(agprs.num_reg_per_thread):
                         context.v_fma_f32(
                             Vgpr(vgprs.valu_acc[j][i] + r),
@@ -482,12 +548,13 @@ def emit_epilogue(
                         getattr(config, "activation", "none"),
                         [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
                     )
+                    _emit_pack_d(context, vgprs.valu_acc[j][i], agprs.num_reg_per_thread, config.cd_type, Vgpr(vgprs.valu_d[0][0]), alloc_tmp_sgpr)
 
                     use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"]) and agprs.num_reg_contiguous == 4
                     for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
                         d_offset = i * row_step_bytes + (l // agprs.num_reg_contiguous) * chunk_step_bytes
-                        context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
-                            VgprRange(vgprs.valu_acc[j][i] + l, agprs.num_reg_contiguous),
+                        context.buffer_store_inst(cd_dwords, nt=use_nt)(
+                            VgprRange(vgprs.valu_acc[j][i] + l, cd_dwords),
                             Vgpr(base_voffset_d),
                             SgprRange(sgprs.srd_d, 4),
                             Sgpr(gw_offset_d),
@@ -567,11 +634,20 @@ def emit_epilogue(
                         getattr(config, "activation", "none"),
                         [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
                     )
+                    cd_dwords = (agprs.num_reg_contiguous * datatype_size(config.cd_type)) // 4
                     for i in range(wt0):
+                        _emit_pack_d(
+                            context,
+                            col_buf_base + i * agprs.num_reg_per_thread,
+                            agprs.num_reg_per_thread,
+                            config.cd_type,
+                            Vgpr(vgprs.valu_d[0][0]),
+                            alloc_tmp_sgpr,
+                        )
                         for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
                             d_offset = i * row_step_bytes + (l // agprs.num_reg_contiguous) * chunk_step_bytes
-                            context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
-                                VgprRange(col_buf_base + i * agprs.num_reg_per_thread + l, agprs.num_reg_contiguous),
+                            context.buffer_store_inst(cd_dwords, nt=use_nt)(
+                                VgprRange(col_buf_base + i * agprs.num_reg_per_thread + l, cd_dwords),
                                 Vgpr(base_voffset_d),
                                 SgprRange(sgprs.srd_d, 4),
                                 Sgpr(gw_offset_d),
@@ -612,11 +688,13 @@ def emit_epilogue(
                             getattr(config, "activation", "none"),
                             [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
                         )
+                        _emit_pack_d(context, vgprs.valu_acc[j][i], agprs.num_reg_per_thread, config.cd_type, Vgpr(vgprs.valu_d[0][0]), alloc_tmp_sgpr)
 
+                        cd_dwords = (agprs.num_reg_contiguous * datatype_size(config.cd_type)) // 4
                         for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
                             d_offset = i * row_step_bytes + (l // agprs.num_reg_contiguous) * chunk_step_bytes
-                            context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
-                                VgprRange(vgprs.valu_acc[j][i] + l, agprs.num_reg_contiguous),
+                            context.buffer_store_inst(cd_dwords, nt=use_nt)(
+                                VgprRange(vgprs.valu_acc[j][i] + l, cd_dwords),
                                 Vgpr(base_voffset_d),
                                 SgprRange(sgprs.srd_d, 4),
                                 Sgpr(gw_offset_d),

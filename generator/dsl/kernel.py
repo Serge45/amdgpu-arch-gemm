@@ -270,7 +270,7 @@ class GemmKernel:
             a_type=a_type,
             b_type=b_type,
             cd_type=cd_type,
-            scalar_type=cd_type,
+            scalar_type=DataType.FP32,
             mfma=self.mma_atom.shape,
             wave_group=self.wave_group,
             wave_tiling=self.wave_tiling,

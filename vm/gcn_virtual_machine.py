@@ -332,6 +332,22 @@ class GcnVirtualMachine:
             res = float("inf") if f0 == 0.0 else (1.0 / f0)
             self.v[dst.index][i] = GcnVirtualMachine.float_to_gpr_val(res)
 
+    def v_cvt_pkrtz_f16_f32(self, dst: Vgpr, src0: Vgpr, src1: Vgpr):
+        val0 = self._get_v_inst_src_val(src0)
+        val1 = self._get_v_inst_src_val(src1)
+        for i in range(self.wavefront_size):
+            f0 = GcnVirtualMachine.gpr_val_to_float(val0[i])
+            f1 = GcnVirtualMachine.gpr_val_to_float(val1[i])
+            h0 = int(np.float16(f0).view(np.uint16))
+            h1 = int(np.float16(f1).view(np.uint16))
+            self.v[dst.index][i] = (h0 & 0xFFFF) | ((h1 & 0xFFFF) << 16)
+
+    def v_cvt_f32_f16(self, dst: Vgpr, src: Vgpr):
+        val0 = self._get_v_inst_src_val(src)
+        for i in range(self.wavefront_size):
+            f0 = self._unpack_fp16(val0[i] & 0xFFFF)
+            self.v[dst.index][i] = GcnVirtualMachine.float_to_gpr_val(f0)
+
     def v_fma_f32(
         self,
         dst: Vgpr,

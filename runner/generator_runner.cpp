@@ -437,9 +437,13 @@ int main(int argc, char **argv) {
     }
 
     bool initConst = false;
+    float alpha{1.f};
     for (int i = 10; i < argc; ++i) {
-        if (std::string(argv[i]) == "--init-const") {
+        std::string arg = argv[i];
+        if (arg == "--init-const") {
             initConst = true;
+        } else if (arg == "--alpha" && i + 1 < argc) {
+            alpha = static_cast<float>(std::atof(argv[++i]));
         }
     }
 
@@ -481,8 +485,9 @@ int main(int argc, char **argv) {
     randomize(begin(cpuA), end(cpuA));
     randomize(begin(cpuB), end(cpuB));
     randomize(begin(cpuC), end(cpuC));
-    float alpha{1.f};
-    float beta = (argc > 10 && std::string(argv[10]) != "--init-const") ? static_cast<float>(std::atof(argv[10])) : 0.0f;
+    float beta = (argc > 10 && std::string(argv[10]) != "--init-const" && std::string(argv[10]) != "--alpha")
+                     ? static_cast<float>(std::atof(argv[10]))
+                     : 0.0f;
     std::cout << "[INFO] Running with alpha=" << alpha << ", beta=" << beta << '\n';
     const uint32_t numRuns = std::atoi(argv[7]);
     const uint32_t numWarmupRuns = std::atoi(argv[6]);
@@ -495,11 +500,15 @@ int main(int argc, char **argv) {
     bool hasBf16 = false;
     bool hasFp8 = false;
     bool hasBf8 = false;
+    bool hasCdFp16 = false;
+    bool hasCdBf16 = false;
     for (const auto &[kName, cfg] : allConfigs) {
         if (cfg.aType == 1 || cfg.bType == 1) hasFp16 = true;
         if (cfg.aType == 2 || cfg.bType == 2) hasBf16 = true;
         if (cfg.aType == 4 || cfg.bType == 4) hasFp8 = true;
         if (cfg.aType == 5 || cfg.bType == 5) hasBf8 = true;
+        if (cfg.cdType == 1) hasCdFp16 = true;
+        if (cfg.cdType == 2) hasCdBf16 = true;
     }
 
     std::vector<__half> cpuA_half;
@@ -550,6 +559,16 @@ int main(int argc, char **argv) {
             cpuB_bf8[i] = Bf8E5M2Fnuz::fromFloat(cpuB[i]);
         }
     }
+    std::vector<__half> cpuC_half;
+    if (hasCdFp16) {
+        cpuC_half.resize(m * n);
+        for (size_t i = 0; i < m * n; ++i) cpuC_half[i] = __float2half(cpuC[i]);
+    }
+    std::vector<Bf16> cpuC_bf16;
+    if (hasCdBf16) {
+        cpuC_bf16.resize(m * n);
+        for (size_t i = 0; i < m * n; ++i) cpuC_bf16[i] = Bf16::fromFloat(cpuC[i]);
+    }
 
     void *gpuA{};
     void *gpuB{};
@@ -594,21 +613,54 @@ int main(int argc, char **argv) {
             (void)hipMemcpyHtoD(dst, vec.data(), elems * sizeof(float));
         }
     };
-    auto runCpuGemm = [&](int aType, int bType, bool transA, bool transB) {
-        if (aType == 1 && bType == 1) {
-            cpuGemmTyped(cpuA_half.data(), cpuB_half.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, transA, transB);
-        } else if (aType == 2 && bType == 2) {
-            cpuGemmTyped(cpuA_bf16.data(), cpuB_bf16.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, transA, transB);
-        } else if (aType == 4 && bType == 4) {
-            cpuGemmTyped(cpuA_fp8.data(), cpuB_fp8.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, transA, transB);
-        } else if (aType == 5 && bType == 5) {
-            cpuGemmTyped(cpuA_bf8.data(), cpuB_bf8.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, transA, transB);
-        } else if (aType == 4 && bType == 5) {
-            cpuGemmTyped(cpuA_fp8.data(), cpuB_bf8.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, transA, transB);
-        } else if (aType == 5 && bType == 4) {
-            cpuGemmTyped(cpuA_bf8.data(), cpuB_fp8.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, transA, transB);
+    auto uploadC = [&](int cdType) {
+        if (cdType == 1) {
+            (void)hipMemcpyHtoD(gpuC, cpuC_half.data(), m * n * sizeof(__half));
+        } else if (cdType == 2) {
+            (void)hipMemcpyHtoD(gpuC, cpuC_bf16.data(), m * n * sizeof(Bf16));
         } else {
-            cpuGemmTyped(cpuA.data(), cpuB.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, transA, transB);
+            (void)hipMemcpyHtoD(gpuC, cpuC.data(), m * n * sizeof(float));
+        }
+    };
+    auto downloadD = [&](int cdType, std::vector<float> &out) {
+        out.resize(m * n);
+        if (cdType == 1) {
+            std::vector<__half> tmp(m * n);
+            (void)hipMemcpyDtoH(tmp.data(), gpuD, m * n * sizeof(__half));
+            for (size_t i = 0; i < m * n; ++i) out[i] = __half2float(tmp[i]);
+        } else if (cdType == 2) {
+            std::vector<Bf16> tmp(m * n);
+            (void)hipMemcpyDtoH(tmp.data(), gpuD, m * n * sizeof(Bf16));
+            for (size_t i = 0; i < m * n; ++i) out[i] = static_cast<float>(tmp[i]);
+        } else {
+            (void)hipMemcpyDtoH(out.data(), gpuD, m * n * sizeof(float));
+        }
+    };
+    auto runCpuGemm = [&](int aType, int bType, int cdType, bool transA, bool transB) {
+        auto dispatchC = [&](const auto *pA, const auto *pB) {
+            if (cdType == 1) {
+                cpuGemmTyped(pA, pB, cpuC_half.data(), cpuD.data(), alpha, beta, m, n, k, transA, transB);
+            } else if (cdType == 2) {
+                cpuGemmTyped(pA, pB, cpuC_bf16.data(), cpuD.data(), alpha, beta, m, n, k, transA, transB);
+            } else {
+                cpuGemmTyped(pA, pB, cpuC.data(), cpuD.data(), alpha, beta, m, n, k, transA, transB);
+            }
+        };
+        if (aType == 1 && bType == 1) dispatchC(cpuA_half.data(), cpuB_half.data());
+        else if (aType == 2 && bType == 2) dispatchC(cpuA_bf16.data(), cpuB_bf16.data());
+        else if (aType == 4 && bType == 4) dispatchC(cpuA_fp8.data(), cpuB_fp8.data());
+        else if (aType == 5 && bType == 5) dispatchC(cpuA_bf8.data(), cpuB_bf8.data());
+        else if (aType == 4 && bType == 5) dispatchC(cpuA_fp8.data(), cpuB_bf8.data());
+        else if (aType == 5 && bType == 4) dispatchC(cpuA_bf8.data(), cpuB_fp8.data());
+        else dispatchC(cpuA.data(), cpuB.data());
+    };
+    auto quantizeRefD = [&](int cdType) {
+        if (cdType == 1) {
+            #pragma omp parallel for schedule(static)
+            for (size_t i = 0; i < cpuD.size(); ++i) cpuD[i] = __half2float(__float2half(cpuD[i]));
+        } else if (cdType == 2) {
+            #pragma omp parallel for schedule(static)
+            for (size_t i = 0; i < cpuD.size(); ++i) cpuD[i] = static_cast<float>(Bf16::fromFloat(cpuD[i]));
         }
     };
     if (initConst && !validation) {
@@ -619,19 +671,23 @@ int main(int argc, char **argv) {
         const auto &firstCfg = allConfigs.begin()->second;
         uploadMatrix(gpuA, firstCfg.aType, m * k, true);
         uploadMatrix(gpuB, firstCfg.bType, n * k, false);
+        uploadC(firstCfg.cdType);
     } else {
         uploadMatrix(gpuA, 0, m * k, true);
         uploadMatrix(gpuB, 0, n * k, false);
+        uploadC(0);
     }
-    err = hipMemcpyHtoD(gpuC, cpuC.data(), m * n * sizeof(float));
+    if (allConfigs.empty()) {
+        err = hipMemcpyHtoD(gpuC, cpuC.data(), m * n * sizeof(float));
+    }
     hipEvent_t start, stop;
     err = hipEventCreate(&start);
     err = hipEventCreate(&stop);
     float dur{};
 
     // Warmup & benchmark for HIP naive kernel
-    uint32_t naiveWarmups = (targetKernel == "--all" || !validation) ? 0 : numWarmupRuns;
-    uint32_t naiveRuns = (targetKernel == "--all" || !validation) ? 0 : numRuns;
+    uint32_t naiveWarmups = (targetKernel == "--all" || !validation || hasCdFp16 || hasCdBf16) ? 0 : numWarmupRuns;
+    uint32_t naiveRuns = (targetKernel == "--all" || !validation || hasCdFp16 || hasCdBf16) ? 0 : numRuns;
     if (naiveRuns > 0) {
         for (uint32_t i = 0; i < naiveWarmups; ++i) {
             if (hasFp16) {
@@ -680,6 +736,7 @@ int main(int argc, char **argv) {
         bool cachedTransB = false;
         uint32_t cachedAType = 0;
         uint32_t cachedBType = 0;
+        uint32_t cachedCdType = 0;
         std::string cachedActivation = "";
 
         for (auto &[kName, cfg] : allConfigs) {
@@ -700,6 +757,7 @@ int main(int argc, char **argv) {
             } else {
                 uploadMatrix(gpuA, cfg.aType, m * k, true);
                 uploadMatrix(gpuB, cfg.bType, n * k, false);
+                if (beta != 0.0f) uploadC(cfg.cdType);
             }
             auto asmKernArgs = makeKernelArguments(cfg, gpuA, gpuB, gpuC, gpuD, alpha, beta, m, n, k);
             for (uint32_t i = 0; i < numWarmupRuns; ++i) {
@@ -721,8 +779,8 @@ int main(int argc, char **argv) {
             std::cout << "[BATCH_BENCH] " << kName << " | " << avgMs << " ms | " << gf << " Gflops\n";
 
             if (validation) {
-                if (!cpuD_computed || cachedTransA != cfg.transA || cachedTransB != cfg.transB || cachedAType != cfg.aType || cachedBType != cfg.bType || cachedActivation != cfg.activation) {
-                    runCpuGemm(cfg.aType, cfg.bType, cfg.transA, cfg.transB);
+                if (!cpuD_computed || cachedTransA != cfg.transA || cachedTransB != cfg.transB || cachedAType != cfg.aType || cachedBType != cfg.bType || cachedCdType != static_cast<uint32_t>(cfg.cdType) || cachedActivation != cfg.activation) {
+                    runCpuGemm(cfg.aType, cfg.bType, cfg.cdType, cfg.transA, cfg.transB);
                     if (cfg.activation != "none") {
                         const std::string actName = cfg.activation;
                         #pragma omp parallel for schedule(static)
@@ -730,16 +788,18 @@ int main(int argc, char **argv) {
                             cpuD[i] = applyActivation(cpuD[i], actName);
                         }
                     }
+                    quantizeRefD(cfg.cdType);
                     cpuD_computed = true;
                     cachedTransA = cfg.transA;
                     cachedTransB = cfg.transB;
                     cachedAType = cfg.aType;
                     cachedBType = cfg.bType;
+                    cachedCdType = static_cast<uint32_t>(cfg.cdType);
                     cachedActivation = cfg.activation;
                 }
-                std::vector<float> gpuResult(m * n, 0);
-                err = hipMemcpyDtoH(gpuResult.data(), gpuD, m * n * sizeof(float));
-                float atol = (cfg.aType == 5 || cfg.bType == 5) ? 5e-2f : ((cfg.aType == 2 || cfg.aType == 4) ? 2e-2f : ((cfg.aType == 1) ? 1e-2f : 1e-3f));
+                std::vector<float> gpuResult;
+                downloadD(cfg.cdType, gpuResult);
+                float atol = (cfg.aType == 5 || cfg.bType == 5 || cfg.cdType == 2) ? 5e-2f : ((cfg.aType == 2 || cfg.aType == 4 || cfg.cdType == 1) ? 2e-2f : ((cfg.aType == 1) ? 1e-2f : 1e-3f));
                 size_t kMismatches = 0;
                 for (size_t i = 0; i < gpuResult.size(); ++i) {
                     if (!almostEqual(gpuResult[i], cpuD[i], atol)) {
@@ -790,6 +850,7 @@ int main(int argc, char **argv) {
         } else {
             uploadMatrix(gpuA, gemmConfig.aType, m * k, true);
             uploadMatrix(gpuB, gemmConfig.bType, n * k, false);
+            if (beta != 0.0f) uploadC(gemmConfig.cdType);
         }
         auto asmKernArgs = makeKernelArguments(gemmConfig, gpuA, gpuB, gpuC, gpuD, alpha, beta, m, n, k);
         for (uint32_t i = 0; i < numWarmupRuns; ++i) {
@@ -812,16 +873,17 @@ int main(int argc, char **argv) {
                   << "GiB/s: " << bw << '\n';
 
         if (validation) {
-            runCpuGemm(gemmConfig.aType, gemmConfig.bType, gemmConfig.transA, gemmConfig.transB);
+            runCpuGemm(gemmConfig.aType, gemmConfig.bType, gemmConfig.cdType, gemmConfig.transA, gemmConfig.transB);
             if (gemmConfig.activation != "none") {
                 #pragma omp parallel for schedule(static)
                 for (size_t i = 0; i < cpuD.size(); ++i) {
                     cpuD[i] = applyActivation(cpuD[i], gemmConfig.activation);
                 }
             }
-            std::vector<float> gpuResult(m * n, 0);
-            err = hipMemcpyDtoH(gpuResult.data(), gpuD, m * n * sizeof(float));
-            float atol = (gemmConfig.aType == 5 || gemmConfig.bType == 5) ? 5e-2f : ((gemmConfig.aType == 2 || gemmConfig.aType == 4) ? 2e-2f : ((gemmConfig.aType == 1) ? 1e-2f : 1e-3f));
+            quantizeRefD(gemmConfig.cdType);
+            std::vector<float> gpuResult;
+            downloadD(gemmConfig.cdType, gpuResult);
+            float atol = (gemmConfig.aType == 5 || gemmConfig.bType == 5 || gemmConfig.cdType == 2) ? 5e-2f : ((gemmConfig.aType == 2 || gemmConfig.aType == 4 || gemmConfig.cdType == 1) ? 2e-2f : ((gemmConfig.aType == 1) ? 1e-2f : 1e-3f));
             for (size_t i = 0; i < gpuResult.size(); ++i) {
                 if (!almostEqual(gpuResult[i], cpuD[i], atol)) {
                     if (numMismatches < 10) {

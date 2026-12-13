@@ -391,10 +391,15 @@ class GemmSolutionConfig:
         wgmxcc_str = f"_wgmxcc{self.wgm_xcc}" if getattr(self, "wgm_xcc", 1) > 1 else ""
         dtva_str = "_dtva" if getattr(self, "direct_to_vgpr_a", False) else ""
         su_str = f"_su{self.stagger_u}" if getattr(self, "stagger_u", 0) > 0 else ""
+        out_str = (
+            "_out_fp16"
+            if self.cd_type == DataType.FP16
+            else ("_out_bf16" if self.cd_type == DataType.BF16 else "")
+        )
         act = getattr(self, "activation", "none")
         act_str = f"_{act}" if act != "none" else ""
 
-        return f"{gemm_type}_{layout_str}_{tile_str}_{wg_str}_{wt_str}_{mfma_str}_{buf_str}_{vs_str}{wgm_str}{wgmxcc_str}{dtva_str}{su_str}{act_str}"
+        return f"{gemm_type}_{layout_str}_{tile_str}_{wg_str}_{wt_str}_{mfma_str}_{buf_str}_{vs_str}{wgm_str}{wgmxcc_str}{dtva_str}{su_str}{out_str}{act_str}"
 
     def to_dict(self) -> Dict:
         return {
