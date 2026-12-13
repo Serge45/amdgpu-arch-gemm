@@ -403,6 +403,28 @@ class MFMA_F32_16x16x8_XF32(MMAAtom):
         ctx.v_mfma_f32_16x16x8_xf32(dst, src_a, src_b, src_c)
 
 
+class MFMA_I32_32x32x16_I8(MFMA_F32_32x32x16_FP8):
+    """CDNA3 v_mfma_i32_32x32x16_i8 instruction (INT8)."""
+    name = "v_mfma_i32_32x32x16_i8"
+    dtype_a = DataType.INT8
+    dtype_b = DataType.INT8
+    dtype_c = DataType.INT32
+
+    def emit(self, ctx, dst, src_a, src_b, src_c):
+        ctx.v_mfma_i32_32x32x16_i8(dst, src_a, src_b, src_c)
+
+
+class MFMA_I32_16x16x32_I8(MFMA_F32_16x16x32_FP8):
+    """CDNA3 v_mfma_i32_16x16x32_i8 instruction (INT8)."""
+    name = "v_mfma_i32_16x16x32_i8"
+    dtype_a = DataType.INT8
+    dtype_b = DataType.INT8
+    dtype_c = DataType.INT32
+
+    def emit(self, ctx, dst, src_a, src_b, src_c):
+        ctx.v_mfma_i32_16x16x32_i8(dst, src_a, src_b, src_c)
+
+
 class WMMA_F32_16x16x16_F16(MMAAtom):
     """
     RDNA 3/4 v_wmma_f32_16x16x16_f16 instruction.

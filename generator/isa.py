@@ -862,6 +862,16 @@ class GpuContext:
         )
 
     @count_gprs
+    def v_cvt_f32_i32(self, dst: Vgpr, src: Vgpr):
+        self.instructions.append(
+            [
+                lambda: f"v_cvt_f32_i32 {str(dst)}, {str(src)}",
+                dst,
+                src,
+            ]
+        )
+
+    @count_gprs
     def v_fma_f32(
         self,
         dst: Vgpr,
@@ -1140,6 +1150,34 @@ class GpuContext:
         )
 
     @count_gprs
+    def v_mfma_i32_32x32x16_i8(
+        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange
+    ):
+        self.instructions.append(
+            [
+                lambda: f"v_mfma_i32_32x32x16_i8 {str(acc)}, {str(a)}, {str(b)}, {str(c)}",
+                acc,
+                a,
+                b,
+                c,
+            ]
+        )
+
+    @count_gprs
+    def v_mfma_i32_16x16x32_i8(
+        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange
+    ):
+        self.instructions.append(
+            [
+                lambda: f"v_mfma_i32_16x16x32_i8 {str(acc)}, {str(a)}, {str(b)}, {str(c)}",
+                acc,
+                a,
+                b,
+                c,
+            ]
+        )
+
+    @count_gprs
     def v_wmma_f32_16x16x16_f16(
         self, dst: VgprRange, src0: VgprRange, src1: VgprRange, src2: VgprRange
     ):
@@ -1168,6 +1206,8 @@ class GpuContext:
         elif mfma == (16, 16, 1, 16):
             return self.v_mfma_f32_16x16x16bf16_1k if is_bf16 else self.v_mfma_f32_16x16x16f16
         elif mfma == (32, 32, 1, 16):
+            if dtype is not None and int(dtype) == 3:
+                return self.v_mfma_i32_32x32x16_i8
             a_dt = 4 if dtype is None else int(dtype)
             b_dt = a_dt if b_dtype is None else int(b_dtype)
             return {
@@ -1177,6 +1217,8 @@ class GpuContext:
                 (5, 4): self.v_mfma_f32_32x32x16_bf8_fp8,
             }[(a_dt, b_dt)]
         elif mfma == (16, 16, 1, 32):
+            if dtype is not None and int(dtype) == 3:
+                return self.v_mfma_i32_16x16x32_i8
             a_dt = 4 if dtype is None else int(dtype)
             b_dt = a_dt if b_dtype is None else int(b_dtype)
             return {

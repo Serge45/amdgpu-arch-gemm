@@ -12,10 +12,11 @@ class DataType(IntEnum):
     FP8 = 4
     BF8 = 5
     TF32 = 6
+    INT32 = 7
 
 
 def datatype_size(dtype: DataType):
-    if dtype in (DataType.FP32, DataType.TF32):
+    if dtype in (DataType.FP32, DataType.TF32, DataType.INT32):
         return 4
     elif dtype in (DataType.FP16, DataType.BF16):
         return 2
@@ -196,7 +197,7 @@ class GemmSolutionConfig:
 
     @property
     def num_elements_per_ds_read(self) -> Tuple[int, int]:
-        if self.a_type in (DataType.FP8, DataType.BF8) and self.mfma[3] >= 16:
+        if self.a_type in (DataType.INT8, DataType.FP8, DataType.BF8) and self.mfma[3] >= 16:
             return 8, 8
         if self.a_type in (DataType.FP16, DataType.BF16) and self.mfma[3] >= 8:
             return 4, 4
@@ -398,7 +399,11 @@ class GemmSolutionConfig:
         out_str = (
             "_out_fp16"
             if self.cd_type == DataType.FP16
-            else ("_out_bf16" if self.cd_type == DataType.BF16 else "")
+            else (
+                "_out_bf16"
+                if self.cd_type == DataType.BF16
+                else ("_out_i32" if self.cd_type == DataType.INT32 else "")
+            )
         )
         act = getattr(self, "activation", "none")
         act_str = f"_{act}" if act != "none" else ""

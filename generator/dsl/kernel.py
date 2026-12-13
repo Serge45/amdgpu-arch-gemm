@@ -255,7 +255,7 @@ class GemmKernel:
             # Auto-selection logic:
             vector_ds_read = (
                 self.target.name in ("gfx942", "gfx90a")
-                and a_type in (DataType.FP16, DataType.BF16, DataType.FP8, DataType.BF8, DataType.TF32)
+                and a_type in (DataType.FP16, DataType.BF16, DataType.FP8, DataType.BF8, DataType.TF32, DataType.INT8)
                 and self.mma_atom.shape in ((16, 16, 1, 16), (16, 16, 1, 32), (16, 16, 1, 8))
                 and (self.depth_k // self.mma_atom.shape[3]) >= 2
                 and (self.depth_k // self.mma_atom.shape[3]) % 2 == 0

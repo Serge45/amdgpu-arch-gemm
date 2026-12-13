@@ -4,6 +4,23 @@ from generator.isa import GpuContext, Vgpr, Sgpr, AccVgpr, VgprRange, SgprRange
 from generator.config import DataType, GemmSolutionConfig, GemmOptimizations, datatype_size
 
 
+def _emit_acc_scale(
+    context: GpuContext,
+    regs: list[Vgpr],
+    a_type: DataType,
+    cd_type: DataType,
+    alpha_sgpr: Sgpr,
+) -> None:
+    """Convert INT32 accumulators to FP32 if needed and apply alpha scaling."""
+    if a_type == DataType.INT8:
+        if cd_type == DataType.INT32:
+            return
+        for v in regs:
+            context.v_cvt_f32_i32(v, v)
+    for v in regs:
+        context.v_mul_f32(v, v, alpha_sgpr)
+
+
 def _emit_unpack_c(
     context: GpuContext,
     base_reg: int,
@@ -11,7 +28,7 @@ def _emit_unpack_c(
     cd_type: DataType,
 ) -> None:
     """Unpack packed 16-bit C elements (FP16 or BF16) in-place into FP32 VGPRs."""
-    if cd_type == DataType.FP32:
+    if cd_type in (DataType.FP32, DataType.INT32):
         return
     if cd_type not in (DataType.FP16, DataType.BF16):
         raise ValueError(f"Unsupported cd_type for C unpack: {cd_type}")
@@ -40,7 +57,7 @@ def _emit_pack_d(
     alloc_tmp_sgpr,
 ) -> None:
     """Pack FP32 accumulator VGPRs in-place into packed FP16 or RNE BF16 dwords."""
-    if cd_type == DataType.FP32:
+    if cd_type in (DataType.FP32, DataType.INT32):
         return
     if cd_type == DataType.FP16:
         for l in range(0, num_regs, 4):
@@ -258,21 +275,29 @@ def emit_epilogue(
                             context.s_mul_i32(stmp, Sgpr(sgprs.stride_c_0), increments)
                             context.s_mul_i32(stmp, stmp, datatype_size(config.cd_type))
                             context.v_add_u32(Vgpr(vgprs.gl_offset_c[j][i]), Vgpr(vgprs.gl_offset_c[j][i]), stmp)
-                for r in range(agprs.num_reg_per_thread):
-                    context.v_mul_f32(
-                        Vgpr(vgprs.valu_acc[j][i] + r),
-                        Vgpr(vgprs.valu_acc[j][i] + r),
-                        Sgpr(sgprs.alpha),
-                    )
+                _emit_acc_scale(
+                    context,
+                    [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
+                    config.a_type,
+                    config.cd_type,
+                    Sgpr(sgprs.alpha),
+                )
                 context.s_waitcnt(vmcnt=0)
                 _emit_unpack_c(context, vgprs.valu_c[j][i], agprs.num_reg_per_thread, config.cd_type)
                 for r in range(agprs.num_reg_per_thread):
-                    context.v_fma_f32(
-                        Vgpr(vgprs.valu_acc[j][i] + r),
-                        Sgpr(sgprs.beta),
-                        Vgpr(vgprs.valu_c[j][i] + r),
-                        Vgpr(vgprs.valu_acc[j][i] + r),
-                    )
+                    if config.cd_type == DataType.INT32:
+                        context.v_add_i32(
+                            Vgpr(vgprs.valu_acc[j][i] + r),
+                            Vgpr(vgprs.valu_c[j][i] + r),
+                            Vgpr(vgprs.valu_acc[j][i] + r),
+                        )
+                    else:
+                        context.v_fma_f32(
+                            Vgpr(vgprs.valu_acc[j][i] + r),
+                            Sgpr(sgprs.beta),
+                            Vgpr(vgprs.valu_c[j][i] + r),
+                            Vgpr(vgprs.valu_acc[j][i] + r),
+                        )
                 _emit_activation(
                     context,
                     [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
@@ -333,12 +358,13 @@ def emit_epilogue(
                         Vgpr(vgprs.valu_acc[j][i] + r), AccVgpr(row + r)
                     )
 
-                for r in range(agprs.num_reg_per_thread):
-                    context.v_mul_f32(
-                        Vgpr(vgprs.valu_acc[j][i] + r),
-                        Vgpr(vgprs.valu_acc[j][i] + r),
-                        Sgpr(sgprs.alpha),
-                    )
+                _emit_acc_scale(
+                    context,
+                    [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
+                    config.a_type,
+                    config.cd_type,
+                    Sgpr(sgprs.alpha),
+                )
                 _emit_activation(
                     context,
                     [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
@@ -527,21 +553,29 @@ def emit_epilogue(
                             c_offset,
                         )
 
-                    for r in range(agprs.num_reg_per_thread):
-                        context.v_mul_f32(
-                            Vgpr(vgprs.valu_acc[j][i] + r),
-                            Vgpr(vgprs.valu_acc[j][i] + r),
-                            Sgpr(sgprs.alpha),
-                        )
+                    _emit_acc_scale(
+                        context,
+                        [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
+                        config.a_type,
+                        config.cd_type,
+                        Sgpr(sgprs.alpha),
+                    )
                     context.s_waitcnt(vmcnt=0)
                     _emit_unpack_c(context, vgprs.valu_c[j][i], agprs.num_reg_per_thread, config.cd_type)
                     for r in range(agprs.num_reg_per_thread):
-                        context.v_fma_f32(
-                            Vgpr(vgprs.valu_acc[j][i] + r),
-                            Sgpr(sgprs.beta),
-                            Vgpr(vgprs.valu_c[j][i] + r),
-                            Vgpr(vgprs.valu_acc[j][i] + r),
-                        )
+                        if config.cd_type == DataType.INT32:
+                            context.v_add_i32(
+                                Vgpr(vgprs.valu_acc[j][i] + r),
+                                Vgpr(vgprs.valu_c[j][i] + r),
+                                Vgpr(vgprs.valu_acc[j][i] + r),
+                            )
+                        else:
+                            context.v_fma_f32(
+                                Vgpr(vgprs.valu_acc[j][i] + r),
+                                Sgpr(sgprs.beta),
+                                Vgpr(vgprs.valu_c[j][i] + r),
+                                Vgpr(vgprs.valu_acc[j][i] + r),
+                            )
                     _emit_activation(
                         context,
                         [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
@@ -617,13 +651,17 @@ def emit_epilogue(
                                 Vgpr(col_buf_base + i * agprs.num_reg_per_thread + r),
                                 AccVgpr(agprs.arpgs[j][i] + r),
                             )
-                    for i in range(wt0):
-                        for r in range(agprs.num_reg_per_thread):
-                            context.v_mul_f32(
-                                Vgpr(col_buf_base + i * agprs.num_reg_per_thread + r),
-                                Vgpr(col_buf_base + i * agprs.num_reg_per_thread + r),
-                                Sgpr(sgprs.alpha),
-                            )
+                    _emit_acc_scale(
+                        context,
+                        [
+                            Vgpr(col_buf_base + i * agprs.num_reg_per_thread + r)
+                            for i in range(wt0)
+                            for r in range(agprs.num_reg_per_thread)
+                        ],
+                        config.a_type,
+                        config.cd_type,
+                        Sgpr(sgprs.alpha),
+                    )
                     _emit_activation(
                         context,
                         [
@@ -676,12 +714,13 @@ def emit_epilogue(
                                 Vgpr(vgprs.valu_acc[j][i] + r), AccVgpr(agprs.arpgs[j][i] + r)
                             )
 
-                        for r in range(agprs.num_reg_per_thread):
-                            context.v_mul_f32(
-                                Vgpr(vgprs.valu_acc[j][i] + r),
-                                Vgpr(vgprs.valu_acc[j][i] + r),
-                                Sgpr(sgprs.alpha),
-                            )
+                        _emit_acc_scale(
+                            context,
+                            [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
+                            config.a_type,
+                            config.cd_type,
+                            Sgpr(sgprs.alpha),
+                        )
                         _emit_activation(
                             context,
                             [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],

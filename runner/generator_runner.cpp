@@ -517,16 +517,20 @@ int main(int argc, char **argv) {
     bool hasFp8 = false;
     bool hasBf8 = false;
     bool hasTf32 = false;
+    bool hasInt8 = false;
     bool hasCdFp16 = false;
     bool hasCdBf16 = false;
+    bool hasCdInt32 = false;
     for (const auto &[kName, cfg] : allConfigs) {
         if (cfg.aType == 1 || cfg.bType == 1) hasFp16 = true;
         if (cfg.aType == 2 || cfg.bType == 2) hasBf16 = true;
+        if (cfg.aType == 3 || cfg.bType == 3) hasInt8 = true;
         if (cfg.aType == 4 || cfg.bType == 4) hasFp8 = true;
         if (cfg.aType == 5 || cfg.bType == 5) hasBf8 = true;
         if (cfg.aType == 6 || cfg.bType == 6) hasTf32 = true;
         if (cfg.cdType == 1) hasCdFp16 = true;
         if (cfg.cdType == 2) hasCdBf16 = true;
+        if (cfg.cdType == 7) hasCdInt32 = true;
     }
 
     std::vector<__half> cpuA_half;
@@ -599,6 +603,23 @@ int main(int argc, char **argv) {
         cpuC_bf16.resize(m * n);
         for (size_t i = 0; i < m * n; ++i) cpuC_bf16[i] = Bf16::fromFloat(cpuC[i]);
     }
+    std::vector<int8_t> cpuA_i8;
+    std::vector<int8_t> cpuB_i8;
+    if (hasInt8) {
+        cpuA_i8.resize(m * k);
+        cpuB_i8.resize(k * n);
+        for (size_t i = 0; i < m * k; ++i) {
+            cpuA_i8[i] = static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::nearbyint(cpuA[i] * 16.0f)), -127, 127));
+        }
+        for (size_t i = 0; i < k * n; ++i) {
+            cpuB_i8[i] = static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::nearbyint(cpuB[i] * 16.0f)), -127, 127));
+        }
+    }
+    std::vector<int32_t> cpuC_i32;
+    if (hasCdInt32) {
+        cpuC_i32.resize(m * n);
+        for (size_t i = 0; i < m * n; ++i) cpuC_i32[i] = static_cast<int32_t>(std::nearbyint(cpuC[i]));
+    }
 
     void *gpuA{};
     void *gpuB{};
@@ -632,6 +653,9 @@ int main(int argc, char **argv) {
         } else if (dtype == 2) {
             const auto &vec = isA ? cpuA_bf16 : cpuB_bf16;
             (void)hipMemcpyHtoD(dst, vec.data(), elems * sizeof(Bf16));
+        } else if (dtype == 3) {
+            const auto &vec = isA ? cpuA_i8 : cpuB_i8;
+            (void)hipMemcpyHtoD(dst, vec.data(), elems * sizeof(int8_t));
         } else if (dtype == 4) {
             const auto &vec = isA ? cpuA_fp8 : cpuB_fp8;
             (void)hipMemcpyHtoD(dst, vec.data(), elems * sizeof(Fp8E4M3Fnuz));
@@ -651,6 +675,8 @@ int main(int argc, char **argv) {
             (void)hipMemcpyHtoD(gpuC, cpuC_half.data(), m * n * sizeof(__half));
         } else if (cdType == 2) {
             (void)hipMemcpyHtoD(gpuC, cpuC_bf16.data(), m * n * sizeof(Bf16));
+        } else if (cdType == 7) {
+            (void)hipMemcpyHtoD(gpuC, cpuC_i32.data(), m * n * sizeof(int32_t));
         } else {
             (void)hipMemcpyHtoD(gpuC, cpuC.data(), m * n * sizeof(float));
         }
@@ -665,11 +691,40 @@ int main(int argc, char **argv) {
             std::vector<Bf16> tmp(m * n);
             (void)hipMemcpyDtoH(tmp.data(), gpuD, m * n * sizeof(Bf16));
             for (size_t i = 0; i < m * n; ++i) out[i] = static_cast<float>(tmp[i]);
+        } else if (cdType == 7) {
+            std::vector<int32_t> tmp(m * n);
+            (void)hipMemcpyDtoH(tmp.data(), gpuD, m * n * sizeof(int32_t));
+            for (size_t i = 0; i < m * n; ++i) out[i] = static_cast<float>(tmp[i]);
         } else {
             (void)hipMemcpyDtoH(out.data(), gpuD, m * n * sizeof(float));
         }
     };
     auto runCpuGemm = [&](int aType, int bType, int cdType, bool transA, bool transB) {
+        if (aType == 3 && bType == 3) {
+            const uint32_t lda = transA ? k : m;
+            const uint32_t ldb = transB ? n : k;
+            #pragma omp parallel for collapse(2) schedule(static)
+            for (std::int64_t i = 0; i < static_cast<std::int64_t>(m); ++i) {
+                for (std::int64_t j = 0; j < static_cast<std::int64_t>(n); ++j) {
+                    int32_t acc = 0;
+                    for (std::uint32_t l = 0; l < k; ++l) {
+                        int32_t av = transA ? cpuA_i8[l + i * lda] : cpuA_i8[i + l * lda];
+                        int32_t bv = transB ? cpuB_i8[j + l * ldb] : cpuB_i8[l + j * ldb];
+                        acc += av * bv;
+                    }
+                    const auto dstIdx = i + j * m;
+                    if (cdType == 7) {
+                        int32_t cval = (beta != 0.0f) ? cpuC_i32[dstIdx] : 0;
+                        cpuD[dstIdx] = static_cast<float>(acc + cval);
+                    } else {
+                        float cval = (cdType == 1) ? __half2float(cpuC_half[dstIdx])
+                                                   : ((cdType == 2) ? static_cast<float>(cpuC_bf16[dstIdx]) : cpuC[dstIdx]);
+                        cpuD[dstIdx] = beta * cval + alpha * static_cast<float>(acc);
+                    }
+                }
+            }
+            return;
+        }
         auto dispatchC = [&](const auto *pA, const auto *pB) {
             if (cdType == 1) {
                 cpuGemmTyped(pA, pB, cpuC_half.data(), cpuD.data(), alpha, beta, m, n, k, transA, transB);
@@ -720,8 +775,8 @@ int main(int argc, char **argv) {
     float dur{};
 
     // Warmup & benchmark for HIP naive kernel
-    uint32_t naiveWarmups = (targetKernel == "--all" || !validation || hasCdFp16 || hasCdBf16) ? 0 : numWarmupRuns;
-    uint32_t naiveRuns = (targetKernel == "--all" || !validation || hasCdFp16 || hasCdBf16) ? 0 : numRuns;
+    uint32_t naiveWarmups = (targetKernel == "--all" || !validation || hasCdFp16 || hasCdBf16 || hasInt8 || hasCdInt32) ? 0 : numWarmupRuns;
+    uint32_t naiveRuns = (targetKernel == "--all" || !validation || hasCdFp16 || hasCdBf16 || hasInt8 || hasCdInt32) ? 0 : numRuns;
     if (naiveRuns > 0) {
         for (uint32_t i = 0; i < naiveWarmups; ++i) {
             if (hasFp16) {
@@ -900,8 +955,8 @@ int main(int argc, char **argv) {
         err = hipEventElapsedTime(&dur, start, stop);
         float bw = (gemmConfig.aType == 1) ? memBwGiB<__half, __half, float>(m, n, k, dur / numRuns)
                                            : (gemmConfig.aType == 2 ? memBwGiB<Bf16, Bf16, float>(m, n, k, dur / numRuns)
-                                                                  : ((gemmConfig.aType == 4 || gemmConfig.aType == 5) ? memBwGiB<Fp8E4M3Fnuz, Fp8E4M3Fnuz, float>(m, n, k, dur / numRuns)
-                                                                                                                     : memBwGiB<float, float, float>(m, n, k, dur / numRuns)));
+                                                                  : ((gemmConfig.aType == 3 || gemmConfig.aType == 4 || gemmConfig.aType == 5) ? memBwGiB<Fp8E4M3Fnuz, Fp8E4M3Fnuz, float>(m, n, k, dur / numRuns)
+                                                                                                                                            : memBwGiB<float, float, float>(m, n, k, dur / numRuns)));
         std::cout << "ASM gemm: " << dur / numRuns << " ms\n"
                   << "Gflops: " << gflops(m, n, k, dur / numRuns) << '\n'
                   << "GiB/s: " << bw << '\n';
