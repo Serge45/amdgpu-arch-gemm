@@ -1,0 +1,568 @@
+from __future__ import annotations
+import math
+from generator.isa import GpuContext, Vgpr, Sgpr, AccVgpr, VgprRange, SgprRange
+from generator.config import GemmSolutionConfig, GemmOptimizations, datatype_size
+
+
+def emit_epilogue(
+    context: GpuContext,
+    config: GemmSolutionConfig,
+    opt: GemmOptimizations,
+    arch: str,
+    sgprs,
+    vgprs,
+    agprs,
+    gw_offset_d: int,
+    gl_offset_c: int,
+    alloc_tmp_sgpr,
+    lbl,
+) -> None:
+    def gw_naive():
+        for j, col in enumerate(vgprs.gl_offset_d):
+            for i, row in enumerate(col):
+                context.comment(f"gw_addr_{i}_{j}")
+                with alloc_tmp_sgpr(1) as stmp:
+                    vwb = getattr(config, "vwb", 1)
+                    context.v_and_b32(
+                        Vgpr(vgprs.t_col), config.mfma[1] - 1, Vgpr(vgprs.wt_id)
+                    )
+                    if vwb > 1:
+                        context.v_lshlrev_b32(
+                            Vgpr(vgprs.t_col), int(math.log2(vwb)), Vgpr(vgprs.t_col)
+                        )
+                        col_base = (j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb)
+                        context.s_mov_b32(stmp, col_base)
+                    else:
+                        context.s_mov_b32(stmp, j * config.wave_group[1] * config.mfma[1])
+                    context.v_add_u32(Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), stmp)
+                    context.v_add_i32(
+                        Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), Vgpr(vgprs.w_col)
+                    )
+                    if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                        W = config.wave_tiling[0]
+                        context.v_lshrrev_b32(
+                            Vgpr(vgprs.t_row),
+                            int(math.log2(config.mfma[1])),
+                            Vgpr(vgprs.wt_id),
+                        )
+                        context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4 * W, Vgpr(vgprs.t_row))
+                        context.s_mov_b32(stmp, i)
+                        context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
+                        vtmp = Vgpr(vgprs.valu_c[0][0])
+                        context.v_mul_lo_u32(vtmp, W, Vgpr(vgprs.w_row))
+                        context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
+                    elif getattr(config, "direct_to_vgpr_a", False):
+                        context.v_lshrrev_b32(
+                            Vgpr(vgprs.t_row),
+                            int(math.log2(config.mfma[1])),
+                            Vgpr(vgprs.wt_id),
+                        )
+                        context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4, Vgpr(vgprs.t_row))
+                        context.s_mov_b32(stmp, i * config.mfma[0])
+                        context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
+                        vtmp = Vgpr(vgprs.valu_c[0][0])
+                        context.v_mul_lo_u32(vtmp, config.wave_tiling[0], Vgpr(vgprs.w_row))
+                        context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
+                    else:
+                        context.v_lshrrev_b32(
+                            Vgpr(vgprs.t_row),
+                            int(math.log2(config.mfma[1])),
+                            Vgpr(vgprs.wt_id),
+                        )
+                        context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4, Vgpr(vgprs.t_row))
+                        context.s_mov_b32(stmp, i * config.wave_group[0] * config.mfma[0])
+                        context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
+                        context.v_add_i32(
+                            Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), Vgpr(vgprs.w_row)
+                        )
+                    context.comment(f"setup voffset_c_{i}_{j}")
+                    context.v_mul_lo_u32(
+                        Vgpr(vgprs.gl_offset_c[j][i]),
+                        Vgpr(vgprs.t_col),
+                        Sgpr(sgprs.stride_c_1),
+                    )
+                    context.v_add_u32(
+                        Vgpr(vgprs.gl_offset_c[j][i]),
+                        Vgpr(vgprs.gl_offset_c[j][i]),
+                        Vgpr(vgprs.t_row),
+                    )
+                    context.v_mul_lo_u32(
+                        Vgpr(vgprs.gl_offset_c[j][i]),
+                        Vgpr(vgprs.gl_offset_c[j][i]),
+                        datatype_size(config.cd_type),
+                    )
+                    context.comment(f"setup voffset_d_{i}_{j}")
+                    context.v_mul_lo_u32(
+                        Vgpr(vgprs.gl_offset_d[j][i]),
+                        Vgpr(vgprs.t_col),
+                        Sgpr(sgprs.stride_d_1),
+                    )
+                    context.v_add_u32(
+                        Vgpr(vgprs.gl_offset_d[j][i]),
+                        Vgpr(vgprs.gl_offset_d[j][i]),
+                        Vgpr(vgprs.t_row),
+                    )
+                    context.v_mul_lo_u32(
+                        Vgpr(vgprs.gl_offset_d[j][i]),
+                        Vgpr(vgprs.gl_offset_d[j][i]),
+                        datatype_size(config.cd_type),
+                    )
+
+        context.label(lbl("gw"))
+        with alloc_tmp_sgpr(1) as stmp:
+            context.s_and_b32(stmp, Sgpr(sgprs.beta), 0x7FFFFFFF)
+            context.s_cmp_eq_u32(stmp, 0)
+            context.s_cbranch_scc1(lbl("gw_naive_beta_zero"))
+
+        # Path for beta != 0
+        for j, col in enumerate(agprs.arpgs):
+            for i, row in enumerate(col):
+                context.comment(f"gw_{i}_{j}")
+                skip_lbl = lbl(f"skip_gw_{i}_{j}")
+                needs_boundary_check_m = (config.tile_size[0] & (config.tile_size[0] - 1)) != 0
+                needs_boundary_check_n = (config.tile_size[1] & (config.tile_size[1] - 1)) != 0
+                needs_boundary_check = needs_boundary_check_m or needs_boundary_check_n
+                if needs_boundary_check_m:
+                    with alloc_tmp_sgpr(1) as stmp:
+                        context.s_add_i32(stmp, Sgpr(sgprs.row_idx), i * config.wave_group[0] * config.mfma[0])
+                        context.s_cmp_ge_u32(stmp, Sgpr(sgprs.m))
+                        context.s_cbranch_scc1(skip_lbl)
+                if needs_boundary_check_n:
+                    with alloc_tmp_sgpr(1) as stmp:
+                        vwb = getattr(config, "vwb", 1)
+                        col_base = ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb)) if vwb > 1 else (j * config.wave_group[1] * config.mfma[1])
+                        context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_base)
+                        context.s_cmp_ge_u32(stmp, Sgpr(sgprs.n))
+                        context.s_cbranch_scc1(skip_lbl)
+
+                for r in range(agprs.num_reg_per_thread):
+                    context.v_accvgpr_read_b32(
+                        Vgpr(vgprs.valu_acc[j][i] + r), AccVgpr(row + r)
+                    )
+                
+                for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
+                    context.buffer_load_inst(agprs.num_reg_contiguous)(
+                        VgprRange(vgprs.valu_c[j][i]+l, agprs.num_reg_contiguous),
+                        Vgpr(vgprs.gl_offset_c[j][i]),
+                        SgprRange(sgprs.srd_c, 4),
+                        Sgpr(gl_offset_c),
+                        0,
+                    )
+
+                    if agprs.num_reg_per_thread // agprs.num_reg_contiguous > 1:
+                        with alloc_tmp_sgpr(1) as stmp:
+                            if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                                increments = config.wave_tiling[0]
+                            else:
+                                increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
+                            context.s_mul_i32(stmp, Sgpr(sgprs.stride_c_0), increments)
+                            context.s_mul_i32(stmp, stmp, datatype_size(config.cd_type))
+                            context.v_add_u32(Vgpr(vgprs.gl_offset_c[j][i]), Vgpr(vgprs.gl_offset_c[j][i]), stmp)
+                for r in range(agprs.num_reg_per_thread):
+                    context.v_mul_f32(
+                        Vgpr(vgprs.valu_acc[j][i] + r),
+                        Vgpr(vgprs.valu_acc[j][i] + r),
+                        Sgpr(sgprs.alpha),
+                    )
+                context.s_waitcnt(vmcnt=0)
+                for r in range(agprs.num_reg_per_thread):
+                    context.v_fma_f32(
+                        Vgpr(vgprs.valu_acc[j][i] + r),
+                        Sgpr(sgprs.beta),
+                        Vgpr(vgprs.valu_c[j][i] + r),
+                        Vgpr(vgprs.valu_acc[j][i] + r),
+                    )
+
+                use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"]) and agprs.num_reg_contiguous == 4
+                for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
+                    context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
+                        VgprRange(vgprs.valu_acc[j][i]+l, agprs.num_reg_contiguous),
+                        Vgpr(vgprs.gl_offset_d[j][i]),
+                        SgprRange(sgprs.srd_d, 4),
+                        Sgpr(gw_offset_d),
+                        0,
+                    )
+
+                    if agprs.num_reg_per_thread // agprs.num_reg_contiguous > 1:
+                        with alloc_tmp_sgpr(1) as stmp:
+                            if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                                increments = config.wave_tiling[0]
+                            else:
+                                increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
+                            context.s_mul_i32(stmp, Sgpr(sgprs.stride_d_0), increments)
+                            context.s_mul_i32(stmp, stmp, datatype_size(config.cd_type))
+                            context.v_add_u32(Vgpr(vgprs.gl_offset_d[j][i]), Vgpr(vgprs.gl_offset_d[j][i]), stmp)
+
+                if needs_boundary_check:
+                    context.label(skip_lbl)
+
+        context.s_branch(lbl("gw_naive_end"))
+
+        # Path for beta == 0 (Fast streaming store path)
+        context.label(lbl("gw_naive_beta_zero"))
+        for j, col in enumerate(agprs.arpgs):
+            for i, row in enumerate(col):
+                context.comment(f"gw_naive_zero_{i}_{j}")
+                skip_lbl = lbl(f"skip_gw_naive_zero_{i}_{j}")
+                needs_boundary_check_m = (config.tile_size[0] & (config.tile_size[0] - 1)) != 0
+                needs_boundary_check_n = (config.tile_size[1] & (config.tile_size[1] - 1)) != 0
+                needs_boundary_check = needs_boundary_check_m or needs_boundary_check_n
+                if needs_boundary_check_m:
+                    with alloc_tmp_sgpr(1) as stmp:
+                        context.s_add_i32(stmp, Sgpr(sgprs.row_idx), i * config.wave_group[0] * config.mfma[0])
+                        context.s_cmp_ge_u32(stmp, Sgpr(sgprs.m))
+                        context.s_cbranch_scc1(skip_lbl)
+                if needs_boundary_check_n:
+                    with alloc_tmp_sgpr(1) as stmp:
+                        vwb = getattr(config, "vwb", 1)
+                        col_base = ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb)) if vwb > 1 else (j * config.wave_group[1] * config.mfma[1])
+                        context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_base)
+                        context.s_cmp_ge_u32(stmp, Sgpr(sgprs.n))
+                        context.s_cbranch_scc1(skip_lbl)
+
+                for r in range(agprs.num_reg_per_thread):
+                    context.v_accvgpr_read_b32(
+                        Vgpr(vgprs.valu_acc[j][i] + r), AccVgpr(row + r)
+                    )
+
+                for r in range(agprs.num_reg_per_thread):
+                    context.v_mul_f32(
+                        Vgpr(vgprs.valu_acc[j][i] + r),
+                        Vgpr(vgprs.valu_acc[j][i] + r),
+                        Sgpr(sgprs.alpha),
+                    )
+
+                use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"]) and agprs.num_reg_contiguous == 4
+                for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
+                    context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
+                        VgprRange(vgprs.valu_acc[j][i]+l, agprs.num_reg_contiguous),
+                        Vgpr(vgprs.gl_offset_d[j][i]),
+                        SgprRange(sgprs.srd_d, 4),
+                        Sgpr(gw_offset_d),
+                        0,
+                    )
+
+                    if agprs.num_reg_per_thread // agprs.num_reg_contiguous > 1:
+                        with alloc_tmp_sgpr(1) as stmp:
+                            if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                                increments = config.wave_tiling[0]
+                            else:
+                                increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
+                            context.s_mul_i32(stmp, Sgpr(sgprs.stride_d_0), increments)
+                            context.s_mul_i32(stmp, stmp, datatype_size(config.cd_type))
+                            context.v_add_u32(Vgpr(vgprs.gl_offset_d[j][i]), Vgpr(vgprs.gl_offset_d[j][i]), stmp)
+
+                if needs_boundary_check:
+                    context.label(skip_lbl)
+
+        context.label(lbl("gw_naive_end"))
+        context.s_waitcnt(vmcnt=0)
+
+    def gw_vgpr_minimized():
+        vwb = getattr(config, "vwb", 1)
+        # 1. Compute base t_col and base t_row at (i=0, j=0)
+        context.v_and_b32(
+            Vgpr(vgprs.t_col), config.mfma[1] - 1, Vgpr(vgprs.wt_id)
+        )
+        if vwb > 1:
+            context.v_lshlrev_b32(
+                Vgpr(vgprs.t_col), int(math.log2(vwb)), Vgpr(vgprs.t_col)
+            )
+        context.v_add_i32(
+            Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), Vgpr(vgprs.w_col)
+        )
+
+        context.v_lshrrev_b32(
+            Vgpr(vgprs.t_row),
+            int(math.log2(config.mfma[1])),
+            Vgpr(vgprs.wt_id),
+        )
+        if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+            W = config.wave_tiling[0]
+            context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4 * W, Vgpr(vgprs.t_row))
+            vtmp = Vgpr(vgprs.valu_c[0][0])
+            context.v_mul_lo_u32(vtmp, W, Vgpr(vgprs.w_row))
+            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
+        elif getattr(config, "direct_to_vgpr_a", False):
+            context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4, Vgpr(vgprs.t_row))
+            vtmp = Vgpr(vgprs.valu_c[0][0])
+            context.v_mul_lo_u32(vtmp, config.wave_tiling[0], Vgpr(vgprs.w_row))
+            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
+        else:
+            context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4, Vgpr(vgprs.t_row))
+            context.v_add_i32(
+                Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), Vgpr(vgprs.w_row)
+            )
+
+        # 2. Compute base voffset for D
+        base_voffset_d = vgprs.gl_offset_d[0][0]
+        context.v_mul_lo_u32(
+            Vgpr(base_voffset_d),
+            Vgpr(vgprs.t_col),
+            Sgpr(sgprs.stride_d_1),
+        )
+        context.v_add_u32(
+            Vgpr(base_voffset_d),
+            Vgpr(base_voffset_d),
+            Vgpr(vgprs.t_row),
+        )
+        context.v_mul_lo_u32(
+            Vgpr(base_voffset_d),
+            Vgpr(base_voffset_d),
+            datatype_size(config.cd_type),
+        )
+
+        # Row step (in bytes) between consecutive row tiles i:
+        if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+            row_elem_step = 1
+        elif getattr(config, "direct_to_vgpr_a", False):
+            row_elem_step = config.mfma[0]
+        else:
+            row_elem_step = config.wave_group[0] * config.mfma[0]
+        row_step_bytes = row_elem_step * datatype_size(config.cd_type)
+
+        # Intra-tile chunk step (in bytes) if num_reg_per_thread > num_reg_contiguous:
+        if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+            chunk_increments = config.wave_tiling[0]
+        else:
+            chunk_increments = (config.wavefront_size // config.mfma[1]) * agprs.num_reg_contiguous
+        chunk_step_bytes = chunk_increments * datatype_size(config.cd_type)
+
+        col_step_elem = config.wave_group[1] * config.mfma[1]
+
+        # 3. Check beta == 0
+        with alloc_tmp_sgpr(1) as stmp:
+            context.s_and_b32(stmp, Sgpr(sgprs.beta), 0x7FFFFFFF)
+            context.s_cmp_eq_u32(stmp, 0)
+            context.s_cbranch_scc1(lbl("gw_min_beta_zero"))
+
+        # ----------------------------------------------------
+        # Path for beta != 0
+        # ----------------------------------------------------
+        base_voffset_c = vgprs.gl_offset_c[0][0]
+        context.v_mul_lo_u32(
+            Vgpr(base_voffset_c),
+            Vgpr(vgprs.t_col),
+            Sgpr(sgprs.stride_c_1),
+        )
+        context.v_add_u32(
+            Vgpr(base_voffset_c),
+            Vgpr(base_voffset_c),
+            Vgpr(vgprs.t_row),
+        )
+        context.v_mul_lo_u32(
+            Vgpr(base_voffset_c),
+            Vgpr(base_voffset_c),
+            datatype_size(config.cd_type),
+        )
+
+        with alloc_tmp_sgpr(4 if vwb > 1 else 2) as srange_cols:
+            if vwb > 1:
+                stmp_col_d, stmp_col_c, stmp_col_d_jump, stmp_col_c_jump = srange_cols.split()
+                jump_elem = vwb * col_step_elem - (vwb - 1)
+                context.s_mul_i32(stmp_col_d, Sgpr(sgprs.stride_d_1), datatype_size(config.cd_type))
+                context.s_mul_i32(stmp_col_c, Sgpr(sgprs.stride_c_1), datatype_size(config.cd_type))
+                context.s_mul_i32(stmp_col_d_jump, Sgpr(sgprs.stride_d_1), jump_elem * datatype_size(config.cd_type))
+                context.s_mul_i32(stmp_col_c_jump, Sgpr(sgprs.stride_c_1), jump_elem * datatype_size(config.cd_type))
+            else:
+                stmp_col_d, stmp_col_c = srange_cols.split()
+                context.s_mul_i32(
+                    stmp_col_d,
+                    Sgpr(sgprs.stride_d_1),
+                    col_step_elem * datatype_size(config.cd_type),
+                )
+                context.s_mul_i32(
+                    stmp_col_c,
+                    Sgpr(sgprs.stride_c_1),
+                    col_step_elem * datatype_size(config.cd_type),
+                )
+
+            for j in range(len(vgprs.gl_offset_d)):
+                for i in range(len(vgprs.gl_offset_d[j])):
+                    skip_lbl = lbl(f"skip_gw_min_{i}_{j}")
+                    needs_boundary_check_m = (config.tile_size[0] & (config.tile_size[0] - 1)) != 0
+                    needs_boundary_check_n = (config.tile_size[1] & (config.tile_size[1] - 1)) != 0
+                    needs_boundary_check = needs_boundary_check_m or needs_boundary_check_n
+                    if needs_boundary_check_m:
+                        with alloc_tmp_sgpr(1) as stmp:
+                            context.s_add_i32(stmp, Sgpr(sgprs.row_idx), i * config.wave_group[0] * config.mfma[0])
+                            context.s_cmp_ge_u32(stmp, Sgpr(sgprs.m))
+                            context.s_cbranch_scc1(skip_lbl)
+                    if needs_boundary_check_n:
+                        with alloc_tmp_sgpr(1) as stmp:
+                            col_base = ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb)) if vwb > 1 else (j * config.wave_group[1] * config.mfma[1])
+                            context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_base)
+                            context.s_cmp_ge_u32(stmp, Sgpr(sgprs.n))
+                            context.s_cbranch_scc1(skip_lbl)
+
+                    for r in range(agprs.num_reg_per_thread):
+                        context.v_accvgpr_read_b32(
+                            Vgpr(vgprs.valu_acc[j][i] + r), AccVgpr(agprs.arpgs[j][i] + r)
+                        )
+
+                    for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
+                        c_offset = i * row_step_bytes + (l // agprs.num_reg_contiguous) * chunk_step_bytes
+                        context.buffer_load_inst(agprs.num_reg_contiguous)(
+                            VgprRange(vgprs.valu_c[j][i] + l, agprs.num_reg_contiguous),
+                            Vgpr(base_voffset_c),
+                            SgprRange(sgprs.srd_c, 4),
+                            Sgpr(gl_offset_c),
+                            c_offset,
+                        )
+
+                    for r in range(agprs.num_reg_per_thread):
+                        context.v_mul_f32(
+                            Vgpr(vgprs.valu_acc[j][i] + r),
+                            Vgpr(vgprs.valu_acc[j][i] + r),
+                            Sgpr(sgprs.alpha),
+                        )
+                    context.s_waitcnt(vmcnt=0)
+                    for r in range(agprs.num_reg_per_thread):
+                        context.v_fma_f32(
+                            Vgpr(vgprs.valu_acc[j][i] + r),
+                            Sgpr(sgprs.beta),
+                            Vgpr(vgprs.valu_c[j][i] + r),
+                            Vgpr(vgprs.valu_acc[j][i] + r),
+                        )
+
+                    use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"]) and agprs.num_reg_contiguous == 4
+                    for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
+                        d_offset = i * row_step_bytes + (l // agprs.num_reg_contiguous) * chunk_step_bytes
+                        context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
+                            VgprRange(vgprs.valu_acc[j][i] + l, agprs.num_reg_contiguous),
+                            Vgpr(base_voffset_d),
+                            SgprRange(sgprs.srd_d, 4),
+                            Sgpr(gw_offset_d),
+                            d_offset,
+                        )
+
+                    if needs_boundary_check:
+                        context.label(skip_lbl)
+
+                if j < len(vgprs.gl_offset_d) - 1:
+                    if vwb > 1 and (j + 1) % vwb == 0:
+                        context.s_add_i32(Sgpr(gw_offset_d), Sgpr(gw_offset_d), stmp_col_d_jump)
+                        context.s_add_i32(Sgpr(gl_offset_c), Sgpr(gl_offset_c), stmp_col_c_jump)
+                    else:
+                        context.s_add_i32(Sgpr(gw_offset_d), Sgpr(gw_offset_d), stmp_col_d)
+                        context.s_add_i32(Sgpr(gl_offset_c), Sgpr(gl_offset_c), stmp_col_c)
+
+        context.s_branch(lbl("gw_min_end"))
+
+        # ----------------------------------------------------
+        # Path for beta == 0 (Fast streaming store path)
+        # ----------------------------------------------------
+        context.label(lbl("gw_min_beta_zero"))
+        with alloc_tmp_sgpr(2 if vwb > 1 else 1) as srange_cols_zero:
+            if vwb > 1:
+                stmp_col_d, stmp_col_d_jump = srange_cols_zero.split()
+                jump_elem = vwb * col_step_elem - (vwb - 1)
+                context.s_mul_i32(stmp_col_d, Sgpr(sgprs.stride_d_1), datatype_size(config.cd_type))
+                context.s_mul_i32(stmp_col_d_jump, Sgpr(sgprs.stride_d_1), jump_elem * datatype_size(config.cd_type))
+            else:
+                stmp_col_d = srange_cols_zero
+                context.s_mul_i32(
+                    stmp_col_d,
+                    Sgpr(sgprs.stride_d_1),
+                    col_step_elem * datatype_size(config.cd_type),
+                )
+
+            wt0 = len(vgprs.gl_offset_d[0])
+            epilogue_pool_base = (vgprs.valu_acc[0][0] + agprs.num_reg_per_thread + 3) // 4 * 4
+            avail_epilogue_bufs = max(0, (context.max_vgpr - epilogue_pool_base) // agprs.num_reg_per_thread)
+            needs_boundary_check_m = (config.tile_size[0] & (config.tile_size[0] - 1)) != 0
+            needs_boundary_check_n = (config.tile_size[1] & (config.tile_size[1] - 1)) != 0
+            use_pipelined_epilogue = (not needs_boundary_check_m) and (avail_epilogue_bufs >= 2 * wt0)
+            use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"]) and agprs.num_reg_contiguous == 4
+
+            for j in range(len(vgprs.gl_offset_d)):
+                if use_pipelined_epilogue:
+                    skip_col_lbl = lbl(f"skip_gw_min_zero_col_{j}")
+                    if needs_boundary_check_n:
+                        with alloc_tmp_sgpr(1) as stmp:
+                            col_base = ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb)) if vwb > 1 else (j * config.wave_group[1] * config.mfma[1])
+                            context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_base)
+                            context.s_cmp_ge_u32(stmp, Sgpr(sgprs.n))
+                            context.s_cbranch_scc1(skip_col_lbl)
+
+                    col_buf_base = epilogue_pool_base + (j % 2) * wt0 * agprs.num_reg_per_thread
+                    for i in range(wt0):
+                        for r in range(agprs.num_reg_per_thread):
+                            context.v_accvgpr_read_b32(
+                                Vgpr(col_buf_base + i * agprs.num_reg_per_thread + r),
+                                AccVgpr(agprs.arpgs[j][i] + r),
+                            )
+                    for i in range(wt0):
+                        for r in range(agprs.num_reg_per_thread):
+                            context.v_mul_f32(
+                                Vgpr(col_buf_base + i * agprs.num_reg_per_thread + r),
+                                Vgpr(col_buf_base + i * agprs.num_reg_per_thread + r),
+                                Sgpr(sgprs.alpha),
+                            )
+                    for i in range(wt0):
+                        for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
+                            d_offset = i * row_step_bytes + (l // agprs.num_reg_contiguous) * chunk_step_bytes
+                            context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
+                                VgprRange(col_buf_base + i * agprs.num_reg_per_thread + l, agprs.num_reg_contiguous),
+                                Vgpr(base_voffset_d),
+                                SgprRange(sgprs.srd_d, 4),
+                                Sgpr(gw_offset_d),
+                                d_offset,
+                            )
+                    if needs_boundary_check_n:
+                        context.label(skip_col_lbl)
+                else:
+                    for i in range(len(vgprs.gl_offset_d[j])):
+                        skip_lbl = lbl(f"skip_gw_min_zero_{i}_{j}")
+                        needs_boundary_check = needs_boundary_check_m or needs_boundary_check_n
+                        if needs_boundary_check_m:
+                            with alloc_tmp_sgpr(1) as stmp:
+                                context.s_add_i32(stmp, Sgpr(sgprs.row_idx), i * config.wave_group[0] * config.mfma[0])
+                                context.s_cmp_ge_u32(stmp, Sgpr(sgprs.m))
+                                context.s_cbranch_scc1(skip_lbl)
+                        if needs_boundary_check_n:
+                            with alloc_tmp_sgpr(1) as stmp:
+                                col_base = ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb)) if vwb > 1 else (j * config.wave_group[1] * config.mfma[1])
+                                context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_base)
+                                context.s_cmp_ge_u32(stmp, Sgpr(sgprs.n))
+                                context.s_cbranch_scc1(skip_lbl)
+
+                        for r in range(agprs.num_reg_per_thread):
+                            context.v_accvgpr_read_b32(
+                                Vgpr(vgprs.valu_acc[j][i] + r), AccVgpr(agprs.arpgs[j][i] + r)
+                            )
+
+                        for r in range(agprs.num_reg_per_thread):
+                            context.v_mul_f32(
+                                Vgpr(vgprs.valu_acc[j][i] + r),
+                                Vgpr(vgprs.valu_acc[j][i] + r),
+                                Sgpr(sgprs.alpha),
+                            )
+
+                        for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
+                            d_offset = i * row_step_bytes + (l // agprs.num_reg_contiguous) * chunk_step_bytes
+                            context.buffer_store_inst(agprs.num_reg_contiguous, nt=use_nt)(
+                                VgprRange(vgprs.valu_acc[j][i] + l, agprs.num_reg_contiguous),
+                                Vgpr(base_voffset_d),
+                                SgprRange(sgprs.srd_d, 4),
+                                Sgpr(gw_offset_d),
+                                d_offset,
+                            )
+
+                        if needs_boundary_check:
+                            context.label(skip_lbl)
+
+                if j < len(vgprs.gl_offset_d) - 1:
+                    if vwb > 1 and (j + 1) % vwb == 0:
+                        context.s_add_i32(Sgpr(gw_offset_d), Sgpr(gw_offset_d), stmp_col_d_jump)
+                    else:
+                        context.s_add_i32(Sgpr(gw_offset_d), Sgpr(gw_offset_d), stmp_col_d)
+
+        context.label(lbl("gw_min_end"))
+        context.s_waitcnt(vmcnt=0)
+    if opt.gw == 0:
+        gw_naive()
+    else:
+        gw_vgpr_minimized()
+
+    context.s_endpgm()
