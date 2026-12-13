@@ -1,11 +1,11 @@
 # AMD GPU Architecture GEMM (`amdgpu-arch-gemm`)
 
 ![Arch](https://img.shields.io/badge/AMD_CDNA-CDNA_2_(gfx90a)_%7C_CDNA_3_(gfx942)-ED1C24?style=flat-square)
-![Precision](https://img.shields.io/badge/Precision-FP8_%7C_BF16_%7C_FP16_%7C_FP32-0071C5?style=flat-square)
-![Tests](https://img.shields.io/badge/Unit_Tests-153_Passed-2EA44F?style=flat-square)
+![Precision](https://img.shields.io/badge/Precision-INT8_%7C_FP8%2FBF8_%7C_BF16_%7C_FP16_%7C_TF32_%7C_FP32-0071C5?style=flat-square)
+![Tests](https://img.shields.io/badge/Unit_Tests-164_Passed-2EA44F?style=flat-square)
 ![Simulator](https://img.shields.io/badge/Verification-Zero--GPU_Python_VM-8A2BE2?style=flat-square)
 
-An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and HIP runner for high-performance GEMM kernels on **AMD Instinct** GPUs (`gfx90a` and `gfx942`), supporting **FP8 (`E4M3FNUZ`)**, **BF16**, **FP16**, **FP32**, and **fused epilogue activations (`ReLU`, `SiLU`, `GELU`)**.
+An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and HIP runner for high-performance GEMM kernels on **AMD Instinct** GPUs (`gfx90a` and `gfx942`), supporting **INT8**, **FP8 (`E4M3FNUZ`)**, **BF8 (`E5M2FNUZ`)**, **mixed FP8/BF8**, **BF16**, **FP16**, **TF32 (`XF32`)**, **FP32**, **FP16/BF16/INT32 output epilogues**, and **fused activations (`ReLU`, `SiLU`, `GELU`)**.
 
 ---
 
@@ -13,11 +13,14 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 
 | Architecture & Workload | Peak Throughput | vs. Vendor BLAS | Numerical Verification |
 | :--- | :---: | :---: | :---: |
+| **MI300X (`gfx942`) INT8 GEMM TN** (`I8 -> FP32/I32/BF16`) | **1,472.2 / 1,128.9 TOPS** | — | Exact (`0 / 16,777,216` mismatches) |
 | **MI300X (`gfx942`) FP8 GEMM TN** (`init-const`, `0x3c`) | **1,513.8 TFLOPS** | **90.8% – 102.0%** vs. `hipBLASLt` (Best of 256, >=4K) | Exact (`0 / 67,108,864` mismatches) |
 | **MI300X (`gfx942`) FP8 GEMM TN** (`init-random`, `E4M3FNUZ`) | **1,130.0 TFLOPS** | **97.4% – 104.9%** vs. `hipBLASLt` (Best of 256, >=4K) | Exact (`0 / 67,108,864` mismatches) |
+| **MI300X (`gfx942`) BF8 & Mixed FP8/BF8** (`8192^3`) | **1,457.2 / 1,142.7 TFLOPS** | — | Exact (`0 / 67,108,864` mismatches) |
 | **MI300X (`gfx942`) HGEMM TN** (`init-random`, FP16 `[-1, 1]`) | **605.1 TFLOPS** | **101.0% – 102.9%** vs. `hipBLASLt` | Exact (`0 / 67,108,864` mismatches) |
 | **MI300X (`gfx942`) HGEMM TN** (`init-const`, `0x3c`) | **798.4 TFLOPS** | **97.5% – 100.8%** vs. `hipBLASLt` | Exact (`0 / 67,108,864` mismatches) |
 | **MI300X (`gfx942`) BF16 GEMM TN** (`init-const` / `init-random`) | **792.7 / 571.8 TFLOPS** | — | Exact (`0 / 67,108,864` mismatches) |
+| **MI300X (`gfx942`) TF32 (`XF32`) GEMM TN** (`8192^3`) | **342.9 / 267.3 TFLOPS** | — | Exact (`0 / 16,777,216` mismatches) |
 | **MI300X (`gfx942`) Fused Epilogue** (`ReLU` / `GELU` / `SiLU`) | **795.2 / 795.1 / 793.6 TFLOPS** | **+0.35% – +1.14%** fusion overhead | Exact (`0 / 67,108,864` mismatches) |
 | **MI210 (`gfx90a`) SGEMM** (`NN / NT / TN / TT`, 4K) | **34.74 TFLOPS** | **100.7% – 103.4%** vs. `rocBLAS` | Exact Match |
 
@@ -25,16 +28,16 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 
 ## Key Capabilities
 
-1. **Multi-Precision Declarative DSL & Bundling**: Express **FP8 (`E4M3FNUZ`)**, **BF16**, **FP16**, and **FP32** GEMM kernels cleanly via `GemmKernel`, and compile multiple macro-tiles into a single Code Object (`.co`) and TOML catalog (`.toml`) in one `clang++` invocation via `GemmKernelBundle`.
-2. **Zero-Overhead Fused Epilogue (`ReLU`, `SiLU`, `GELU`)**: Fuse element-wise activations directly into the `beta == 0` / `beta != 0` epilogue with 4-wide transcendental interleaving (`v_exp_f32`, `v_rcp_f32`) to avoid CDNA 3 `VALUTransUseHazard` stalls and add **0 extra VGPRs**.
+1. **Full CDNA 3 Multi-Precision DSL & Bundling**: Express **INT8**, **FP8 (`E4M3FNUZ`)**, **BF8 (`E5M2FNUZ`)**, **mixed FP8/BF8**, **BF16**, **FP16**, **TF32 (`XF32`)**, and **FP32** GEMM kernels cleanly via `GemmKernel`, and compile multiple macro-tiles into a single Code Object (`.co`) and TOML catalog (`.toml`) in one `clang++` invocation via `GemmKernelBundle`.
+2. **Fused Epilogue (`ReLU`, `SiLU`, `GELU`) & FP16/BF16 Output Packing**: Fuse element-wise activations (with 4-wide transcendental interleaving to eliminate CDNA 3 `VALUTransUseHazard` stalls), per-tensor `alpha` dequantization (`INT8 -> FP32/BF16`, `FP8 -> FP16/BF16`), and in-place `v_cvt_pkrtz_f16_f32` / RNE `v_perm_b32` output packing (`buffer_store_dwordx2`) with **0 extra VGPRs**.
 3. **Two-Tier `Size -> Kernel` Auto-Selection (`KernelSelector` & `--auto`)**: Combines an exact `[dispatch]` lookup table in TOML with an analytical CU-utilization and tile-efficiency heuristic for unseen matrix dimensions.
 4. **Zero-GPU GCN Virtual Machine Simulator**: Emulates AMDGCN instructions, VGPR/SGPR/AccVGPR state, and LDS/VMEM memory models in pure Python—catching register and data-hazard bugs before hardware runs.
-5. **High-Throughput C++ / HIP Runner**: In-process batch benchmarking (`--all`), automatic kernel selection (`--auto`), and hardware validation (`GeneratorRunner`).
+5. **High-Throughput C++ / HIP Runner**: In-process batch benchmarking (`--all`), automatic kernel selection (`--auto`), per-tensor `--alpha` scaling, and hardware validation (`GeneratorRunner`).
 
 ```mermaid
 graph LR
-    DSL["GemmKernel / GemmKernelBundle (FP8 / BF16 / FP16 / FP32 + Epilogue)"] -->|"AST & Scheduler"| GEN["AMDGPU Codegen"]
-    GEN -->|"Instructions"| VM["Python GCN VM Simulator (153 Tests)"]
+    DSL["GemmKernel / GemmKernelBundle (INT8 / FP8 / BF8 / BF16 / FP16 / TF32 / FP32)"] -->|"AST & Scheduler"| GEN["AMDGPU Codegen"]
+    GEN -->|"Instructions"| VM["Python GCN VM Simulator (164 Tests)"]
     GEN -->|"Single-Pass clang++"| CO["Bundle .co + .toml ([kernels] + [dispatch])"]
     CO -->|"--auto / KernelSelector"| RUN["GeneratorRunner (HIP)"]
     RUN -->|"Launch"| GPU["AMD Instinct GPU (gfx90a / gfx942)"]
@@ -74,15 +77,23 @@ init-const (0x3c Constant Fill) — Throughput (TFLOPS)
 | `8192 x 2432 x 8192` | `256x128x128` (`wgm1_xcc1`) | 1,148.6 / 1,429.3 | 80.4% | 923.9 / 1,048.9 | 88.1% |
 | `2048 x 2048 x 2048` | `128x128x128` (`wgm2_xcc8`) | 748.3 / 963.2 | 77.7% | 642.7 / 701.9 | 91.6% |
 
-### 2. Fused Epilogue & BF16 (`8192 x 8192 x 8192`, `256x224`)
+### 2. Full CDNA 3 Datatype Matrix, Output Epilogues & Fused Activations (`8192 x 8192 x 8192`, `256x224`)
 
-| Kernel / Activation | Precision | `init-const` (ms / TFLOPS) | `init-random` (ms / TFLOPS) | Fusion Overhead |
-| :--- | :---: | :---: | :---: | :---: |
-| **`none` (Baseline HGEMM)** | FP16 | 1.377 ms / **798.6** | 1.822 ms / **603.3** | — |
-| **`relu` (`v_max_f32`)** | FP16 | 1.383 ms / **795.2** | 1.829 ms / **601.3** | +0.35% – +0.42% |
-| **`gelu` (4-wide interleaved)** | FP16 | 1.383 ms / **795.1** | 1.836 ms / **598.7** | +0.44% – +0.77% |
-| **`silu` (4-wide interleaved)** | FP16 | 1.385 ms / **793.6** | 1.843 ms / **596.5** | +0.62% – +1.14% |
-| **`none` (BGEMM)** | BF16 | 1.387 ms / **792.7** | 1.923 ms / **571.8** | — |
+| Workload (`A x B -> D`) | Tile / Atom | `init-const` (ms / TFLOPS) | `init-random` (ms / TFLOPS) | Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| **`INT8 -> FP32`** (`--alpha` dequant) | `256x224x128` / `16x16x32_i8` | 0.7469 ms / **1,472.2** | 0.9739 ms / **1,128.9** | `v_cvt_f32_i32` + alpha scale |
+| **`INT8 -> INT32`** | `256x224x128` / `16x16x32_i8` | 0.7483 ms / **1,469.4** | 0.9826 ms / **1,118.9** | Direct INT32 store |
+| **`INT8 -> BF16`** (`--alpha` dequant) | `256x224x128` / `16x16x32_i8` | 0.7497 ms / **1,466.6** | 0.9959 ms / **1,104.0** | `v_cvt_f32_i32` + RNE BF16 pack |
+| **`BF8 x FP8 -> FP32`** | `256x224x128` / `16x16x32_bf8_fp8` | 0.7545 ms / **1,457.2** | 0.9622 ms / **1,142.7** | Mixed 8-bit MFMA |
+| **`BF8 x BF8 -> FP32`** | `256x224x128` / `16x16x32_bf8_bf8` | 0.7559 ms / **1,454.5** | 0.9638 ms / **1,140.8** | `E5M2FNUZ` |
+| **`FP8 x BF8 -> FP32`** | `256x224x128` / `16x16x32_fp8_bf8` | 0.7572 ms / **1,452.0** | 0.9687 ms / **1,135.1** | Mixed 8-bit MFMA |
+| **`FP8 -> FP16`** | `256x224x128` / `16x16x32_fp8_fp8` | 0.7568 ms / **1,452.8** | 0.9766 ms / **1,125.9** | `v_cvt_pkrtz_f16_f32` (`dwordx2`) |
+| **`FP8 -> BF16`** | `256x224x128` / `16x16x32_fp8_fp8` | 0.7582 ms / **1,450.1** | 0.9728 ms / **1,130.2** | RNE `v_perm_b32` (`dwordx2`) |
+| **`FP8 -> BF16 + SiLU`** | `256x224x128` / `16x16x32_fp8_fp8` | 0.7630 ms / **1,441.1** | 0.9861 ms / **1,115.0** | Fused `SiLU` + 2B BF16 store |
+| **`FP16 -> FP32`** (`none`) | `256x224x64` / `16x16x16f16` | 1.377 ms / **798.6** | 1.822 ms / **603.3** | Baseline HGEMM |
+| **`FP16 -> FP32 + ReLU / GELU / SiLU`** | `256x224x64` / `16x16x16f16` | **795.2 / 795.1 / 793.6** | **601.3 / 598.7 / 596.5** | +0.35% – +1.14% fusion overhead |
+| **`BF16 -> FP32`** | `256x224x64` / `16x16x16bf16_1k` | 1.387 ms / **792.7** | 1.923 ms / **571.8** | BGEMM |
+| **`TF32 (XF32) -> FP32`** | `256x224x32` / `16x16x8_xf32` | 3.207 ms / **342.9** | 4.113 ms / **267.3** | CDNA 3 `XF32` |
 
 ---
 
@@ -198,9 +209,9 @@ amdgpu-arch-gemm/
 │   │   ├── selector.py        # Two-tier KernelSelector (exact [dispatch] + CU/tile heuristic)
 │   │   ├── tensor.py          # Tensor descriptors & data types
 │   │   └── operation.py       # Matmul operation definitions
-│   ├── atoms.py               # Hardware MFMA compute atoms (FP8, BF16, FP16, FP32)
+│   ├── atoms.py               # Hardware MFMA compute atoms (INT8, FP8/BF8, BF16, FP16, TF32, FP32)
 │   ├── config.py              # DataType, GemmSolutionConfig, and LDS padding solvers
-│   ├── epilogue.py            # Pipelined epilogue & fused activations (ReLU, SiLU, GELU)
+│   ├── epilogue.py            # Pipelined epilogue, FP16/BF16 pack/unpack & fused activations
 │   ├── isa.py                 # GpuContext & AMDGPU ISA instruction definitions
 │   ├── target_spec.py         # Target GPU architectures (gfx90a, gfx942)
 │   ├── scheduler.py           # Instruction schedulers (COLUMN_PIPELINE, waitcnt tracking)
@@ -210,14 +221,18 @@ amdgpu-arch-gemm/
 │   └── gcn_virtual_machine.py # Python-based GCN instruction emulator & simulator
 ├── runner/
 │   ├── Utils/                 # TOML and buffer helper headers for HIP
-│   ├── generator_runner.cpp   # C++ driver supporting --auto, --all, and validation
+│   ├── generator_runner.cpp   # C++ driver supporting --auto, --all, --alpha, and validation
 │   └── CMakeLists.txt         # Build definition for the runner
 ├── tuner/
 │   └── sgemm_tuner.py         # High-throughput bundled auto-tuner over GEMM configurations
 └── test/
+    ├── test_int8.py           # INT8 (I8 -> I32/BF16) VM & gfx942 codegen/compile tests
     ├── test_fp8.py            # FP8 E4M3FNUZ VM & gfx942 codegen/compile tests
+    ├── test_bf8.py            # BF8 E5M2FNUZ & mixed FP8/BF8 VM & compile tests
     ├── test_bf16.py           # BF16 VM & gfx942 codegen/compile tests
+    ├── test_tf32.py           # TF32 (XF32) VM & gfx942 codegen/compile tests
     ├── test_epilogue_fusion.py # Fused ReLU/SiLU/GELU VM & codegen/compile tests
+    ├── test_epilogue_output_types.py # FP16/BF16 output pack/unpack VM & compile tests
     ├── test_hgemm.py          # HGEMM TN/NT/NN DTVA PGR2 & conflict-free LDS tests
     ├── test_selector.py       # KernelSelector & TOML [dispatch] tests
     ├── test_bundle.py         # Multi-kernel bundle & canonical naming tests
@@ -240,7 +255,7 @@ amdgpu-arch-gemm/
 - **Hardware Compilation & Execution**: ROCm (`/opt/rocm/llvm/bin/clang++`, `hipcc`) and CMake 3.16+.
 
 ### 2. Running the Test Suite (No GPU Required)
-Run all **153 unit tests** covering instruction-level VM emulation, FP8/BF16/HGEMM/SGEMM codegen, fused epilogues, schedulers, WGM/XCC, and `KernelSelector`:
+Run all **164 unit tests** covering instruction-level VM emulation, INT8/FP8/BF8/BF16/HGEMM/TF32/SGEMM codegen, fused epilogues, FP16/BF16 outputs, schedulers, WGM/XCC, and `KernelSelector`:
 ```bash
 PYTHONPATH=. pytest
 ```
