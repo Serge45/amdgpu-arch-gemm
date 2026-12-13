@@ -189,7 +189,7 @@ class GemmSolutionConfig:
 
     @property
     def num_elements_per_ds_read(self) -> Tuple[int, int]:
-        if self.a_type == DataType.FP16 and self.mfma[3] >= 8:
+        if self.a_type in (DataType.FP16, DataType.BF16) and self.mfma[3] >= 8:
             return 4, 4
         return 1, 1
 

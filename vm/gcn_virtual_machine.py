@@ -663,43 +663,39 @@ class GcnVirtualMachine:
                 val = int.from_bytes(struct.pack("f", float(x)), "little")
                 self.a[dst_acc_indices[accvgpr_idx]][lane_idx] = val
 
-    def v_mfma_f32_32x32x8f16(
-        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange
+    @staticmethod
+    def _unpack_fp16(u16: int) -> float:
+        return struct.unpack("e", int.to_bytes(u16, 2, "little"))[0]
+
+    @staticmethod
+    def _unpack_bf16(u16: int) -> float:
+        return struct.unpack("<f", struct.pack("<I", (u16 & 0xFFFF) << 16))[0]
+
+    def _emulate_mfma_32x32x8_16bit(
+        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange, unpack_fn
     ):
-        """
-        Emulates CDNA v_mfma_f32_32x32x8f16 across 64 threads in Wave64.
-        Input matrices A (32x8) and B (8x32) are FP16.
-        Accumulator C and output D (32x32) are FP32 in AccVgprRange.
-        """
         a_indices = [reg.index for reg in a.split()]
         b_indices = [reg.index for reg in b.split()]
         dst_acc_indices = [i.index for i in acc.split()]
 
-        # Unpack Matrix A: shape (32, 8) in float32
         mat_a = np.zeros((32, 8), dtype=np.float32)
         for lane in range(self.wavefront_size):
             row = lane % 32
             k_base = (lane // 32) * 4
             for r_idx in range(len(a_indices)):
                 val_u32 = self.v[a_indices[r_idx]][lane]
-                val_f0 = struct.unpack("e", int.to_bytes(val_u32 & 0xFFFF, 2, "little"))[0]
-                val_f1 = struct.unpack("e", int.to_bytes((val_u32 >> 16) & 0xFFFF, 2, "little"))[0]
-                mat_a[row, k_base + r_idx * 2] = val_f0
-                mat_a[row, k_base + r_idx * 2 + 1] = val_f1
+                mat_a[row, k_base + r_idx * 2] = unpack_fn(val_u32 & 0xFFFF)
+                mat_a[row, k_base + r_idx * 2 + 1] = unpack_fn((val_u32 >> 16) & 0xFFFF)
 
-        # Unpack Matrix B: shape (8, 32) in float32
         mat_b = np.zeros((8, 32), dtype=np.float32)
         for lane in range(self.wavefront_size):
             col = lane % 32
             k_base = (lane // 32) * 4
             for r_idx in range(len(b_indices)):
                 val_u32 = self.v[b_indices[r_idx]][lane]
-                val_f0 = struct.unpack("e", int.to_bytes(val_u32 & 0xFFFF, 2, "little"))[0]
-                val_f1 = struct.unpack("e", int.to_bytes((val_u32 >> 16) & 0xFFFF, 2, "little"))[0]
-                mat_b[k_base + r_idx * 2, col] = val_f0
-                mat_b[k_base + r_idx * 2 + 1, col] = val_f1
+                mat_b[k_base + r_idx * 2, col] = unpack_fn(val_u32 & 0xFFFF)
+                mat_b[k_base + r_idx * 2 + 1, col] = unpack_fn((val_u32 >> 16) & 0xFFFF)
 
-        # Matrix product transposed to [col, row] for nditer
         result = (mat_a @ mat_b).T
         c_val = self.accvgpr_to_ndarray(c, 32, 32, 2)
         result += c_val
@@ -714,43 +710,43 @@ class GcnVirtualMachine:
                 val = int.from_bytes(struct.pack("f", float(x)), "little")
                 self.a[dst_acc_indices[accvgpr_idx]][lane_idx] = val
 
-    def v_mfma_f32_16x16x16f16(
+    def v_mfma_f32_32x32x8f16(
         self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange
     ):
-        """
-        Emulates CDNA v_mfma_f32_16x16x16f16 across 64 threads in Wave64.
-        Input matrices A (16x16) and B (16x16) are FP16.
-        Accumulator C and output D (16x16) are FP32 in AccVgprRange (4 AccVGPRs).
-        """
+        """Emulates CDNA v_mfma_f32_32x32x8f16 across 64 threads in Wave64."""
+        self._emulate_mfma_32x32x8_16bit(acc, a, b, c, self._unpack_fp16)
+
+    def v_mfma_f32_32x32x8bf16_1k(
+        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange
+    ):
+        """Emulates CDNA v_mfma_f32_32x32x8bf16_1k across 64 threads in Wave64."""
+        self._emulate_mfma_32x32x8_16bit(acc, a, b, c, self._unpack_bf16)
+
+    def _emulate_mfma_16x16x16_16bit(
+        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange, unpack_fn
+    ):
         a_indices = [reg.index for reg in a.split()]
         b_indices = [reg.index for reg in b.split()]
         dst_acc_indices = [i.index for i in acc.split()]
 
-        # Unpack Matrix A: shape (16, 16) in float32
         mat_a = np.zeros((16, 16), dtype=np.float32)
         for lane in range(self.wavefront_size):
             row = lane % 16
             k_base = (lane // 16) * 4
             for r_idx in range(len(a_indices)):
                 val_u32 = self.v[a_indices[r_idx]][lane]
-                val_f0 = struct.unpack("e", int.to_bytes(val_u32 & 0xFFFF, 2, "little"))[0]
-                val_f1 = struct.unpack("e", int.to_bytes((val_u32 >> 16) & 0xFFFF, 2, "little"))[0]
-                mat_a[row, k_base + r_idx * 2] = val_f0
-                mat_a[row, k_base + r_idx * 2 + 1] = val_f1
+                mat_a[row, k_base + r_idx * 2] = unpack_fn(val_u32 & 0xFFFF)
+                mat_a[row, k_base + r_idx * 2 + 1] = unpack_fn((val_u32 >> 16) & 0xFFFF)
 
-        # Unpack Matrix B: shape (16, 16) in float32
         mat_b = np.zeros((16, 16), dtype=np.float32)
         for lane in range(self.wavefront_size):
             col = lane % 16
             k_base = (lane // 16) * 4
             for r_idx in range(len(b_indices)):
                 val_u32 = self.v[b_indices[r_idx]][lane]
-                val_f0 = struct.unpack("e", int.to_bytes(val_u32 & 0xFFFF, 2, "little"))[0]
-                val_f1 = struct.unpack("e", int.to_bytes((val_u32 >> 16) & 0xFFFF, 2, "little"))[0]
-                mat_b[k_base + r_idx * 2, col] = val_f0
-                mat_b[k_base + r_idx * 2 + 1, col] = val_f1
+                mat_b[k_base + r_idx * 2, col] = unpack_fn(val_u32 & 0xFFFF)
+                mat_b[k_base + r_idx * 2 + 1, col] = unpack_fn((val_u32 >> 16) & 0xFFFF)
 
-        # Matrix product transposed to [col, row] for nditer
         result = (mat_a @ mat_b).T
         c_val = self.accvgpr_to_ndarray(c, 16, 16, 4)
         result += c_val
@@ -764,6 +760,18 @@ class GcnVirtualMachine:
                 assert lane_idx < self.wavefront_size
                 val = int.from_bytes(struct.pack("f", float(x)), "little")
                 self.a[dst_acc_indices[accvgpr_idx]][lane_idx] = val
+
+    def v_mfma_f32_16x16x16f16(
+        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange
+    ):
+        """Emulates CDNA v_mfma_f32_16x16x16f16 across 64 threads in Wave64."""
+        self._emulate_mfma_16x16x16_16bit(acc, a, b, c, self._unpack_fp16)
+
+    def v_mfma_f32_16x16x16bf16_1k(
+        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange
+    ):
+        """Emulates CDNA v_mfma_f32_16x16x16bf16_1k across 64 threads in Wave64."""
+        self._emulate_mfma_16x16x16_16bit(acc, a, b, c, self._unpack_bf16)
 
     def v_wmma_f32_16x16x16_f16(
         self, dst: VgprRange, a: VgprRange, b: VgprRange, c: VgprRange

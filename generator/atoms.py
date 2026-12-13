@@ -199,6 +199,48 @@ class MFMA_F32_16x16x16_F16(MMAAtom):
         ctx.v_mfma_f32_16x16x16f16(dst, src_a, src_b, src_c)
 
 
+class MFMA_F32_32x32x8_BF16(MFMA_F32_32x32x8_F16):
+    """
+    CDNA v_mfma_f32_32x32x8bf16_1k instruction.
+    Computes a 32x32x8 matrix tile for BF16 inputs with FP32 accumulation.
+    """
+    name = "v_mfma_f32_32x32x8bf16_1k"
+    dtype_a = DataType.BF16
+    dtype_b = DataType.BF16
+    dtype_c = DataType.FP32
+
+    def emit(
+        self,
+        ctx: GpuContext,
+        dst: Union[AccVgpr, Vgpr, AccVgprRange, VgprRange],
+        src_a: Union[Vgpr, VgprRange],
+        src_b: Union[Vgpr, VgprRange],
+        src_c: Union[AccVgpr, Vgpr, AccVgprRange, VgprRange],
+    ):
+        ctx.v_mfma_f32_32x32x8bf16_1k(dst, src_a, src_b, src_c)
+
+
+class MFMA_F32_16x16x16_BF16(MFMA_F32_16x16x16_F16):
+    """
+    CDNA v_mfma_f32_16x16x16bf16_1k instruction.
+    Computes a 16x16x16 matrix tile for BF16 inputs with FP32 accumulation.
+    """
+    name = "v_mfma_f32_16x16x16bf16_1k"
+    dtype_a = DataType.BF16
+    dtype_b = DataType.BF16
+    dtype_c = DataType.FP32
+
+    def emit(
+        self,
+        ctx: GpuContext,
+        dst: Union[AccVgpr, Vgpr, AccVgprRange, VgprRange],
+        src_a: Union[Vgpr, VgprRange],
+        src_b: Union[Vgpr, VgprRange],
+        src_c: Union[AccVgpr, Vgpr, AccVgprRange, VgprRange],
+    ):
+        ctx.v_mfma_f32_16x16x16bf16_1k(dst, src_a, src_b, src_c)
+
+
 class WMMA_F32_16x16x16_F16(MMAAtom):
     """
     RDNA 3/4 v_wmma_f32_16x16x16_f16 instruction.

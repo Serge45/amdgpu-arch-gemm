@@ -10,10 +10,29 @@
 #include <hip/hip_fp16.h>
 #include <hip/device_functions.h>
 #include <hip/hip_ext.h>
+#include <cstring>
 #include "Utils/KernelArguments.hpp"
 #include "Utils/Math.hpp"
 #include "Utils/BufferUtils.hpp"
 #include "Utils/toml.hpp"
+
+struct Bf16 {
+    uint16_t bits;
+    __host__ __device__ Bf16() : bits(0) {}
+    __host__ __device__ explicit Bf16(uint16_t b) : bits(b) {}
+    static inline Bf16 fromFloat(float f) {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof(u));
+        uint32_t lsb = (u >> 16) & 1u;
+        uint32_t rounding_bias = 0x7fffu + lsb;
+        u += rounding_bias;
+        return Bf16(static_cast<uint16_t>(u >> 16));
+    }
+    __host__ __device__ operator float() const {
+        uint32_t u = static_cast<uint32_t>(bits) << 16;
+        return *reinterpret_cast<const float *>(&u);
+    }
+};
 
 template<typename TA, typename TB, typename TC, typename TD>
 void cpuGemmTyped(
@@ -381,8 +400,10 @@ int main(int argc, char **argv) {
     }
 
     bool hasFp16 = false;
+    bool hasBf16 = false;
     for (const auto &[kName, cfg] : allConfigs) {
         if (cfg.aType == 1) hasFp16 = true;
+        if (cfg.aType == 2) hasBf16 = true;
     }
 
     std::vector<__half> cpuA_half;
@@ -395,6 +416,18 @@ int main(int argc, char **argv) {
         }
         for (size_t i = 0; i < k * n; ++i) {
             cpuB_half[i] = __float2half(cpuB[i]);
+        }
+    }
+    std::vector<Bf16> cpuA_bf16;
+    std::vector<Bf16> cpuB_bf16;
+    if (hasBf16) {
+        cpuA_bf16.resize(m * k);
+        cpuB_bf16.resize(k * n);
+        for (size_t i = 0; i < m * k; ++i) {
+            cpuA_bf16[i] = Bf16::fromFloat(cpuA[i]);
+        }
+        for (size_t i = 0; i < k * n; ++i) {
+            cpuB_bf16[i] = Bf16::fromFloat(cpuB[i]);
         }
     }
 
@@ -424,11 +457,15 @@ int main(int argc, char **argv) {
     (void)hipMemset(gpuC, 0, allocBytesC);
     (void)hipMemset(gpuD, 0, allocBytesD);
     if (initConst && !validation) {
-        (void)hipMemset(gpuA, 0x3c, allocBytesA);
-        (void)hipMemset(gpuB, 0x3c, allocBytesB);
+        int fillByte = hasBf16 ? 0x3f : 0x3c;
+        (void)hipMemset(gpuA, fillByte, allocBytesA);
+        (void)hipMemset(gpuB, fillByte, allocBytesB);
     } else if (hasFp16) {
         err = hipMemcpyHtoD(gpuA, cpuA_half.data(), m * k * sizeof(__half));
         err = hipMemcpyHtoD(gpuB, cpuB_half.data(), n * k * sizeof(__half));
+    } else if (hasBf16) {
+        err = hipMemcpyHtoD(gpuA, cpuA_bf16.data(), m * k * sizeof(Bf16));
+        err = hipMemcpyHtoD(gpuB, cpuB_bf16.data(), n * k * sizeof(Bf16));
     } else {
         err = hipMemcpyHtoD(gpuA, cpuA.data(), m * k * sizeof(float));
         err = hipMemcpyHtoD(gpuB, cpuB.data(), n * k * sizeof(float));
@@ -446,6 +483,8 @@ int main(int argc, char **argv) {
         for (uint32_t i = 0; i < naiveWarmups; ++i) {
             if (hasFp16) {
                 launchGpuGemm(static_cast<const __half*>(gpuA), static_cast<const __half*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
+            } else if (hasBf16) {
+                launchGpuGemm(static_cast<const Bf16*>(gpuA), static_cast<const Bf16*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
             } else {
                 launchGpuGemm(static_cast<const float*>(gpuA), static_cast<const float*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
             }
@@ -455,6 +494,8 @@ int main(int argc, char **argv) {
         for (uint32_t i = 0; i < naiveRuns; ++i) {
             if (hasFp16) {
                 launchGpuGemm(static_cast<const __half*>(gpuA), static_cast<const __half*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
+            } else if (hasBf16) {
+                launchGpuGemm(static_cast<const Bf16*>(gpuA), static_cast<const Bf16*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
             } else {
                 launchGpuGemm(static_cast<const float*>(gpuA), static_cast<const float*>(gpuB), gpuC, gpuD, alpha, beta, m, n, k);
             }
@@ -463,7 +504,8 @@ int main(int argc, char **argv) {
         err = hipDeviceSynchronize();
         err = hipEventElapsedTime(&dur, start, stop);
         float naiveBw = hasFp16 ? memBwGiB<__half, __half, float>(m, n, k, dur / naiveRuns)
-                                : memBwGiB<float, float, float>(m, n, k, dur / naiveRuns);
+                                : (hasBf16 ? memBwGiB<Bf16, Bf16, float>(m, n, k, dur / naiveRuns)
+                                           : memBwGiB<float, float, float>(m, n, k, dur / naiveRuns));
         std::cout << "HIP gemm: " << dur / naiveRuns << " ms\n"
                   << "Gflops: " << gflops(m, n, k, dur / naiveRuns) << '\n'
                   << "GiB/s: " << naiveBw << '\n';
@@ -493,11 +535,15 @@ int main(int argc, char **argv) {
 
             (void)hipMemset(gpuD, 0, allocBytesD);
             if (initConst && !validation) {
-                (void)hipMemset(gpuA, 0x3c, allocBytesA);
-                (void)hipMemset(gpuB, 0x3c, allocBytesB);
+                int fillByte = (cfg.aType == 2) ? 0x3f : 0x3c;
+                (void)hipMemset(gpuA, fillByte, allocBytesA);
+                (void)hipMemset(gpuB, fillByte, allocBytesB);
             } else if (cfg.aType == 1) {
                 (void)hipMemcpyHtoD(gpuA, cpuA_half.data(), m * k * sizeof(__half));
                 (void)hipMemcpyHtoD(gpuB, cpuB_half.data(), n * k * sizeof(__half));
+            } else if (cfg.aType == 2) {
+                (void)hipMemcpyHtoD(gpuA, cpuA_bf16.data(), m * k * sizeof(Bf16));
+                (void)hipMemcpyHtoD(gpuB, cpuB_bf16.data(), n * k * sizeof(Bf16));
             } else {
                 (void)hipMemcpyHtoD(gpuA, cpuA.data(), m * k * sizeof(float));
                 (void)hipMemcpyHtoD(gpuB, cpuB.data(), n * k * sizeof(float));
@@ -525,6 +571,8 @@ int main(int argc, char **argv) {
                 if (!cpuD_computed || cachedTransA != cfg.transA || cachedTransB != cfg.transB || cachedAType != cfg.aType) {
                     if (cfg.aType == 1) {
                         cpuGemmTyped(cpuA_half.data(), cpuB_half.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, cfg.transA, cfg.transB);
+                    } else if (cfg.aType == 2) {
+                        cpuGemmTyped(cpuA_bf16.data(), cpuB_bf16.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, cfg.transA, cfg.transB);
                     } else {
                         cpuGemmTyped(cpuA.data(), cpuB.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, cfg.transA, cfg.transB);
                     }
@@ -535,7 +583,7 @@ int main(int argc, char **argv) {
                 }
                 std::vector<float> gpuResult(m * n, 0);
                 err = hipMemcpyDtoH(gpuResult.data(), gpuD, m * n * sizeof(float));
-                float atol = (cfg.aType == 1) ? 1e-2f : 1e-3f;
+                float atol = (cfg.aType == 2) ? 2e-2f : ((cfg.aType == 1) ? 1e-2f : 1e-3f);
                 size_t kMismatches = 0;
                 for (size_t i = 0; i < gpuResult.size(); ++i) {
                     if (!almostEqual(gpuResult[i], cpuD[i], atol)) {
@@ -581,11 +629,15 @@ int main(int argc, char **argv) {
 
         (void)hipMemset(gpuD, 0, sizeof(float) * m * n);
         if (initConst && !validation) {
-            (void)hipMemset(gpuA, 0x3c, allocBytesA);
-            (void)hipMemset(gpuB, 0x3c, allocBytesB);
+            int fillByte = (gemmConfig.aType == 2) ? 0x3f : 0x3c;
+            (void)hipMemset(gpuA, fillByte, allocBytesA);
+            (void)hipMemset(gpuB, fillByte, allocBytesB);
         } else if (gemmConfig.aType == 1) {
             (void)hipMemcpyHtoD(gpuA, cpuA_half.data(), m * k * sizeof(__half));
             (void)hipMemcpyHtoD(gpuB, cpuB_half.data(), n * k * sizeof(__half));
+        } else if (gemmConfig.aType == 2) {
+            (void)hipMemcpyHtoD(gpuA, cpuA_bf16.data(), m * k * sizeof(Bf16));
+            (void)hipMemcpyHtoD(gpuB, cpuB_bf16.data(), n * k * sizeof(Bf16));
         } else {
             (void)hipMemcpyHtoD(gpuA, cpuA.data(), m * k * sizeof(float));
             (void)hipMemcpyHtoD(gpuB, cpuB.data(), n * k * sizeof(float));
@@ -603,7 +655,8 @@ int main(int argc, char **argv) {
         err = hipDeviceSynchronize();
         err = hipEventElapsedTime(&dur, start, stop);
         float bw = (gemmConfig.aType == 1) ? memBwGiB<__half, __half, float>(m, n, k, dur / numRuns)
-                                           : memBwGiB<float, float, float>(m, n, k, dur / numRuns);
+                                           : (gemmConfig.aType == 2 ? memBwGiB<Bf16, Bf16, float>(m, n, k, dur / numRuns)
+                                                                  : memBwGiB<float, float, float>(m, n, k, dur / numRuns));
         std::cout << "ASM gemm: " << dur / numRuns << " ms\n"
                   << "Gflops: " << gflops(m, n, k, dur / numRuns) << '\n'
                   << "GiB/s: " << bw << '\n';
@@ -611,12 +664,14 @@ int main(int argc, char **argv) {
         if (validation) {
             if (gemmConfig.aType == 1) {
                 cpuGemmTyped(cpuA_half.data(), cpuB_half.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, gemmConfig.transA, gemmConfig.transB);
+            } else if (gemmConfig.aType == 2) {
+                cpuGemmTyped(cpuA_bf16.data(), cpuB_bf16.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, gemmConfig.transA, gemmConfig.transB);
             } else {
                 cpuGemmTyped(cpuA.data(), cpuB.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, gemmConfig.transA, gemmConfig.transB);
             }
             std::vector<float> gpuResult(m * n, 0);
             err = hipMemcpyDtoH(gpuResult.data(), gpuD, m * n * sizeof(float));
-            float atol = (gemmConfig.aType == 1) ? 1e-2f : 1e-3f;
+            float atol = (gemmConfig.aType == 2) ? 2e-2f : ((gemmConfig.aType == 1) ? 1e-2f : 1e-3f);
             for (size_t i = 0; i < gpuResult.size(); ++i) {
                 if (!almostEqual(gpuResult[i], cpuD[i], atol)) {
                     if (numMismatches < 10) {
