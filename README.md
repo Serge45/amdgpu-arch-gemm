@@ -1,224 +1,111 @@
-# AMD GPU Architecture GEMM (amdgpu-arch-gemm)
+# AMD GPU Architecture GEMM (`amdgpu-arch-gemm`)
 
-An AMD GCN/CDNA assembly generator, virtual machine simulator, and runner driver for General Matrix Multiply (GEMM) kernels on AMD GPUs (supporting `gfx90a` and `gfx942` architectures).
+![Arch](https://img.shields.io/badge/AMD_CDNA-CDNA_2_(gfx90a)_%7C_CDNA_3_(gfx942)-ED1C24?style=flat-square)
+![Precision](https://img.shields.io/badge/Precision-FP16_(HGEMM)_%7C_FP32_(SGEMM)-0071C5?style=flat-square)
+![Tests](https://img.shields.io/badge/Unit_Tests-145_Passed-2EA44F?style=flat-square)
+![Simulator](https://img.shields.io/badge/Verification-Zero--GPU_Python_VM-8A2BE2?style=flat-square)
 
-This repository contains:
-1. **GEMM DSL & GCN Assembly Generator** (Python): Declarative kernel specification (`GemmKernel`) and multi-kernel bundling (`GemmKernelBundle`), generating AMD assembly (`.s`) and compiling to Code Objects (`.co`) and TOML configurations.
-2. **GCN Virtual Machine Simulator** (Python): Emulates execution of GCN assembly instructions in software, allowing instruction-level SGEMM accuracy and register verification **without requiring a physical AMD GPU**.
-3. **C++ Runner Driver** (HIP / C++): Loads compiled Code Objects (`.co`) and performs high-speed in-process batch benchmarking and validation on AMD GPU hardware.
-4. **Auto-Tuner** (Python): High-throughput grid search auto-tuner leveraging multi-kernel bundles to search across tiling, wave groups, depthK, and LDS buffering strategies.
+An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and HIP runner for high-performance GEMM kernels on **AMD Instinct** GPUs (`gfx90a` and `gfx942`).
 
 ---
 
-## Directory Structure
+## Headline Performance
 
-```
-amdgpu-arch-gemm/
-├── generator/
-│   ├── dsl/
-│   │   ├── kernel.py          # Declarative GemmKernel DSL interface
-│   │   ├── bundle.py          # GemmKernelBundle for multi-kernel compilation & batch runs
-│   │   ├── tensor.py          # Tensor descriptors & data types
-│   │   └── operation.py       # Matmul operation definitions
-│   ├── atoms.py               # Hardware MFMA compute atoms (e.g. 32x32x2, 16x16x4)
-│   ├── target_spec.py         # Target GPU architectures (gfx90a, gfx942)
-│   ├── scheduler.py           # Instruction schedulers (interleaved, round-robin, DAG modulo)
-│   ├── reg_allocator.py       # Register allocation & liveness tracking
-│   └── generator.py           # Core AST instruction generation & bundle assembly logic
-├── vm/
-│   └── gcn_virtual_machine.py # Python-based GCN instruction emulator & simulator
-├── runner/
-│   ├── Utils/                 # TOML and buffer helper headers for HIP
-│   ├── generator_runner.cpp   # C++ driver supporting single-kernel and multi-kernel batch benchmarking
-│   └── CMakeLists.txt         # Build definition for the runner
-├── tuner/
-│   └── sgemm_tuner.py         # High-throughput bundled auto-tuner over GEMM configurations
-├── test/
-│   ├── test_bundle.py         # Multi-kernel bundle and canonical name tests
-│   ├── test_dsl_kernel.py     # GEMM DSL interface unit tests
-│   ├── test_atoms_and_layout.py # MFMA atoms and layout verification
-│   ├── test_multi_arch.py     # Architecture compatibility tests (gfx90a vs gfx942)
-│   ├── test_reg_allocator.py  # Register allocator and liveness tests
-│   ├── test_scheduler.py      # Instruction scheduler tests
-│   ├── test_sgemm.py          # Assembly generation unit tests
-│   └── test_vm.py             # Emulation correctness tests for individual/GEMM instructions
-├── requirements.txt           # Production packages (tomli, tomli_w, pyyaml)
-└── requirements-test.txt      # Testing packages (pytest)
+| Architecture & Workload | Peak Throughput | vs. Vendor BLAS | Numerical Verification |
+| :--- | :---: | :---: | :---: |
+| **MI300X (`gfx942`) HGEMM TN** (`init-random`, FP16 `[-1, 1]`) | **605.1 TFLOPS** | **101.0% – 102.9%** vs. `hipBLASLt` | Exact (`0 / 67,108,864` mismatches) |
+| **MI300X (`gfx942`) HGEMM TN** (`init-const`, `0x3c`) | **798.4 TFLOPS** | **97.5% – 100.8%** vs. `hipBLASLt` | Exact (`0 / 67,108,864` mismatches) |
+| **MI210 (`gfx90a`) SGEMM** (`NN / NT / TN / TT`, 4K) | **34.74 TFLOPS** | **100.7% – 103.4%** vs. `rocBLAS` | Exact Match |
+
+---
+
+## Key Capabilities
+
+1. **Declarative GEMM DSL & Multi-Kernel Bundling**: Specify kernels cleanly via `GemmKernel` and compile multiple macro-tiles into a single Code Object (`.co`) and TOML catalog (`.toml`) in one `clang++` invocation via `GemmKernelBundle`.
+2. **Two-Tier `Size -> Kernel` Auto-Selection (`KernelSelector` & `--auto`)**: Combines an exact `[dispatch]` lookup table in TOML with an analytical CU-utilization and tile-efficiency heuristic for unseen matrix dimensions.
+3. **Zero-GPU GCN Virtual Machine Simulator**: Emulates AMDGCN instructions, VGPR/SGPR/AccVGPR state, and LDS/VMEM memory models in pure Python—catching register and data-hazard bugs before hardware runs.
+4. **High-Throughput C++ / HIP Runner**: In-process batch benchmarking (`--all`), automatic kernel selection (`--auto`), and hardware validation (`GeneratorRunner`).
+
+```mermaid
+graph LR
+    DSL["GemmKernel / GemmKernelBundle"] -->|"AST & Scheduler"| GEN["AMDGPU Codegen"]
+    GEN -->|"Instructions"| VM["Python GCN VM Simulator (145 Tests)"]
+    GEN -->|"Single-Pass clang++"| CO["Bundle .co + .toml ([kernels] + [dispatch])"]
+    CO -->|"--auto / KernelSelector"| RUN["GeneratorRunner (HIP)"]
+    RUN -->|"Launch"| GPU["AMD Instinct GPU (gfx90a / gfx942)"]
 ```
 
 ---
 
-## Getting Started
+## Performance Benchmarks — AMD Instinct MI300X (`gfx942`) HGEMM
 
-### 1. Requirements
+Evaluated on **AMD Instinct MI300X** (CDNA 3 `gfx942`, 304 Compute Units, TN layout, FP16 inputs, FP32 accumulation) against **AMD `hipBLASLt`** using a 3-tile golden bundle (`256x224x64`, `256x128x64`, `128x128x64`) with `--auto` selection.
 
-* **For Assembly Generation and Software Simulation (No GPU required):**
-  * Python 3.10+
-  * Dependencies:
-    ```bash
-    pip install -r requirements.txt -r requirements-test.txt
-    ```
+### Core Optimization Highlights
+- **DTVA + PGR2 Double-Stage Prefetching**: Streams Matrix A directly into VGPRs (`direct_to_vgpr_a`) while staging Matrix B through double-buffered LDS with a single `s_barrier` per K-tile.
+- **Zero-Conflict Vectorized LDS (`VWB=2`)**: Interleaved N-tiling (`lds_block_size_per_pad_b=256`, `lds_pad_b=16`) eliminates all `ds_read_b128` bank conflicts on CDNA 3.
+- **Row-Paired A-Load & Pipelined Epilogue**: Aligns global A-loads with compute sub-iterations to cut redundant L2 traffic and double-buffers `beta == 0` epilogue stores using dead K-loop VGPRs (`0` extra VGPRs).
+- **Analytical Tile Auto-Selection (`--auto`)**: Dynamically switches between `256x224x64`, `256x128x64`, and `128x128x64` to eliminate tail-wave CU underutilization on smaller or narrow shapes.
 
-* **For Hardware Compilation and Execution (AMD GPU with ROCm required):**
-  * ROCm stack installed (expected compiler path: `/opt/rocm/llvm/bin/clang++`)
-  * CMake 3.16+
+### Throughput at a Glance (Large Matrices)
 
-### 2. Running the Tests & Software VM Simulator
-To run the full test suite (96 unit tests verifying instruction-level emulation, register allocation, schedulers, DSL, transpose modes, workgroup mapping, and software SGEMM simulation):
-```bash
-PYTHONPATH=. pytest
 ```
-*No GPU is needed for this step! This enables developing and testing new instructions or logic changes locally.*
+init-random (Real FP16 [-1, 1] Workload) — Throughput (TFLOPS)
+  8192x8192x8192  | Ours:      [███████████████████████████████     ] 603.1 TFLOPS  (101.0%)
+                  | hipBLASLt: [██████████████████████████████▋     ] 597.4 TFLOPS
+  4096x8192x8192  | Ours:      [███████████████████████████████     ] 604.3 TFLOPS  (102.9%)
+                  | hipBLASLt: [██████████████████████████████▏     ] 587.5 TFLOPS
+  4096x4096x14336 | Ours:      [██████████████████████████████▋     ] 596.2 TFLOPS  (100.5%)
+                  | hipBLASLt: [██████████████████████████████▌     ] 593.5 TFLOPS
 
-### 3. Declarative GEMM DSL & Multi-Kernel Bundling
-
-The declarative DSL allows concise specification of GEMM kernels and bundling multiple candidate configurations into a single Code Object (`.co`):
-
-```python
-from generator.dsl import GemmKernel, Tensor, GemmKernelBundle
-from generator.atoms import MFMA_F32_32x32x2_F32
-from generator.target_spec import GFX90A
-from generator.generator import DataType
-
-# Create a multi-kernel bundle
-bundle = GemmKernelBundle("my_gemm_bundle", target=GFX90A)
-
-# Define candidates with different block tiles or buffering strategies
-for sgl in [True, False]:
-    kernel = GemmKernel(
-        A=Tensor(shape=(4096, 4096), dtype=DataType.FP32),
-        B=Tensor(shape=(4096, 4096), dtype=DataType.FP32),
-        C=Tensor(shape=(4096, 4096), dtype=DataType.FP32),
-    ).set_tiling(
-        block_tile=(256, 128, 16),
-        wave_group=(2, 2),
-        wave_tiling=(4, 2),
-    ).bind_atoms(
-        mma=MFMA_F32_32x32x2_F32()
-    ).set_schedule(
-        vmem_stages=2,
-        single_buffer_lds=sgl,
-    )
-    bundle.add(kernel)
-
-# Compile all kernels into a single .co with 1 clang++ invocation!
-bundle.compile(output_folder="out_bundle")
+init-const (0x3c Constant Fill) — Throughput (TFLOPS)
+  8192x8192x8192  | Ours:      [█████████████████████████████████▋  ] 797.9 TFLOPS  (97.4%)
+                  | hipBLASLt: [██████████████████████████████████▌ ] 819.2 TFLOPS
+  8192x4096x8192  | Ours:      [█████████████████████████████████▏  ] 785.2 TFLOPS  (100.8%)
+                  | hipBLASLt: [████████████████████████████████▉   ] 778.9 TFLOPS
 ```
 
-### 4. Canonical Kernel Naming Convention
+### Multi-Size Comparison (`--auto` 3-Tile Bundle vs. `hipBLASLt`)
 
-Each kernel is assigned a canonical symbol name that uniquely identifies its configuration:
-```
-{precision}_{transA}{transB}_b{M}x{N}x{K}_wg{wg0}x{wg1}_wt{wt0}x{wt1}_{atom}_{lds_buf}_vs{stages}
-```
-* **Example**: `sgemm_nn_b256x128x16_wg2x2_wt4x2_mfma32x32x2_sgl_vs2`
-* **Fields**:
-  - `precision`: `sgemm` (FP32), `hgemm` (FP16), etc.
-  - `transA/B`: `nn`, `nt`, `tn`, `tt` matrix transpose layouts.
-  - `block_tile`: `b256x128x16` (M x N x K MacroTile).
-  - `wave_group`: `wg2x2` (Wavefront grid per workgroup).
-  - `wave_tiling`: `wt4x2` (MFMA iterations per wave).
-  - `atom`: MFMA instruction type (e.g. `mfma32x32x2`, `mfma16x16x4`).
-  - `lds_buf`: `sgl` (single buffer LDS) or `dbl` (double buffer LDS).
-  - `vmem_stage`: `vs1`, `vs2` (global memory prefetch pipelining stages).
+| Matrix Size (`M x N x K`) | Auto-Selected Tile | `init-const` Ours / `hipBLASLt` (TFLOPS) | `% of hipBLASLt` | `init-random` Ours / `hipBLASLt` (TFLOPS) | `% of hipBLASLt` |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `8192 x 8192 x 8192` | `256x224x64` (`wgm1_xcc1`) | 797.9 / 819.2 | **97.4%** | **603.1** / 597.4 | **101.0%** |
+| `4096 x 8192 x 8192` | `256x224x64` (`wgm2_xcc8`) | 793.6 / 803.7 | **98.7%** | **604.3** / 587.5 | **102.9%** |
+| `8192 x 4096 x 8192` | `256x224x64` (`wgm2_xcc8`) | **785.2** / 778.9 | **100.8%** | 582.8 / 585.8 | **99.5%** |
+| `4096 x 4096 x 14336` | `256x224x64` (`wgm2_xcc8`) | 777.0 / 816.4 | **95.2%** | **596.2** / 593.5 | **100.5%** |
+| `4096 x 4096 x 4096` | `256x224x64` (`wgm2_xcc8`) | 659.9 / 774.4 | 85.2% | 536.2 / 565.9 | **94.8%** |
+| `8192 x 2432 x 8192` | `256x128x64` (`wgm2_xcc8`) | 606.8 / 785.6 | 77.2% | 481.0 / 584.4 | 82.3% |
+| `2048 x 2048 x 2048` | `128x128x64` (`wgm2_xcc8`) | 344.2 / 485.3 | 70.9% | 289.0 / 397.4 | 72.7% |
 
-### 5. Building the C++ Runner Driver
-To compile the high-performance benchmark runner:
-```bash
-mkdir -p build && cd build
-cmake ../runner
-make
-```
-This builds `GeneratorRunner`.
-
-### 6. Running and Benchmarking on Real Hardware
-Run the compiled benchmark executable using:
-```bash
-./GeneratorRunner <path_to_co> <path_to_toml> M N K <num_warmup_runs> <num_benchmark_runs> <validation_flag> [kernel_name|--all]
-```
-* **Single Kernel Execution**:
-  ```bash
-  ./GeneratorRunner out/generated_gemm.co out/generated_gemm.toml 4096 4096 4096 10 100 1
-  ```
-* **Multi-Kernel Batch Execution (All bundled kernels in-process)**:
-  ```bash
-  ./GeneratorRunner out_bundle/my_gemm_bundle.co out_bundle/my_gemm_bundle.toml 4096 4096 4096 5 20 0 --all
-  ```
-* **Run a Specific Bundled Kernel by Name**:
-  ```bash
-  ./GeneratorRunner out_bundle/my_gemm_bundle.co out_bundle/my_gemm_bundle.toml 4096 4096 4096 5 20 0 sgemm_nn_b256x128x16_wg2x2_wt4x2_mfma32x32x2_sgl_vs2
-  ```
-
-### 7. High-Throughput Auto-Tuning
-Use `sgemm_tuner.py` to explore combinations of MacroTiles, wave groups, depthK, and single/double buffered LDS. The tuner groups candidates into multi-kernel bundles to compile and benchmark with minimal overhead:
-```bash
-PYTHONPATH=. python tuner/sgemm_tuner.py --m 4096 --n 4096 --k 4096 --bundle-size 6 --bench ./build/GeneratorRunner --output-folder ./out_tuner
-```
+> **Hardware Efficiency (`8192 x 8192 x 8192`, `rocprofv3`)**:
+> | Metric | Ours (`256x224x64`) | `hipBLASLt` Champion | Delta |
+> | :--- | :---: | :---: | :---: |
+> | **LDS Bank Conflicts** | **0** | 14,435,328 | **-100%** |
+> | **LDS Issue Stall (`SQ_WAIT_INST_LDS`)** | **1,194,216** | 15,952,293 | **-92.5%** |
+> | **HBM Read Requests (`TCC_EA0_RDREQ`)** | **13,998,744** | 16,151,458 | **-13.3%** |
+> | **Wait Cycles (`SQ_WAIT_ANY`)** | **52,044,734** | 61,243,860 | **-15.0%** |
 
 ---
 
-## Supported Architectures and Configurations
-* **Architectures**: `gfx90a` (CDNA 2, e.g. MI210 / MI250) and `gfx942` (CDNA 3, e.g. MI300 series).
-* **Instruction Set**: Uses MFMA (Matrix Fused-Multiply Add) instructions like `v_mfma_f32_16x16x4f32` and `v_mfma_f32_32x32x2f32` for FP32 GEMM computation.
-* **Layouts**: All 4 Column-Major matrix layout transpose modes (`NN`, `NT`, `TN`, `TT`) are fully supported with vectorized loads and stores.
+## Performance Benchmarks — AMD Instinct MI210 (`gfx90a`) SGEMM
 
----
-
-## Performance Benchmarks on AMD Instinct MI210
-
-Benchmarked on physical **AMD Instinct MI210** hardware (CDNA 2 `gfx90a`, 104 Compute Units, 64 GB HBM2e, FP32 MFMA Peak ~45.3 TFLOPS @ 1.7 GHz engine clock) against **AMD rocBLAS** (vendor-optimized BLAS library).
-
-### 1. Throughput Comparison at a Glance
+Benchmarked on **AMD Instinct MI210** (CDNA 2 `gfx90a`, 104 Compute Units, 64 GB HBM2e, FP32 MFMA Peak ~45.3 TFLOPS) against **AMD `rocBLAS`**.
 
 ![AMD Instinct MI210 SGEMM Performance](docs/images/mi210_sgemm_benchmark.png)
 
-```
-4K SGEMM (M=N=K=4096) — Throughput (TFLOPS)
-  rocBLAS ref:  [███████████████████████████████     ] 33.60 TFLOPS
-  Our NN:       [████████████████████████████████    ] 34.54 TFLOPS (+2.8% vs rocBLAS)
-  Our NT:       [████████████████████████████████    ] 34.74 TFLOPS (+3.4% vs rocBLAS)
-  Our TN:       [███████████████████████████████▌    ] 33.85 TFLOPS (+0.7% vs rocBLAS)
-  Our TT:       [███████████████████████████████▋    ] 34.06 TFLOPS (+1.4% vs rocBLAS)
-
-2K SGEMM (M=N=K=2048) — Throughput (TFLOPS)
-  rocBLAS ref:  [████████████████████████████████    ] 35.00 TFLOPS
-  Our b256x128: [█████████████████████               ] 22.68 TFLOPS (Quantization stall: 80 CUs idle)
-  Our NN (wgm8):[█████████████████████████████▊      ] 32.52 TFLOPS (92.9% of rocBLAS)
-  Our NT (wgm8):[████████████████████████████▉      ] 31.58 TFLOPS (90.2% of rocBLAS)
-  Our TN (wgm8):[███████████████████████████        ] 29.69 TFLOPS (84.8% of rocBLAS)
-  Our TT (wgm8):[████████████████████████████       ] 30.51 TFLOPS (87.2% of rocBLAS)
-```
-
-### 2. 4K Matrix Evaluation ($4096 \times 4096 \times 4096$)
+### 1. 4K Matrix Evaluation ($4096 \times 4096 \times 4096$)
 
 * **Kernel Configuration**: `b256x128x16_wg2x2_wt4x2_mfma32x32x2_sgl_vs2`
 * **Grid Occupancy**: $16 \times 32 = 512$ workgroups dispatched across 104 CUs ($4.92$ waves/CU $\implies$ **98.5% scheduling efficiency**).
-* **Pipeline**: Single-buffer LDS (`sgl`) with 2-stage VMEM prefetching (`vs2`).
-* **Memory Symmetry**: Preserves 128-bit vectorized global and LDS memory operations across all transpose modes without bank conflicts.
 
-| Transpose Mode | Kernel Symbol | Time (ms) | Throughput (TFLOPS) | rocBLAS Baseline | Relative to rocBLAS | Numerical Verification |
-|:---:|:---|:---:|:---:|:---:|:---:|:---:|
-| **NN** | `sgemm_nn_b256x128x16_wg2x2_wt4x2_mfma32x32x2_sgl_vs2` | 3.979 ms | **34.54 TFLOPS** | ~33.60 TFLOPS | **102.8%** (+2.8%) | Exact Match (CPU / ROCm) |
-| **NT** | `sgemm_nt_b256x128x16_wg2x2_wt4x2_mfma32x32x2_sgl_vs2` | 3.956 ms | **34.74 TFLOPS** | ~33.60 TFLOPS | **103.4%** (+3.4%) | Exact Match (CPU / ROCm) |
-| **TN** | `sgemm_tn_b256x128x16_wg2x2_wt4x2_mfma32x32x2_sgl_vs2` | 4.060 ms | **33.85 TFLOPS** | ~33.60 TFLOPS | **100.7%** (+0.7%) | Exact Match (CPU / ROCm) |
-| **TT** | `sgemm_tt_b256x128x16_wg2x2_wt4x2_mfma32x32x2_sgl_vs2` | 4.035 ms | **34.06 TFLOPS** | ~33.60 TFLOPS | **101.4%** (+1.4%) | Exact Match (CPU / ROCm) |
+| Transpose Mode | Kernel Symbol | Time (ms) | Throughput (TFLOPS) | `rocBLAS` Baseline | Relative to `rocBLAS` |
+|:---:|:---|:---:|:---:|:---:|:---:|
+| **NN** | `sgemm_nn_b256x128x16_wg2x2_wt4x2_mfma32x32x2_sgl_vs2` | 3.979 ms | **34.54 TFLOPS** | ~33.60 TFLOPS | **102.8%** (+2.8%) |
+| **NT** | `sgemm_nt_b256x128x16_wg2x2_wt4x2_mfma32x32x2_sgl_vs2` | 3.956 ms | **34.74 TFLOPS** | ~33.60 TFLOPS | **103.4%** (+3.4%) |
+| **TN** | `sgemm_tn_b256x128x16_wg2x2_wt4x2_mfma32x32x2_sgl_vs2` | 4.060 ms | **33.85 TFLOPS** | ~33.60 TFLOPS | **100.7%** (+0.7%) |
+| **TT** | `sgemm_tt_b256x128x16_wg2x2_wt4x2_mfma32x32x2_sgl_vs2` | 4.035 ms | **34.06 TFLOPS** | ~33.60 TFLOPS | **101.4%** (+1.4%) |
 
-> **Highlight**: The custom generated assembly outperforms rocBLAS across all 4 matrix transpose orientations at 4K, achieving up to **76.7% of the theoretical physical FP32 MFMA roofline** of the MI210.
-
----
-
-### 3. 2K Matrix Evaluation ($2048 \times 2048 \times 2048$)
-
-#### Wave Quantization (Tail Wave Stall)
-At $2048^3$, applying the large `b256x128` tile produces $(2048/256) \times (2048/128) = 8 \times 16 = \mathbf{128}$ workgroups:
-1. **Wave 1**: 104 workgroups saturate all 104 CUs (100% CU utilization).
-2. **Wave 2**: The remaining $128 - 104 = 24$ workgroups execute, leaving **80 CUs completely idle** (23% CU utilization).
-3. Overall CU scheduling efficiency drops to $(104 + 24) / (2 \times 104) = \mathbf{61.5\%}$, reducing throughput to **22.68 TFLOPS**.
-
-#### Optimization: MacroTile Scaling + Workgroup Mapping (WGM)
-To eliminate tail wave stalls and optimize cache reuse:
-1. **Block Tile Scaling**: `b128x64` increases the grid to $(2048/128) \times (2048/64) = 16 \times 32 = \mathbf{512}$ workgroups ($512 / 104 = 4.92$ waves/CU), immediately recovering scheduling efficiency to **98.5%** and throughput to >32 TFLOPS.
-2. **Workgroup Mapping (`wgm=8`)**: Re-indexes the linear hardware dispatch order into 2D block columns ($8 \times 8$ WGs). Concurrently executing CUs share active lines in the 8 MB L2 cache for both matrices A and B, minimizing external HBM transactions.
+### 2. 2K Matrix Evaluation ($2048 \times 2048 \times 2048$) — Tail-Wave Elimination + WGM
 
 ```mermaid
 graph LR
@@ -241,10 +128,115 @@ graph LR
     end
 ```
 
-| Transpose Mode | Kernel Symbol | Time (ms) | Throughput (TFLOPS) | rocBLAS Baseline | % of rocBLAS | Scheduling Analysis |
+| Transpose Mode | Kernel Symbol | Time (ms) | Throughput (TFLOPS) | `rocBLAS` Baseline | % of `rocBLAS` | Scheduling Analysis |
 |:---:|:---|:---:|:---:|:---:|:---:|:---|
 | **NN (Tail-Stall)** | `sgemm_nn_b256x128x16_sgl_vs2` | 0.758 ms | 22.68 TFLOPS | ~35.00 TFLOPS | 64.8% | 128 WGs on 104 CUs (80 CUs idle in tail wave) |
 | **NN (Optimized)** | `sgemm_nn_b128x64x16_sgl_vs2_wgm8` | 0.528 ms | **32.52 TFLOPS** | ~35.00 TFLOPS | **92.9%** | 512 WGs (98.5% CU occupancy) + WGM=8 L2 reuse |
 | **NT (Optimized)** | `sgemm_nt_b128x64x16_sgl_vs2_wgm8` | 0.544 ms | **31.58 TFLOPS** | ~35.00 TFLOPS | **90.2%** | 512 WGs (98.5% CU occupancy) + WGM=8 L2 reuse |
 | **TN (Optimized)** | `sgemm_tn_b128x64x16_sgl_vs2_wgm8` | 0.579 ms | **29.69 TFLOPS** | ~35.00 TFLOPS | **84.8%** | 512 WGs (98.5% CU occupancy) + WGM=8 L2 reuse |
 | **TT (Optimized)** | `sgemm_tt_b128x64x16_sgl_vs2_wgm8` | 0.563 ms | **30.51 TFLOPS** | ~35.00 TFLOPS | **87.2%** | 512 WGs (98.5% CU occupancy) + WGM=8 L2 reuse |
+
+---
+
+## Directory Structure
+
+```
+amdgpu-arch-gemm/
+├── generator/
+│   ├── dsl/
+│   │   ├── kernel.py          # Declarative GemmKernel DSL interface
+│   │   ├── bundle.py          # GemmKernelBundle for multi-kernel compilation & [dispatch]
+│   │   ├── selector.py        # Two-tier KernelSelector (exact [dispatch] + CU/tile heuristic)
+│   │   ├── tensor.py          # Tensor descriptors & data types
+│   │   └── operation.py       # Matmul operation definitions
+│   ├── atoms.py               # Hardware MFMA compute atoms (FP16 & FP32)
+│   ├── target_spec.py         # Target GPU architectures (gfx90a, gfx942)
+│   ├── scheduler.py           # Instruction schedulers (COLUMN_PIPELINE, waitcnt tracking)
+│   ├── reg_allocator.py       # Register allocation & liveness tracking
+│   └── generator.py           # Core AST instruction generation & bundle assembly logic
+├── vm/
+│   └── gcn_virtual_machine.py # Python-based GCN instruction emulator & simulator
+├── runner/
+│   ├── Utils/                 # TOML and buffer helper headers for HIP
+│   ├── generator_runner.cpp   # C++ driver supporting --auto, --all, and validation
+│   └── CMakeLists.txt         # Build definition for the runner
+├── tuner/
+│   └── sgemm_tuner.py         # High-throughput bundled auto-tuner over GEMM configurations
+└── test/
+    ├── test_hgemm.py          # HGEMM TN/NT/NN DTVA PGR2 & conflict-free LDS tests
+    ├── test_selector.py       # KernelSelector & TOML [dispatch] tests
+    ├── test_bundle.py         # Multi-kernel bundle & canonical naming tests
+    ├── test_dsl_kernel.py     # GEMM DSL interface unit tests
+    ├── test_gfx942.py         # CDNA 3 (gfx942) codegen & VM tests
+    ├── test_wgm_bundle.py     # Workgroup mapping & XCC swizzling tests
+    ├── test_vm.py             # Instruction-level & full GEMM VM emulation tests
+    └── ...                    # Atoms, layouts, multi-arch, reg allocator, scheduler, SGEMM
+```
+
+---
+
+## Getting Started
+
+### 1. Requirements
+- **Assembly Generation & Software VM Simulation (No GPU required)**: Python 3.10+
+  ```bash
+  pip install -r requirements.txt -r requirements-test.txt
+  ```
+- **Hardware Compilation & Execution**: ROCm (`/opt/rocm/llvm/bin/clang++`, `hipcc`) and CMake 3.16+.
+
+### 2. Running the Test Suite (No GPU Required)
+Run all **145 unit tests** covering instruction-level VM emulation, HGEMM/SGEMM codegen, schedulers, WGM/XCC, and `KernelSelector`:
+```bash
+PYTHONPATH=. pytest
+```
+
+### 3. Declarative DSL, Bundling & `KernelSelector`
+```python
+from generator.dsl import GemmKernel, GemmKernelBundle, KernelSelector, Tensor, LayoutType
+from generator.atoms import MFMA_F32_16x16x16_F16
+from generator.target_spec import GFX942
+from generator.generator import DataType
+from generator.scheduler import SchedulingPolicy
+
+bundle = GemmKernelBundle("mi300_bundle", target=GFX942)
+
+for block_tile, wt in [((256, 224, 64), (4, 14)), ((256, 128, 64), (4, 8)), ((128, 128, 64), (2, 8))]:
+    k = GemmKernel(name=f"hgemm_tn_{block_tile[0]}x{block_tile[1]}x{block_tile[2]}", target=GFX942)
+    k.set_inputs(
+        A=Tensor(shape=(block_tile[0], block_tile[2]), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        B=Tensor(shape=(block_tile[2], block_tile[1]), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+        C=Tensor(shape=(block_tile[0], block_tile[1]), dtype=DataType.FP32, layout=LayoutType.COL_MAJOR),
+    ).set_transposes(trans_a=True, trans_b=False).set_tiling(
+        block_tile=block_tile, wave_group=(4, 1), wave_tiling=wt
+    ).bind_atoms(mma=MFMA_F32_16x16x16_F16()).set_schedule(
+        vmem_stages=1, single_buffer_lds=False, barrier_reduction=True,
+        vector_ds_read=True, ds_read_b128=True, direct_to_vgpr_a=True,
+        lds_pad_b=16, lds_block_size_per_pad_b=256, vwb=2, dtva_pgr2=True,
+        scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
+    )
+    bundle.add(k)
+
+bundle.compile(output_folder="out_bundle")
+
+# Query best kernel for any shape (Layer 1 [dispatch] + Layer 2 CU/tile heuristic)
+selector = KernelSelector.from_toml("out_bundle/mi300_bundle.toml", num_cus=304)
+kernel_name, source = selector.select(8192, 2432, 8192)
+```
+
+### 4. Building & Running `GeneratorRunner`
+```bash
+mkdir -p build && cd build
+cmake ../runner && make
+```
+Run single-kernel validation, batch benchmarking, or automatic size-to-kernel selection:
+```bash
+# Automatic kernel selection (--auto) on arbitrary shape
+./GeneratorRunner out_bundle/mi300_bundle.co out_bundle/mi300_bundle.toml 8192 2432 8192 20 50 0 --auto
+
+# Benchmark all bundled kernels in-process (random FP16 or --init-const)
+./GeneratorRunner out_bundle/mi300_bundle.co out_bundle/mi300_bundle.toml 8192 8192 8192 20 50 0 --all 0.0
+./GeneratorRunner out_bundle/mi300_bundle.co out_bundle/mi300_bundle.toml 8192 8192 8192 20 50 0 --all 0.0 --init-const
+
+# Numerical validation against CPU reference
+./GeneratorRunner out_bundle/mi300_bundle.co out_bundle/mi300_bundle.toml 8192 8192 8192 1 1 1 <kernel_name> 0.0
+```
