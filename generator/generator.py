@@ -934,8 +934,10 @@ def gemm(
                 context.v_and_b32(Vgpr(vgprs.t_col), 63, Vgpr(vgprs.t_id))          # wt_id
 
                 with alloc_tmp_vgpr(1) as v_k_base:
+                    bpe_log_a = int(math.log2(datatype_size(config.a_type)))
                     context.v_and_b32(v_k_base, 48, Vgpr(vgprs.t_col))              # wt_id & 48
-                    context.v_lshrrev_b32(v_k_base, 1, v_k_base)                    # k_base = (wt_id // 16) * 8
+                    if bpe_log_a > 0:
+                        context.v_lshrrev_b32(v_k_base, bpe_log_a, v_k_base)        # k_base = (wt_id // 16) * (16 // bpe)
 
                     context.v_and_b32(Vgpr(vgprs.t_col), 15, Vgpr(vgprs.t_col))      # wt_id & 15
                     m_per_wave = config.wave_tiling[0] * config.mfma[0]
@@ -954,7 +956,8 @@ def gemm(
                             context.v_add_u32(dst_reg, Vgpr(vgprs.t_row), stmp)
                             context.v_mul_lo_u32(dst_reg, dst_reg, Sgpr(sgprs.stride_a_1))
                             context.v_add_u32(dst_reg, dst_reg, v_k_base)
-                            context.v_lshlrev_b32(dst_reg, 1, dst_reg)
+                            if bpe_log_a > 0:
+                                context.v_lshlrev_b32(dst_reg, bpe_log_a, dst_reg)
         else:
             gl_num_elements_a = config.num_bytes_per_buffer_load[0] // datatype_size(
                 config.a_type
@@ -1617,7 +1620,7 @@ def gemm(
                 Vgpr(vgprs.t_col), int(math.log2(config.mfma[0])), Vgpr(vgprs.wt_id)
             )
             elements_per_lr_a = (
-                8
+                16 // datatype_size(config.a_type)
                 if getattr(config, "ds_read_b128", False)
                 else config.num_elements_per_ds_read[0]
             )
@@ -1673,7 +1676,7 @@ def gemm(
             Vgpr(vgprs.t_row), int(math.log2(config.mfma[1])), Vgpr(vgprs.wt_id)
         )
         elements_per_lr_b = (
-            8
+            16 // datatype_size(config.b_type)
             if (getattr(config, "ds_read_b128", False) or getattr(config, "direct_to_vgpr_a", False))
             else config.num_elements_per_ds_read[1]
         )
@@ -2246,7 +2249,7 @@ def gemm(
 
         def make_mfma_node_list(k: int, u: int, k_a: Optional[int] = None):
             nodes = []
-            lat = 16 if (config.mfma[0] == 16 or config.a_type in (DataType.FP16, DataType.BF16)) else 32
+            lat = 16 if (config.mfma[0] == 16 or config.a_type in (DataType.FP16, DataType.BF16, DataType.FP8)) else 32
             sub_idx = 2 if (config.vector_ds_read and u % 2 == 1) else 0
             actual_k_a = k if k_a is None else k_a
             for j, col in enumerate(agprs.arpgs):

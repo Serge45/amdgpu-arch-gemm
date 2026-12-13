@@ -9,6 +9,7 @@ class DataType(IntEnum):
     FP16 = 1
     BF16 = 2
     INT8 = 3
+    FP8 = 4
 
 
 def datatype_size(dtype: DataType):
@@ -16,7 +17,7 @@ def datatype_size(dtype: DataType):
         return 4
     elif dtype in (DataType.FP16, DataType.BF16):
         return 2
-    elif dtype == DataType.INT8:
+    elif dtype in (DataType.INT8, DataType.FP8):
         return 1
 
     assert False, "unrecognized type"
@@ -193,6 +194,8 @@ class GemmSolutionConfig:
 
     @property
     def num_elements_per_ds_read(self) -> Tuple[int, int]:
+        if self.a_type == DataType.FP8 and self.mfma[3] >= 16:
+            return 8, 8
         if self.a_type in (DataType.FP16, DataType.BF16) and self.mfma[3] >= 8:
             return 4, 4
         return 1, 1
@@ -313,7 +316,7 @@ class GemmSolutionConfig:
                 bank_counts = {}
                 for wt in range(b * threads_per_beat, (b + 1) * threads_per_beat):
                     t_row = wt & (self.mfma[0] - 1)
-                    t_col = (wt // self.mfma[0]) * (self.num_elements_per_ds_read[0] if not vec_ds else 4)
+                    t_col = (wt // self.mfma[0]) * self.num_elements_per_ds_read[0]
                     if is_b128:
                         if not self.trans_a:
                             base_addr = (t_col * stride + t_row * 2) * elem_size
@@ -362,6 +365,7 @@ class GemmSolutionConfig:
             DataType.FP16: "h",
             DataType.BF16: "b",
             DataType.INT8: "i8",
+            DataType.FP8: "fp8",
         }
         p = type_prefixes.get(self.a_type, "custom")
         gemm_type = f"{p}gemm"
@@ -495,7 +499,7 @@ class GemmSolutionConfig:
                 bank_counts = {}
                 for wt in range(b * threads_per_beat, (b + 1) * threads_per_beat):
                     t_col = wt & (self.mfma[1] - 1)
-                    t_row = (wt // self.mfma[1]) * (self.num_elements_per_ds_read[1] if not vec_ds else 4)
+                    t_row = (wt // self.mfma[1]) * self.num_elements_per_ds_read[1]
                     if is_b128:
                         if not self.trans_b:
                             base_addr = (t_col * stride + t_row * 2) * elem_size

@@ -979,6 +979,34 @@ class GpuContext:
         )
 
     @count_gprs
+    def v_mfma_f32_32x32x16_fp8_fp8(
+        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange
+    ):
+        self.instructions.append(
+            [
+                lambda: f"v_mfma_f32_32x32x16_fp8_fp8 {str(acc)}, {str(a)}, {str(b)}, {str(c)}",
+                acc,
+                a,
+                b,
+                c,
+            ]
+        )
+
+    @count_gprs
+    def v_mfma_f32_16x16x32_fp8_fp8(
+        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange
+    ):
+        self.instructions.append(
+            [
+                lambda: f"v_mfma_f32_16x16x32_fp8_fp8 {str(acc)}, {str(a)}, {str(b)}, {str(c)}",
+                acc,
+                a,
+                b,
+                c,
+            ]
+        )
+
+    @count_gprs
     def v_wmma_f32_16x16x16_f16(
         self, dst: VgprRange, src0: VgprRange, src1: VgprRange, src2: VgprRange
     ):
@@ -1002,6 +1030,10 @@ class GpuContext:
             return self.v_mfma_f32_32x32x8bf16_1k if is_bf16 else self.v_mfma_f32_32x32x8f16
         elif mfma == (16, 16, 1, 16):
             return self.v_mfma_f32_16x16x16bf16_1k if is_bf16 else self.v_mfma_f32_16x16x16f16
+        elif mfma == (32, 32, 1, 16):
+            return self.v_mfma_f32_32x32x16_fp8_fp8
+        elif mfma == (16, 16, 1, 32):
+            return self.v_mfma_f32_16x16x32_fp8_fp8
         assert False, f"Unsupported mfma shape: {mfma}"
 
     def materialize(self):

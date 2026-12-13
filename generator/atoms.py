@@ -241,6 +241,68 @@ class MFMA_F32_16x16x16_BF16(MFMA_F32_16x16x16_F16):
         ctx.v_mfma_f32_16x16x16bf16_1k(dst, src_a, src_b, src_c)
 
 
+class MFMA_F32_32x32x16_FP8(MMAAtom):
+    """
+    CDNA3 v_mfma_f32_32x32x16_fp8_fp8 instruction.
+    Computes a 32x32x16 matrix tile for FP8 (E4M3FNUZ) inputs with FP32 accumulation.
+    """
+    name = "v_mfma_f32_32x32x16_fp8_fp8"
+    shape = (32, 32, 1, 16)
+    dtype_a = DataType.FP8
+    dtype_b = DataType.FP8
+    dtype_c = DataType.FP32
+    dest_reg_type = AccVgpr
+    exec_cycles = 32
+    issue_cycles = 4
+
+    def get_thread_coords_a(self, thread_id: int) -> Tuple[int, int]:
+        return thread_id & 31, (thread_id // 32) * 8
+
+    def get_thread_coords_b(self, thread_id: int) -> Tuple[int, int]:
+        return (thread_id // 32) * 8, thread_id & 31
+
+    def emit(
+        self,
+        ctx: GpuContext,
+        dst: Union[AccVgpr, Vgpr, AccVgprRange, VgprRange],
+        src_a: Union[Vgpr, VgprRange],
+        src_b: Union[Vgpr, VgprRange],
+        src_c: Union[AccVgpr, Vgpr, AccVgprRange, VgprRange],
+    ):
+        ctx.v_mfma_f32_32x32x16_fp8_fp8(dst, src_a, src_b, src_c)
+
+
+class MFMA_F32_16x16x32_FP8(MMAAtom):
+    """
+    CDNA3 v_mfma_f32_16x16x32_fp8_fp8 instruction.
+    Computes a 16x16x32 matrix tile for FP8 (E4M3FNUZ) inputs with FP32 accumulation.
+    """
+    name = "v_mfma_f32_16x16x32_fp8_fp8"
+    shape = (16, 16, 1, 32)
+    dtype_a = DataType.FP8
+    dtype_b = DataType.FP8
+    dtype_c = DataType.FP32
+    dest_reg_type = AccVgpr
+    exec_cycles = 16
+    issue_cycles = 2
+
+    def get_thread_coords_a(self, thread_id: int) -> Tuple[int, int]:
+        return thread_id & 15, (thread_id // 16) * 8
+
+    def get_thread_coords_b(self, thread_id: int) -> Tuple[int, int]:
+        return (thread_id // 16) * 8, thread_id & 15
+
+    def emit(
+        self,
+        ctx: GpuContext,
+        dst: Union[AccVgpr, Vgpr, AccVgprRange, VgprRange],
+        src_a: Union[Vgpr, VgprRange],
+        src_b: Union[Vgpr, VgprRange],
+        src_c: Union[AccVgpr, Vgpr, AccVgprRange, VgprRange],
+    ):
+        ctx.v_mfma_f32_16x16x32_fp8_fp8(dst, src_a, src_b, src_c)
+
+
 class WMMA_F32_16x16x16_F16(MMAAtom):
     """
     RDNA 3/4 v_wmma_f32_16x16x16_f16 instruction.
