@@ -1134,3 +1134,15 @@ def test_s_memrealtime():
     # vm cycle should be recorded
     assert vm.s[0] >= 0
 
+
+def test_s_setprio():
+    context = GpuContext()
+    vm = GcnVirtualMachine(104, 256, 64)
+
+    context.s_setprio(1)
+    context.s_setprio(0)
+    asm = "\n".join(inst[0]() for inst in context.instructions)
+    assert "s_setprio 1" in asm
+    assert "s_setprio 0" in asm
+    vm.run(context)
+

@@ -188,6 +188,9 @@ class GcnVirtualMachine:
     def s_barrier(self):
         pass
 
+    def s_setprio(self, prio: int):
+        pass
+
     def s_waitcnt(self, vmcnt: int = None, lgkmcnt: int = None):
         if lgkmcnt is not None:
             lgkmcnt = min(lgkmcnt, 15)
