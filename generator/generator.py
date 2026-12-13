@@ -2040,7 +2040,7 @@ def gemm(
                             if config.num_bytes_per_ds_read[1] == 4
                             else VgprRange(vgprs.valu_b[k][j][0], config.num_bytes_per_ds_read[1] // 4)
                         )
-                    context.mfma_inst(config.mfma, dtype=config.a_type)(
+                    context.mfma_inst(config.mfma, dtype=config.a_type, b_dtype=config.b_type)(
                         AccVgprRange(row, agprs.num_reg_per_thread),
                         src_a,
                         src_b,
@@ -2166,7 +2166,7 @@ def gemm(
                     if config.num_bytes_per_ds_read[1] == 4
                     else VgprRange(vgprs.valu_b[k][j][0], config.num_bytes_per_ds_read[1] // 4)
                 )
-            return lambda: context.mfma_inst(config.mfma, dtype=config.a_type)(
+            return lambda: context.mfma_inst(config.mfma, dtype=config.a_type, b_dtype=config.b_type)(
                 AccVgprRange(row, agprs.num_reg_per_thread),
                 src_a,
                 src_b,
@@ -2249,7 +2249,7 @@ def gemm(
 
         def make_mfma_node_list(k: int, u: int, k_a: Optional[int] = None):
             nodes = []
-            lat = 16 if (config.mfma[0] == 16 or config.a_type in (DataType.FP16, DataType.BF16, DataType.FP8)) else 32
+            lat = 16 if (config.mfma[0] == 16 or config.a_type in (DataType.FP16, DataType.BF16, DataType.FP8, DataType.BF8)) else 32
             sub_idx = 2 if (config.vector_ds_read and u % 2 == 1) else 0
             actual_k_a = k if k_a is None else k_a
             for j, col in enumerate(agprs.arpgs):

@@ -716,6 +716,20 @@ class GcnVirtualMachine:
             return sign * mant * (2.0 ** -10)
         return sign * (2.0 ** (exp - 8)) * (1.0 + mant / 8.0)
 
+    @staticmethod
+    def _unpack_bf8_e5m2_fnuz(u8: int) -> float:
+        b = u8 & 0xFF
+        if b == 0x80:
+            return float("nan")
+        if b == 0x00:
+            return 0.0
+        sign = -1.0 if (b & 0x80) else 1.0
+        exp = (b >> 2) & 0x1F
+        mant = b & 0x3
+        if exp == 0:
+            return sign * mant * (2.0 ** -17)
+        return sign * (2.0 ** (exp - 16)) * (1.0 + mant / 4.0)
+
     def _emulate_mfma_32x32x8_16bit(
         self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange, unpack_fn
     ):
@@ -818,10 +832,9 @@ class GcnVirtualMachine:
         """Emulates CDNA v_mfma_f32_16x16x16bf16_1k across 64 threads in Wave64."""
         self._emulate_mfma_16x16x16_16bit(acc, a, b, c, self._unpack_bf16)
 
-    def v_mfma_f32_32x32x16_fp8_fp8(
-        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange
+    def _emulate_mfma_32x32x16_8bit(
+        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange, unpack_a, unpack_b
     ):
-        """Emulates CDNA3 v_mfma_f32_32x32x16_fp8_fp8 across 64 threads in Wave64."""
         a_indices = [reg.index for reg in a.split()]
         b_indices = [reg.index for reg in b.split()]
         dst_acc_indices = [i.index for i in acc.split()]
@@ -833,7 +846,7 @@ class GcnVirtualMachine:
             for r_idx in range(len(a_indices)):
                 val_u32 = self.v[a_indices[r_idx]][lane]
                 for byte_i in range(4):
-                    mat_a[row, k_base + r_idx * 4 + byte_i] = self._unpack_fp8_e4m3_fnuz(
+                    mat_a[row, k_base + r_idx * 4 + byte_i] = unpack_a(
                         (val_u32 >> (byte_i * 8)) & 0xFF
                     )
 
@@ -844,7 +857,7 @@ class GcnVirtualMachine:
             for r_idx in range(len(b_indices)):
                 val_u32 = self.v[b_indices[r_idx]][lane]
                 for byte_i in range(4):
-                    mat_b[k_base + r_idx * 4 + byte_i, col] = self._unpack_fp8_e4m3_fnuz(
+                    mat_b[k_base + r_idx * 4 + byte_i, col] = unpack_b(
                         (val_u32 >> (byte_i * 8)) & 0xFF
                     )
 
@@ -862,10 +875,9 @@ class GcnVirtualMachine:
                 val = int.from_bytes(struct.pack("f", float(x)), "little")
                 self.a[dst_acc_indices[accvgpr_idx]][lane_idx] = val
 
-    def v_mfma_f32_16x16x32_fp8_fp8(
-        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange
+    def _emulate_mfma_16x16x32_8bit(
+        self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange, unpack_a, unpack_b
     ):
-        """Emulates CDNA3 v_mfma_f32_16x16x32_fp8_fp8 across 64 threads in Wave64."""
         a_indices = [reg.index for reg in a.split()]
         b_indices = [reg.index for reg in b.split()]
         dst_acc_indices = [i.index for i in acc.split()]
@@ -877,7 +889,7 @@ class GcnVirtualMachine:
             for r_idx in range(len(a_indices)):
                 val_u32 = self.v[a_indices[r_idx]][lane]
                 for byte_i in range(4):
-                    mat_a[row, k_base + r_idx * 4 + byte_i] = self._unpack_fp8_e4m3_fnuz(
+                    mat_a[row, k_base + r_idx * 4 + byte_i] = unpack_a(
                         (val_u32 >> (byte_i * 8)) & 0xFF
                     )
 
@@ -888,7 +900,7 @@ class GcnVirtualMachine:
             for r_idx in range(len(b_indices)):
                 val_u32 = self.v[b_indices[r_idx]][lane]
                 for byte_i in range(4):
-                    mat_b[k_base + r_idx * 4 + byte_i, col] = self._unpack_fp8_e4m3_fnuz(
+                    mat_b[k_base + r_idx * 4 + byte_i, col] = unpack_b(
                         (val_u32 >> (byte_i * 8)) & 0xFF
                     )
 
@@ -905,6 +917,38 @@ class GcnVirtualMachine:
                 assert lane_idx < self.wavefront_size
                 val = int.from_bytes(struct.pack("f", float(x)), "little")
                 self.a[dst_acc_indices[accvgpr_idx]][lane_idx] = val
+
+    def v_mfma_f32_32x32x16_fp8_fp8(self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange):
+        """Emulates CDNA3 v_mfma_f32_32x32x16_fp8_fp8 across 64 threads in Wave64."""
+        self._emulate_mfma_32x32x16_8bit(acc, a, b, c, self._unpack_fp8_e4m3_fnuz, self._unpack_fp8_e4m3_fnuz)
+
+    def v_mfma_f32_32x32x16_bf8_bf8(self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange):
+        """Emulates CDNA3 v_mfma_f32_32x32x16_bf8_bf8 across 64 threads in Wave64."""
+        self._emulate_mfma_32x32x16_8bit(acc, a, b, c, self._unpack_bf8_e5m2_fnuz, self._unpack_bf8_e5m2_fnuz)
+
+    def v_mfma_f32_32x32x16_fp8_bf8(self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange):
+        """Emulates CDNA3 v_mfma_f32_32x32x16_fp8_bf8 across 64 threads in Wave64."""
+        self._emulate_mfma_32x32x16_8bit(acc, a, b, c, self._unpack_fp8_e4m3_fnuz, self._unpack_bf8_e5m2_fnuz)
+
+    def v_mfma_f32_32x32x16_bf8_fp8(self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange):
+        """Emulates CDNA3 v_mfma_f32_32x32x16_bf8_fp8 across 64 threads in Wave64."""
+        self._emulate_mfma_32x32x16_8bit(acc, a, b, c, self._unpack_bf8_e5m2_fnuz, self._unpack_fp8_e4m3_fnuz)
+
+    def v_mfma_f32_16x16x32_fp8_fp8(self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange):
+        """Emulates CDNA3 v_mfma_f32_16x16x32_fp8_fp8 across 64 threads in Wave64."""
+        self._emulate_mfma_16x16x32_8bit(acc, a, b, c, self._unpack_fp8_e4m3_fnuz, self._unpack_fp8_e4m3_fnuz)
+
+    def v_mfma_f32_16x16x32_bf8_bf8(self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange):
+        """Emulates CDNA3 v_mfma_f32_16x16x32_bf8_bf8 across 64 threads in Wave64."""
+        self._emulate_mfma_16x16x32_8bit(acc, a, b, c, self._unpack_bf8_e5m2_fnuz, self._unpack_bf8_e5m2_fnuz)
+
+    def v_mfma_f32_16x16x32_fp8_bf8(self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange):
+        """Emulates CDNA3 v_mfma_f32_16x16x32_fp8_bf8 across 64 threads in Wave64."""
+        self._emulate_mfma_16x16x32_8bit(acc, a, b, c, self._unpack_fp8_e4m3_fnuz, self._unpack_bf8_e5m2_fnuz)
+
+    def v_mfma_f32_16x16x32_bf8_fp8(self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange):
+        """Emulates CDNA3 v_mfma_f32_16x16x32_bf8_fp8 across 64 threads in Wave64."""
+        self._emulate_mfma_16x16x32_8bit(acc, a, b, c, self._unpack_bf8_e5m2_fnuz, self._unpack_fp8_e4m3_fnuz)
 
     def v_wmma_f32_16x16x16_f16(
         self, dst: VgprRange, a: VgprRange, b: VgprRange, c: VgprRange

@@ -10,6 +10,7 @@ class DataType(IntEnum):
     BF16 = 2
     INT8 = 3
     FP8 = 4
+    BF8 = 5
 
 
 def datatype_size(dtype: DataType):
@@ -17,7 +18,7 @@ def datatype_size(dtype: DataType):
         return 4
     elif dtype in (DataType.FP16, DataType.BF16):
         return 2
-    elif dtype in (DataType.INT8, DataType.FP8):
+    elif dtype in (DataType.INT8, DataType.FP8, DataType.BF8):
         return 1
 
     assert False, "unrecognized type"
@@ -194,7 +195,7 @@ class GemmSolutionConfig:
 
     @property
     def num_elements_per_ds_read(self) -> Tuple[int, int]:
-        if self.a_type == DataType.FP8 and self.mfma[3] >= 16:
+        if self.a_type in (DataType.FP8, DataType.BF8) and self.mfma[3] >= 16:
             return 8, 8
         if self.a_type in (DataType.FP16, DataType.BF16) and self.mfma[3] >= 8:
             return 4, 4
@@ -366,9 +367,11 @@ class GemmSolutionConfig:
             DataType.BF16: "b",
             DataType.INT8: "i8",
             DataType.FP8: "fp8",
+            DataType.BF8: "bf8",
         }
-        p = type_prefixes.get(self.a_type, "custom")
-        gemm_type = f"{p}gemm"
+        pa = type_prefixes.get(self.a_type, "custom")
+        pb = type_prefixes.get(self.b_type, "custom")
+        gemm_type = f"{pa}gemm" if self.a_type == self.b_type else f"{pa}_{pb}_gemm"
 
         ta = "t" if self.trans_a else "n"
         tb = "t" if self.trans_b else "n"

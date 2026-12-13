@@ -303,6 +303,60 @@ class MFMA_F32_16x16x32_FP8(MMAAtom):
         ctx.v_mfma_f32_16x16x32_fp8_fp8(dst, src_a, src_b, src_c)
 
 
+class MFMA_F32_32x32x16_BF8(MFMA_F32_32x32x16_FP8):
+    name = "v_mfma_f32_32x32x16_bf8_bf8"
+    dtype_a = DataType.BF8
+    dtype_b = DataType.BF8
+
+    def emit(self, ctx, dst, src_a, src_b, src_c):
+        ctx.v_mfma_f32_32x32x16_bf8_bf8(dst, src_a, src_b, src_c)
+
+
+class MFMA_F32_32x32x16_FP8_BF8(MFMA_F32_32x32x16_FP8):
+    name = "v_mfma_f32_32x32x16_fp8_bf8"
+    dtype_a = DataType.FP8
+    dtype_b = DataType.BF8
+
+    def emit(self, ctx, dst, src_a, src_b, src_c):
+        ctx.v_mfma_f32_32x32x16_fp8_bf8(dst, src_a, src_b, src_c)
+
+
+class MFMA_F32_32x32x16_BF8_FP8(MFMA_F32_32x32x16_FP8):
+    name = "v_mfma_f32_32x32x16_bf8_fp8"
+    dtype_a = DataType.BF8
+    dtype_b = DataType.FP8
+
+    def emit(self, ctx, dst, src_a, src_b, src_c):
+        ctx.v_mfma_f32_32x32x16_bf8_fp8(dst, src_a, src_b, src_c)
+
+
+class MFMA_F32_16x16x32_BF8(MFMA_F32_16x16x32_FP8):
+    name = "v_mfma_f32_16x16x32_bf8_bf8"
+    dtype_a = DataType.BF8
+    dtype_b = DataType.BF8
+
+    def emit(self, ctx, dst, src_a, src_b, src_c):
+        ctx.v_mfma_f32_16x16x32_bf8_bf8(dst, src_a, src_b, src_c)
+
+
+class MFMA_F32_16x16x32_FP8_BF8(MFMA_F32_16x16x32_FP8):
+    name = "v_mfma_f32_16x16x32_fp8_bf8"
+    dtype_a = DataType.FP8
+    dtype_b = DataType.BF8
+
+    def emit(self, ctx, dst, src_a, src_b, src_c):
+        ctx.v_mfma_f32_16x16x32_fp8_bf8(dst, src_a, src_b, src_c)
+
+
+class MFMA_F32_16x16x32_BF8_FP8(MFMA_F32_16x16x32_FP8):
+    name = "v_mfma_f32_16x16x32_bf8_fp8"
+    dtype_a = DataType.BF8
+    dtype_b = DataType.FP8
+
+    def emit(self, ctx, dst, src_a, src_b, src_c):
+        ctx.v_mfma_f32_16x16x32_bf8_fp8(dst, src_a, src_b, src_c)
+
+
 class WMMA_F32_16x16x16_F16(MMAAtom):
     """
     RDNA 3/4 v_wmma_f32_16x16x16_f16 instruction.
