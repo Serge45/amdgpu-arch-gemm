@@ -57,11 +57,19 @@ class GemmKernelBundle:
         self.name = name
         self.target = target
         self.kernels: Dict[str, GemmKernel] = {}
+        self.dispatch: Dict[str, str] = {}
 
     def add(self, kernel: GemmKernel) -> GemmKernelBundle:
         """Adds a GemmKernel to the bundle. Uses kernel.kernel_name as key."""
         kernel_name = kernel.kernel_name
         self.kernels[kernel_name] = kernel
+        return self
+
+    def set_dispatch(self, m: int, n: int, k: int, kernel_name: str) -> GemmKernelBundle:
+        """Registers an exact Size -> Kernel dispatch entry for the bundle TOML."""
+        if kernel_name not in self.kernels:
+            raise ValueError(f"Kernel '{kernel_name}' is not in bundle")
+        self.dispatch[f"{m}x{n}x{k}"] = kernel_name
         return self
 
     def get(self, name: str) -> Optional[GemmKernel]:
@@ -105,7 +113,7 @@ class GemmKernelBundle:
             name: k.to_gemm_solution_config()[0]
             for name, k in self.kernels.items()
         }
-        return compile_bundle(self.name, bundle_asm, arch_str, output_folder, configs)
+        return compile_bundle(self.name, bundle_asm, arch_str, output_folder, configs, dispatch=self.dispatch)
 
     def benchmark(
         self,

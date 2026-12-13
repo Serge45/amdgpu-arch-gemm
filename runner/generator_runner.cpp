@@ -196,6 +196,70 @@ AsmKernelConfig getAsmKernelConfig(const std::string &path) {
     return configs.begin()->second;
 }
 
+std::map<std::string, std::string> getDispatchMap(const std::string &path) {
+    std::map<std::string, std::string> dispatch;
+    auto rawData = toml::parse_file(path);
+    if (auto *dispTable = rawData["dispatch"].as_table()) {
+        for (const auto &[key, node] : *dispTable) {
+            if (auto val = node.value<std::string>()) {
+                dispatch[std::string(key.str())] = *val;
+            }
+        }
+    }
+    return dispatch;
+}
+
+std::string selectBestKernel(
+    const std::map<std::string, AsmKernelConfig> &configs,
+    const std::map<std::string, std::string> &dispatchMap,
+    uint32_t m,
+    uint32_t n,
+    uint32_t k,
+    int numCUs,
+    std::string &sourceOut
+) {
+    const std::string key = std::to_string(m) + "x" + std::to_string(n) + "x" + std::to_string(k);
+    auto it = dispatchMap.find(key);
+    if (it != dispatchMap.end() && configs.count(it->second)) {
+        sourceOut = "dispatch";
+        return it->second;
+    }
+
+    std::vector<std::pair<std::string, AsmKernelConfig>> eligible;
+    for (const auto &[name, cfg] : configs) {
+        if (cfg.depthK > 0 && (k % cfg.depthK) != 0) continue;
+        eligible.emplace_back(name, cfg);
+    }
+    if (eligible.empty()) {
+        for (const auto &[name, cfg] : configs) eligible.emplace_back(name, cfg);
+    }
+
+    std::string bestName = eligible.front().first;
+    double bestScore = -1.0;
+    const int cus = std::max(1, numCUs);
+    for (const auto &[name, cfg] : eligible) {
+        const uint64_t bm = static_cast<uint64_t>(std::get<0>(cfg.mfma)) * std::get<0>(cfg.waveGroup) * std::get<0>(cfg.waveTiling);
+        const uint64_t bn = static_cast<uint64_t>(std::get<1>(cfg.mfma)) * std::get<1>(cfg.waveGroup) * std::get<1>(cfg.waveTiling);
+        const uint64_t gridM = (m + bm - 1) / bm;
+        const uint64_t gridN = (n + bn - 1) / bn;
+        const uint64_t grid = gridM * gridN;
+        const uint64_t waves = (grid + cus - 1) / cus;
+        const double cuEff = static_cast<double>(grid) / static_cast<double>(waves * cus);
+        const double tileEff = static_cast<double>(static_cast<uint64_t>(m) * n) / static_cast<double>(gridM * bm * gridN * bn);
+        const double ai = static_cast<double>(bm * bn) / static_cast<double>(bm + bn);
+        const double aiFactor = 0.85 + 0.15 * std::min(ai / 120.0, 1.0);
+        const bool preferXcc = (waves <= 2 || m < n);
+        const double xccTie = ((cfg.wgmXcc > 1) == preferXcc) ? 1e-4 : 0.0;
+        const double score = cuEff * tileEff * aiFactor + xccTie;
+        if (score > bestScore) {
+            bestScore = score;
+            bestName = name;
+        }
+    }
+    sourceOut = "heuristic";
+    return bestName;
+}
+
 using AsmLaunchArgs = std::tuple<KernelArguments, int, int, int, int, int, int, int, int, int>;
 AsmLaunchArgs makeKernelArguments(const AsmKernelConfig &config, const void *a, const void *b, const void *c, void *d, float alpha, float beta, uint32_t m, uint32_t n, uint32_t k) {
     const auto mt0 = std::get<0>(config.mfma) * std::get<0>(config.waveGroup) * std::get<0>(config.waveTiling);
@@ -257,7 +321,7 @@ hipError_t launchASMKernel(hipFunction_t func, AsmKernelConfig &config, const vo
 
 int main(int argc, char **argv) {
     if (argc <= 8) {
-        std::cerr << "Usage: " << argv[0] << " <coPath> <tomlPath> <m> <n> <k> <warmupRuns> <numRuns> <validation> [kernel_name|--all] [beta] [--init-const]\n";
+        std::cerr << "Usage: " << argv[0] << " <coPath> <tomlPath> <m> <n> <k> <warmupRuns> <numRuns> <validation> [kernel_name|--all|--auto] [beta] [--init-const]\n";
         return -1;
     }
 
@@ -289,6 +353,16 @@ int main(int argc, char **argv) {
     const uint32_t m = std::atoi(argv[3]);
     const uint32_t n = std::atoi(argv[4]);
     const uint32_t k = std::atoi(argv[5]);
+
+    if (targetKernel == "--auto") {
+        auto dispatchMap = getDispatchMap(argv[2]);
+        int numCUs = 304;
+        (void)hipDeviceGetAttribute(&numCUs, hipDeviceAttributeMultiprocessorCount, 0);
+        std::string source;
+        targetKernel = selectBestKernel(allConfigs, dispatchMap, m, n, k, numCUs, source);
+        std::cout << "[AUTO_SELECT] M=" << m << " N=" << n << " K=" << k
+                  << " -> " << targetKernel << " (source: " << source << ", CUs: " << numCUs << ")\n";
+    }
     std::vector<float> cpuA(m * k, 1);
     std::vector<float> cpuB(k * n, 1);
     std::vector<float> cpuC(m * n, 0);

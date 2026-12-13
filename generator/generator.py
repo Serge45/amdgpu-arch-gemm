@@ -5264,6 +5264,7 @@ def compile_bundle(
     arch: str,
     output_folder: str,
     configs: Dict[str, GemmSolutionConfig],
+    dispatch: Optional[Dict[str, str]] = None,
 ) -> int:
     import os
     os.makedirs(output_folder, exist_ok=True)
@@ -5311,6 +5312,8 @@ def compile_bundle(
     toml_dict = {
         "kernels": {name: cfg.to_dict() for name, cfg in configs.items()}
     }
+    if dispatch:
+        toml_dict["dispatch"] = dict(dispatch)
     with open(toml_file, "wb") as f:
         tomli_w.dump(toml_dict, f)
 
