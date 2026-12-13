@@ -2890,7 +2890,7 @@ def gemm(
                 else:
                     gl_increments_b()
 
-                if getattr(config, "dtva_pgr2", False):
+                if getattr(config, "dtva_pgr2", False) and not (not config.single_buffer_lds and getattr(config, "ds_read_b128", False) and not getattr(config, "split_lds_read_b64", False)):
                     context.comment("DTVA PGR2 prefetch: issue Tile 1 A pair 0 -> valu_a[2]")
                     for inst in gl_a_pair_gen(0, const_base=0, target_buf_idx=2):
                         inst()
@@ -2937,7 +2937,7 @@ def gemm(
                 context.comment("PGR2 DTVA prefetch: issue Tile 1 B -> gl_data_b[0] (VGPR staged)")
                 gl_b(0)
 
-                if getattr(config, "dtva_pgr2", False):
+                if getattr(config, "dtva_pgr2", False) and not (not config.single_buffer_lds and getattr(config, "ds_read_b128", False) and not getattr(config, "split_lds_read_b64", False)):
                     context.comment("DTVA PGR2 prefetch: issue Tile 1 A pair 0 -> valu_a[2]")
                     for inst in gl_a_pair_gen(0, const_base=0, target_buf_idx=2):
                         inst()
@@ -3962,7 +3962,10 @@ def gemm(
                                     n_loads_a = 2 * config.wave_tiling[0]
                                     n_loads_b = len(vgprs.lw_addr_b)
                                     if getattr(config, "dtva_pgr2", False):
-                                        step_wait = (n_loads_a + 2 * n_loads_b) if not config.single_buffer_lds else (n_loads_a + n_loads_b)
+                                        if not config.single_buffer_lds and getattr(config, "ds_read_b128", False) and not getattr(config, "split_lds_read_b64", False):
+                                            step_wait = n_loads_b
+                                        else:
+                                            step_wait = (n_loads_a + 2 * n_loads_b) if not config.single_buffer_lds else (n_loads_a + n_loads_b)
                                     else:
                                         step_wait = (n_loads_a // 2) + n_loads_b
                                     # For COLUMN_PIPELINE, step_wait will be handled inside schedule_loop_step at col 0
@@ -4022,7 +4025,22 @@ def gemm(
                             else:
                                 if getattr(config, "dtva_pgr2", False):
                                     tile_k_bytes = config.depth_k * datatype_size(config.a_type)
-                                    if u == 0:
+                                    if not config.single_buffer_lds and getattr(config, "ds_read_b128", False) and not getattr(config, "split_lds_read_b64", False):
+                                        wt0 = config.wave_tiling[0]
+                                        half_rows = wt0 // 2
+                                        if u == 0:
+                                            gl_a_insts = []
+                                            for r in range(half_rows):
+                                                gl_a_insts.extend(gl_a_chunk_gen(a_load_base + 0, 0, r, 1, const_base=0))
+                                                gl_a_insts.extend(gl_a_chunk_gen(a_load_base + 1, 1, r, 1, const_base=0))
+                                        elif u == 1:
+                                            gl_a_insts = []
+                                            for r in range(half_rows, wt0):
+                                                gl_a_insts.extend(gl_a_chunk_gen(a_load_base + 0, 0, r, 1, const_base=0))
+                                                gl_a_insts.extend(gl_a_chunk_gen(a_load_base + 1, 1, r, 1, const_base=0))
+                                        else:
+                                            gl_a_insts = []
+                                    elif u == 0:
                                         # Issue next tile's pair 1 into the other buffer's second slot (retired at u=3 of prev iter)
                                         gl_a_insts = list(gl_a_pair_gen(1, const_base=0, target_buf_idx=a_load_base + 1))
                                     elif u == 2:
@@ -4083,7 +4101,10 @@ def gemm(
                                 ]
                                 if getattr(config, "direct_to_vgpr_a", False):
                                     if not config.single_buffer_lds:
-                                        vmcnt_wait_val = (2 * config.wave_tiling[0] + len(vgprs.lw_addr_b)) if (getattr(config, "dtva_pgr2", False) or iter_k > 0) else (config.wave_tiling[0] + len(vgprs.lw_addr_b))
+                                        if getattr(config, "dtva_pgr2", False) and getattr(config, "ds_read_b128", False) and not getattr(config, "split_lds_read_b64", False):
+                                            vmcnt_wait_val = None
+                                        else:
+                                            vmcnt_wait_val = (2 * config.wave_tiling[0] + len(vgprs.lw_addr_b)) if (getattr(config, "dtva_pgr2", False) or iter_k > 0) else (config.wave_tiling[0] + len(vgprs.lw_addr_b))
                                     else:
                                         if not config.trans_a:
                                             vmcnt_wait_val = 16 if iter_k == 0 else None

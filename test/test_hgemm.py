@@ -1342,7 +1342,7 @@ def test_hgemm_dtva_pgr2_double_buffer_lds():
     )
 
     asm = kernel.generate_assembly()
-    assert "PGR2 DTVA prefetch: issue Tile 1 A pair 0" in asm or "DTVA PGR2 prefetch: issue Tile 1 A" in asm
+    assert "PGR2 DTVA prefetch: issue Tile 1 B" in asm
     assert "ds_write_b32" in asm
 
     # Verify that there is exactly 1 s_barrier per unrolled K tile (2 in 2-unrolled outer_loop)
@@ -1518,10 +1518,9 @@ def test_hgemm_tn_pad4_conflict_free():
 
     asm = kernel.generate_assembly()
     assert "ds_read_b128" in asm
-    assert "s_waitcnt vmcnt(22)" in asm
-    assert asm.count("vmcnt(22)") == 2
-    assert "s_waitcnt vmcnt(15)" in asm
-    assert asm.count("vmcnt(15)") == 2
+    assert "s_waitcnt vmcnt(7)" in asm
+    assert asm.count("vmcnt(7)") == 2
+    assert "vmcnt(15)" not in asm
     config, _ = kernel.to_gemm_solution_config()
     assert config.lds_pad_b == 4
     assert config.lds_usage_bytes == 60928, f"Expected 60928 bytes, got {config.lds_usage_bytes}"
