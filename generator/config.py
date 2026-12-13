@@ -91,7 +91,11 @@ class GemmSolutionConfig:
         split_lds_read_b64: bool = False,
         vwb: int = 1,
         dtva_pgr2: bool = False,
+        activation: str = "none",
     ):
+        act = (activation or "none").lower()
+        assert act in ("none", "relu", "silu", "gelu"), f"Unsupported activation: {activation}"
+        self.activation = act
         self.dtva_pgr2 = dtva_pgr2
         self.split_lds_write_b32 = split_lds_write_b32
         self.split_lds_write_b64 = split_lds_write_b64
@@ -380,8 +384,10 @@ class GemmSolutionConfig:
         wgmxcc_str = f"_wgmxcc{self.wgm_xcc}" if getattr(self, "wgm_xcc", 1) > 1 else ""
         dtva_str = "_dtva" if getattr(self, "direct_to_vgpr_a", False) else ""
         su_str = f"_su{self.stagger_u}" if getattr(self, "stagger_u", 0) > 0 else ""
+        act = getattr(self, "activation", "none")
+        act_str = f"_{act}" if act != "none" else ""
 
-        return f"{gemm_type}_{layout_str}_{tile_str}_{wg_str}_{wt_str}_{mfma_str}_{buf_str}_{vs_str}{wgm_str}{wgmxcc_str}{dtva_str}{su_str}"
+        return f"{gemm_type}_{layout_str}_{tile_str}_{wg_str}_{wt_str}_{mfma_str}_{buf_str}_{vs_str}{wgm_str}{wgmxcc_str}{dtva_str}{su_str}{act_str}"
 
     def to_dict(self) -> Dict:
         return {
@@ -406,6 +412,7 @@ class GemmSolutionConfig:
             "single_lds_base": getattr(self, "single_lds_base", False),
             "direct_to_vgpr_a": getattr(self, "direct_to_vgpr_a", False),
             "dtva_pgr2": getattr(self, "dtva_pgr2", False),
+            "activation": getattr(self, "activation", "none"),
             "split_lds_write_b32": getattr(self, "split_lds_write_b32", False),
             "split_lds_write_b64": getattr(self, "split_lds_write_b64", False),
             "split_lds_read_b64": getattr(self, "split_lds_read_b64", False),
@@ -442,6 +449,7 @@ class GemmSolutionConfig:
         self.direct_to_vgpr_a = d.get("direct_to_vgpr_a", False)
         self.lds_block_size_per_pad_b = d.get("lds_block_size_per_pad_b", 0)
         self.dtva_pgr2 = d.get("dtva_pgr2", False)
+        self.activation = d.get("activation", "none").lower()
         self.split_lds_write_b32 = d.get("split_lds_write_b32", False)
         self.split_lds_write_b64 = d.get("split_lds_write_b64", False)
         self.split_lds_read_b64 = d.get("split_lds_read_b64", False)

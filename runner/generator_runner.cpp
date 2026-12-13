@@ -10,6 +10,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/device_functions.h>
 #include <hip/hip_ext.h>
+#include <cmath>
 #include <cstring>
 #include "Utils/KernelArguments.hpp"
 #include "Utils/Math.hpp"
@@ -148,7 +149,15 @@ struct AsmKernelConfig {
     int wgm;
     int wgmXcc;
     int staggerU;
+    std::string activation = "none";
 };
+
+inline float applyActivation(float x, const std::string &act) {
+    if (act == "relu") return x > 0.0f ? x : 0.0f;
+    if (act == "silu") return x / (1.0f + std::exp(-x));
+    if (act == "gelu") return x / (1.0f + std::exp(-1.702f * x));
+    return x;
+}
 
 AsmKernelConfig parseKernelConfigFromTable(const toml::table &tbl, const std::string &defaultName = "") {
     AsmKernelConfig config;
@@ -161,6 +170,7 @@ AsmKernelConfig parseKernelConfigFromTable(const toml::table &tbl, const std::st
     config.bType = tbl["b_type"].value_or(0);
     config.cdType = tbl["cd_type"].value_or(0);
     config.scalarType = tbl["scalar_type"].value_or(0);
+    config.activation = tbl["activation"].value_or(std::string("none"));
 
     if (auto *rawMfma = tbl["mfma"].as_array()) {
         std::get<0>(config.mfma) = rawMfma->get(0)->value_or(32);
@@ -521,6 +531,7 @@ int main(int argc, char **argv) {
         bool cachedTransA = false;
         bool cachedTransB = false;
         uint32_t cachedAType = 0;
+        std::string cachedActivation = "";
 
         for (auto &[kName, cfg] : allConfigs) {
             hipFunction_t func;
@@ -568,7 +579,7 @@ int main(int argc, char **argv) {
             std::cout << "[BATCH_BENCH] " << kName << " | " << avgMs << " ms | " << gf << " Gflops\n";
 
             if (validation) {
-                if (!cpuD_computed || cachedTransA != cfg.transA || cachedTransB != cfg.transB || cachedAType != cfg.aType) {
+                if (!cpuD_computed || cachedTransA != cfg.transA || cachedTransB != cfg.transB || cachedAType != cfg.aType || cachedActivation != cfg.activation) {
                     if (cfg.aType == 1) {
                         cpuGemmTyped(cpuA_half.data(), cpuB_half.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, cfg.transA, cfg.transB);
                     } else if (cfg.aType == 2) {
@@ -576,10 +587,18 @@ int main(int argc, char **argv) {
                     } else {
                         cpuGemmTyped(cpuA.data(), cpuB.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, cfg.transA, cfg.transB);
                     }
+                    if (cfg.activation != "none") {
+                        const std::string actName = cfg.activation;
+                        #pragma omp parallel for schedule(static)
+                        for (size_t i = 0; i < cpuD.size(); ++i) {
+                            cpuD[i] = applyActivation(cpuD[i], actName);
+                        }
+                    }
                     cpuD_computed = true;
                     cachedTransA = cfg.transA;
                     cachedTransB = cfg.transB;
                     cachedAType = cfg.aType;
+                    cachedActivation = cfg.activation;
                 }
                 std::vector<float> gpuResult(m * n, 0);
                 err = hipMemcpyDtoH(gpuResult.data(), gpuD, m * n * sizeof(float));
@@ -668,6 +687,12 @@ int main(int argc, char **argv) {
                 cpuGemmTyped(cpuA_bf16.data(), cpuB_bf16.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, gemmConfig.transA, gemmConfig.transB);
             } else {
                 cpuGemmTyped(cpuA.data(), cpuB.data(), cpuC.data(), cpuD.data(), alpha, beta, m, n, k, gemmConfig.transA, gemmConfig.transB);
+            }
+            if (gemmConfig.activation != "none") {
+                #pragma omp parallel for schedule(static)
+                for (size_t i = 0; i < cpuD.size(); ++i) {
+                    cpuD[i] = applyActivation(cpuD[i], gemmConfig.activation);
+                }
             }
             std::vector<float> gpuResult(m * n, 0);
             err = hipMemcpyDtoH(gpuResult.data(), gpuD, m * n * sizeof(float));

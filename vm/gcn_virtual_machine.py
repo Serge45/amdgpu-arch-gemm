@@ -191,6 +191,9 @@ class GcnVirtualMachine:
     def s_setprio(self, prio: int):
         pass
 
+    def s_nop(self, imm: int = 0):
+        pass
+
     def s_waitcnt(self, vmcnt: int = None, lgkmcnt: int = None):
         if lgkmcnt is not None:
             lgkmcnt = min(lgkmcnt, 15)
@@ -289,7 +292,7 @@ class GcnVirtualMachine:
     def gpr_val_to_float(v: int) -> float:
         return struct.unpack("f", int.to_bytes(v, 4, "little"))[0]
 
-    def v_mul_f32(self, dst: Vgpr, src0: Vgpr | float, src1: Sgpr | Vgpr | float):
+    def v_mul_f32(self, dst: Vgpr, src0: Vgpr | Sgpr | float, src1: Sgpr | Vgpr | float):
         val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(src1)
         val0, val1 = [
             GcnVirtualMachine.gpr_val_to_float(val0[i])
@@ -300,6 +303,34 @@ class GcnVirtualMachine:
         ]
         for i in range(self.wavefront_size):
             self.v[dst.index][i] = GcnVirtualMachine.float_to_gpr_val(val0[i] * val1[i])
+
+    def v_add_f32(self, dst: Vgpr, src0: Vgpr | Sgpr | float, src1: Sgpr | Vgpr | float):
+        val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(src1)
+        for i in range(self.wavefront_size):
+            f0 = GcnVirtualMachine.gpr_val_to_float(val0[i])
+            f1 = GcnVirtualMachine.gpr_val_to_float(val1[i])
+            self.v[dst.index][i] = GcnVirtualMachine.float_to_gpr_val(f0 + f1)
+
+    def v_max_f32(self, dst: Vgpr, src0: Vgpr | Sgpr | float, src1: Sgpr | Vgpr | float):
+        val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(src1)
+        for i in range(self.wavefront_size):
+            f0 = GcnVirtualMachine.gpr_val_to_float(val0[i])
+            f1 = GcnVirtualMachine.gpr_val_to_float(val1[i])
+            self.v[dst.index][i] = GcnVirtualMachine.float_to_gpr_val(max(f0, f1))
+
+    def v_exp_f32(self, dst: Vgpr, src: Vgpr | Sgpr | float):
+        val0 = self._get_v_inst_src_val(src)
+        for i in range(self.wavefront_size):
+            f0 = GcnVirtualMachine.gpr_val_to_float(val0[i])
+            res = 0.0 if f0 < -126.0 else (float("inf") if f0 > 128.0 else (2.0 ** f0))
+            self.v[dst.index][i] = GcnVirtualMachine.float_to_gpr_val(res)
+
+    def v_rcp_f32(self, dst: Vgpr, src: Vgpr | Sgpr | float):
+        val0 = self._get_v_inst_src_val(src)
+        for i in range(self.wavefront_size):
+            f0 = GcnVirtualMachine.gpr_val_to_float(val0[i])
+            res = float("inf") if f0 == 0.0 else (1.0 / f0)
+            self.v[dst.index][i] = GcnVirtualMachine.float_to_gpr_val(res)
 
     def v_fma_f32(
         self,

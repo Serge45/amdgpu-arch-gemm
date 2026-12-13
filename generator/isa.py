@@ -710,6 +710,9 @@ class GpuContext:
         assert 0 <= prio <= 3, f"s_setprio priority must be in [0, 3], got {prio}"
         self.instructions.append([lambda: f"s_setprio {prio}", prio])
 
+    def s_nop(self, imm: int = 0):
+        self.instructions.append([lambda: f"s_nop {imm}", imm])
+
     def s_endpgm(self):
         self.instructions.append([lambda: "s_endpgm"])
 
@@ -785,13 +788,55 @@ class GpuContext:
         )
 
     @count_gprs
-    def v_mul_f32(self, dst: Vgpr, src0: Vgpr | float, src1: Sgpr | Vgpr | float):
+    def v_mul_f32(self, dst: Vgpr, src0: Vgpr | Sgpr | float, src1: Sgpr | Vgpr | float):
         self.instructions.append(
             [
                 lambda: f"v_mul_f32 {str(dst)}, {str(src0)}, {str(src1)}",
                 dst,
                 src0,
                 src1,
+            ]
+        )
+
+    @count_gprs
+    def v_add_f32(self, dst: Vgpr, src0: Vgpr | Sgpr | float, src1: Sgpr | Vgpr | float):
+        self.instructions.append(
+            [
+                lambda: f"v_add_f32 {str(dst)}, {str(src0)}, {str(src1)}",
+                dst,
+                src0,
+                src1,
+            ]
+        )
+
+    @count_gprs
+    def v_max_f32(self, dst: Vgpr, src0: Vgpr | Sgpr | float, src1: Sgpr | Vgpr | float):
+        self.instructions.append(
+            [
+                lambda: f"v_max_f32 {str(dst)}, {str(src0)}, {str(src1)}",
+                dst,
+                src0,
+                src1,
+            ]
+        )
+
+    @count_gprs
+    def v_exp_f32(self, dst: Vgpr, src: Vgpr | Sgpr | float):
+        self.instructions.append(
+            [
+                lambda: f"v_exp_f32 {str(dst)}, {str(src)}",
+                dst,
+                src,
+            ]
+        )
+
+    @count_gprs
+    def v_rcp_f32(self, dst: Vgpr, src: Vgpr | Sgpr | float):
+        self.instructions.append(
+            [
+                lambda: f"v_rcp_f32 {str(dst)}, {str(src)}",
+                dst,
+                src,
             ]
         )
 

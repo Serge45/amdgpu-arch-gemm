@@ -172,6 +172,7 @@ class GemmKernel:
         split_lds_read_b64: bool = False,
         vwb: int = 1,
         dtva_pgr2: bool = False,
+        activation: str = "none",
     ) -> GemmKernel:
         self.vmem_stages = vmem_stages
         self.scheduling_policy = scheduling_policy
@@ -192,6 +193,12 @@ class GemmKernel:
         self.split_lds_read_b64 = split_lds_read_b64
         self.vwb = vwb
         self.dtva_pgr2 = dtva_pgr2
+        self.activation = (activation or "none").lower()
+        return self
+
+    def set_epilogue(self, activation: str = "none") -> GemmKernel:
+        """Sets fused epilogue activation ('none', 'relu', 'silu', 'gelu')."""
+        self.activation = (activation or "none").lower()
         return self
 
     def epilogue(self, fn: Callable) -> Callable:
@@ -289,6 +296,7 @@ class GemmKernel:
             split_lds_read_b64=bool(getattr(self, "split_lds_read_b64", False)),
             vwb=int(getattr(self, "vwb", 1)),
             dtva_pgr2=bool(getattr(self, "dtva_pgr2", False)),
+            activation=str(getattr(self, "activation", "none")),
         )
 
         is_pipelined = (self.vmem_stages >= 2 or getattr(self, "direct_to_vgpr_a", False))

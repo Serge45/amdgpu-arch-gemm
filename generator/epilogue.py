@@ -4,6 +4,46 @@ from generator.isa import GpuContext, Vgpr, Sgpr, AccVgpr, VgprRange, SgprRange
 from generator.config import GemmSolutionConfig, GemmOptimizations, datatype_size
 
 
+def _emit_activation(
+    context: GpuContext,
+    regs: list[Vgpr],
+    activation: str,
+    scratch_regs: Vgpr | list[Vgpr],
+) -> None:
+    """Emit in-place fused epilogue activation over a list of FP32 accumulator VGPRs."""
+    if activation == "none":
+        return
+    if activation == "relu":
+        for v in regs:
+            context.v_max_f32(v, 0.0, v)
+        return
+    if activation in ("silu", "gelu"):
+        # silu(x) = x / (1 + 2^(-log2(e) * x))
+        # gelu(x) ~= x / (1 + 2^(-1.702 * log2(e) * x))
+        scratch_list = [scratch_regs] if isinstance(scratch_regs, Vgpr) else list(scratch_regs)
+        batch = len(scratch_list)
+        neg_scale = -1.44269504 if activation == "silu" else -2.45546696
+        for offset in range(0, len(regs), batch):
+            chunk = regs[offset : offset + batch]
+            k = len(chunk)
+            for idx, v in enumerate(chunk):
+                context.v_mul_f32(scratch_list[idx], neg_scale, v)
+            for idx in range(k):
+                context.v_exp_f32(scratch_list[idx], scratch_list[idx])
+            if k == 1:
+                context.s_nop(0)
+            for idx in range(k):
+                context.v_add_f32(scratch_list[idx], 1.0, scratch_list[idx])
+            for idx in range(k):
+                context.v_rcp_f32(scratch_list[idx], scratch_list[idx])
+            if k == 1:
+                context.s_nop(0)
+            for idx, v in enumerate(chunk):
+                context.v_mul_f32(v, v, scratch_list[idx])
+        return
+    raise ValueError(f"Unsupported activation: {activation}")
+
+
 def emit_epilogue(
     context: GpuContext,
     config: GemmSolutionConfig,
@@ -172,6 +212,12 @@ def emit_epilogue(
                         Vgpr(vgprs.valu_c[j][i] + r),
                         Vgpr(vgprs.valu_acc[j][i] + r),
                     )
+                _emit_activation(
+                    context,
+                    [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
+                    getattr(config, "activation", "none"),
+                    [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
+                )
 
                 use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"]) and agprs.num_reg_contiguous == 4
                 for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
@@ -231,6 +277,12 @@ def emit_epilogue(
                         Vgpr(vgprs.valu_acc[j][i] + r),
                         Sgpr(sgprs.alpha),
                     )
+                _emit_activation(
+                    context,
+                    [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
+                    getattr(config, "activation", "none"),
+                    [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
+                )
 
                 use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"]) and agprs.num_reg_contiguous == 4
                 for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
@@ -424,6 +476,12 @@ def emit_epilogue(
                             Vgpr(vgprs.valu_c[j][i] + r),
                             Vgpr(vgprs.valu_acc[j][i] + r),
                         )
+                    _emit_activation(
+                        context,
+                        [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
+                        getattr(config, "activation", "none"),
+                        [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
+                    )
 
                     use_nt = any(a in arch for a in ["gfx940", "gfx941", "gfx942"]) and agprs.num_reg_contiguous == 4
                     for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
@@ -499,6 +557,16 @@ def emit_epilogue(
                                 Vgpr(col_buf_base + i * agprs.num_reg_per_thread + r),
                                 Sgpr(sgprs.alpha),
                             )
+                    _emit_activation(
+                        context,
+                        [
+                            Vgpr(col_buf_base + i * agprs.num_reg_per_thread + r)
+                            for i in range(wt0)
+                            for r in range(agprs.num_reg_per_thread)
+                        ],
+                        getattr(config, "activation", "none"),
+                        [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
+                    )
                     for i in range(wt0):
                         for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
                             d_offset = i * row_step_bytes + (l // agprs.num_reg_contiguous) * chunk_step_bytes
@@ -538,6 +606,12 @@ def emit_epilogue(
                                 Vgpr(vgprs.valu_acc[j][i] + r),
                                 Sgpr(sgprs.alpha),
                             )
+                        _emit_activation(
+                            context,
+                            [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
+                            getattr(config, "activation", "none"),
+                            [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
+                        )
 
                         for l in range(0, agprs.num_reg_per_thread, agprs.num_reg_contiguous):
                             d_offset = i * row_step_bytes + (l // agprs.num_reg_contiguous) * chunk_step_bytes
