@@ -33,7 +33,7 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 
 ```mermaid
 graph LR
-    DSL["GemmKernel / GemmKernelBundle<br/>(FP8 / BF16 / FP16 / FP32 + Epilogue)"] -->|"AST & Scheduler"| GEN["AMDGPU Codegen"]
+    DSL["GemmKernel / GemmKernelBundle (FP8 / BF16 / FP16 / FP32 + Epilogue)"] -->|"AST & Scheduler"| GEN["AMDGPU Codegen"]
     GEN -->|"Instructions"| VM["Python GCN VM Simulator (153 Tests)"]
     GEN -->|"Single-Pass clang++"| CO["Bundle .co + .toml ([kernels] + [dispatch])"]
     CO -->|"--auto / KernelSelector"| RUN["GeneratorRunner (HIP)"]
@@ -158,14 +158,14 @@ Benchmarked on **AMD Instinct MI210** (CDNA 2 `gfx90a`, 104 Compute Units, 64 GB
 
 ```mermaid
 graph LR
-    subgraph Linear 1D Grid Launch
+    subgraph sg1 ["Linear 1D Grid Launch"]
         A1["WG(0,0)"] --> A2["WG(1,0)"] --> A3["WG(2,0)"] --> A4["WG(3,0) ..."]
         style A1 fill:#ffebee,stroke:#c62828
         style A2 fill:#ffebee,stroke:#c62828
         style A3 fill:#ffebee,stroke:#c62828
         style A4 fill:#ffebee,stroke:#c62828
     end
-    subgraph 2D Workgroup Mapping (wgm=8)
+    subgraph sg2 ["2D Workgroup Mapping (wgm=8)"]
         B1["WG(0,0)"] --- B2["WG(0,1)"]
         B3["WG(1,0)"] --- B4["WG(1,1)"]
         B5["2D Tile Locality (Shared L2 Cache Lines)"]
