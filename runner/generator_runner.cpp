@@ -117,6 +117,22 @@ struct Bf8E5M2Fnuz {
     }
 };
 
+struct Tf32 {
+    float val;
+    __host__ __device__ Tf32() : val(0.0f) {}
+    __host__ __device__ explicit Tf32(float f) : val(f) {}
+    static inline Tf32 fromFloat(float f) {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof(u));
+        if ((u & 0x7F800000u) == 0x7F800000u) return Tf32(f);
+        u &= 0xFFFFE000u;
+        float res = 0.0f;
+        std::memcpy(&res, &u, sizeof(res));
+        return Tf32(res);
+    }
+    __host__ __device__ operator float() const { return val; }
+};
+
 template<typename TA, typename TB, typename TC, typename TD>
 void cpuGemmTyped(
     const TA *a, const TB *b, const TC *c, TD *d,
@@ -500,6 +516,7 @@ int main(int argc, char **argv) {
     bool hasBf16 = false;
     bool hasFp8 = false;
     bool hasBf8 = false;
+    bool hasTf32 = false;
     bool hasCdFp16 = false;
     bool hasCdBf16 = false;
     for (const auto &[kName, cfg] : allConfigs) {
@@ -507,6 +524,7 @@ int main(int argc, char **argv) {
         if (cfg.aType == 2 || cfg.bType == 2) hasBf16 = true;
         if (cfg.aType == 4 || cfg.bType == 4) hasFp8 = true;
         if (cfg.aType == 5 || cfg.bType == 5) hasBf8 = true;
+        if (cfg.aType == 6 || cfg.bType == 6) hasTf32 = true;
         if (cfg.cdType == 1) hasCdFp16 = true;
         if (cfg.cdType == 2) hasCdBf16 = true;
     }
@@ -559,6 +577,18 @@ int main(int argc, char **argv) {
             cpuB_bf8[i] = Bf8E5M2Fnuz::fromFloat(cpuB[i]);
         }
     }
+    std::vector<Tf32> cpuA_tf32;
+    std::vector<Tf32> cpuB_tf32;
+    if (hasTf32) {
+        cpuA_tf32.resize(m * k);
+        cpuB_tf32.resize(k * n);
+        for (size_t i = 0; i < m * k; ++i) {
+            cpuA_tf32[i] = Tf32::fromFloat(cpuA[i]);
+        }
+        for (size_t i = 0; i < k * n; ++i) {
+            cpuB_tf32[i] = Tf32::fromFloat(cpuB[i]);
+        }
+    }
     std::vector<__half> cpuC_half;
     if (hasCdFp16) {
         cpuC_half.resize(m * n);
@@ -608,6 +638,9 @@ int main(int argc, char **argv) {
         } else if (dtype == 5) {
             const auto &vec = isA ? cpuA_bf8 : cpuB_bf8;
             (void)hipMemcpyHtoD(dst, vec.data(), elems * sizeof(Bf8E5M2Fnuz));
+        } else if (dtype == 6) {
+            const auto &vec = isA ? cpuA : cpuB;
+            (void)hipMemcpyHtoD(dst, vec.data(), elems * sizeof(float));
         } else {
             const auto &vec = isA ? cpuA : cpuB;
             (void)hipMemcpyHtoD(dst, vec.data(), elems * sizeof(float));
@@ -652,6 +685,7 @@ int main(int argc, char **argv) {
         else if (aType == 5 && bType == 5) dispatchC(cpuA_bf8.data(), cpuB_bf8.data());
         else if (aType == 4 && bType == 5) dispatchC(cpuA_fp8.data(), cpuB_bf8.data());
         else if (aType == 5 && bType == 4) dispatchC(cpuA_bf8.data(), cpuB_fp8.data());
+        else if (aType == 6 && bType == 6) dispatchC(cpuA_tf32.data(), cpuB_tf32.data());
         else dispatchC(cpuA.data(), cpuB.data());
     };
     auto quantizeRefD = [&](int cdType) {
@@ -752,8 +786,8 @@ int main(int argc, char **argv) {
 
             (void)hipMemset(gpuD, 0, allocBytesD);
             if (initConst && !validation) {
-                (void)hipMemset(gpuA, (cfg.aType == 2) ? 0x3f : 0x3c, allocBytesA);
-                (void)hipMemset(gpuB, (cfg.bType == 2) ? 0x3f : 0x3c, allocBytesB);
+                (void)hipMemset(gpuA, (cfg.aType == 2 || cfg.aType == 6) ? 0x3f : 0x3c, allocBytesA);
+                (void)hipMemset(gpuB, (cfg.bType == 2 || cfg.bType == 6) ? 0x3f : 0x3c, allocBytesB);
             } else {
                 uploadMatrix(gpuA, cfg.aType, m * k, true);
                 uploadMatrix(gpuB, cfg.bType, n * k, false);
@@ -799,7 +833,7 @@ int main(int argc, char **argv) {
                 }
                 std::vector<float> gpuResult;
                 downloadD(cfg.cdType, gpuResult);
-                float atol = (cfg.aType == 5 || cfg.bType == 5 || cfg.cdType == 2) ? 5e-2f : ((cfg.aType == 2 || cfg.aType == 4 || cfg.cdType == 1) ? 2e-2f : ((cfg.aType == 1) ? 1e-2f : 1e-3f));
+                float atol = (cfg.aType == 5 || cfg.bType == 5 || cfg.cdType == 2) ? 5e-2f : ((cfg.aType == 2 || cfg.aType == 4 || cfg.aType == 6 || cfg.cdType == 1) ? 2e-2f : ((cfg.aType == 1) ? 1e-2f : 1e-3f));
                 size_t kMismatches = 0;
                 for (size_t i = 0; i < gpuResult.size(); ++i) {
                     if (!almostEqual(gpuResult[i], cpuD[i], atol)) {
@@ -845,8 +879,8 @@ int main(int argc, char **argv) {
 
         (void)hipMemset(gpuD, 0, sizeof(float) * m * n);
         if (initConst && !validation) {
-            (void)hipMemset(gpuA, (gemmConfig.aType == 2) ? 0x3f : 0x3c, allocBytesA);
-            (void)hipMemset(gpuB, (gemmConfig.bType == 2) ? 0x3f : 0x3c, allocBytesB);
+            (void)hipMemset(gpuA, (gemmConfig.aType == 2 || gemmConfig.aType == 6) ? 0x3f : 0x3c, allocBytesA);
+            (void)hipMemset(gpuB, (gemmConfig.bType == 2 || gemmConfig.bType == 6) ? 0x3f : 0x3c, allocBytesB);
         } else {
             uploadMatrix(gpuA, gemmConfig.aType, m * k, true);
             uploadMatrix(gpuB, gemmConfig.bType, n * k, false);
@@ -883,7 +917,7 @@ int main(int argc, char **argv) {
             quantizeRefD(gemmConfig.cdType);
             std::vector<float> gpuResult;
             downloadD(gemmConfig.cdType, gpuResult);
-            float atol = (gemmConfig.aType == 5 || gemmConfig.bType == 5 || gemmConfig.cdType == 2) ? 5e-2f : ((gemmConfig.aType == 2 || gemmConfig.aType == 4 || gemmConfig.cdType == 1) ? 2e-2f : ((gemmConfig.aType == 1) ? 1e-2f : 1e-3f));
+            float atol = (gemmConfig.aType == 5 || gemmConfig.bType == 5 || gemmConfig.cdType == 2) ? 5e-2f : ((gemmConfig.aType == 2 || gemmConfig.aType == 4 || gemmConfig.aType == 6 || gemmConfig.cdType == 1) ? 2e-2f : ((gemmConfig.aType == 1) ? 1e-2f : 1e-3f));
             for (size_t i = 0; i < gpuResult.size(); ++i) {
                 if (!almostEqual(gpuResult[i], cpuD[i], atol)) {
                     if (numMismatches < 10) {

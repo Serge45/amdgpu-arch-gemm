@@ -746,6 +746,13 @@ class GcnVirtualMachine:
             return sign * mant * (2.0 ** -17)
         return sign * (2.0 ** (exp - 16)) * (1.0 + mant / 4.0)
 
+    @staticmethod
+    def _round_f32_to_tf32(u32: int) -> float:
+        u = u32 & 0xFFFFFFFF
+        if (u & 0x7F800000) == 0x7F800000:
+            return GcnVirtualMachine.gpr_val_to_float(u)
+        return GcnVirtualMachine.gpr_val_to_float(u & 0xFFFFE000)
+
     def _emulate_mfma_32x32x8_16bit(
         self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange, unpack_fn
     ):
@@ -965,6 +972,56 @@ class GcnVirtualMachine:
     def v_mfma_f32_16x16x32_bf8_fp8(self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange):
         """Emulates CDNA3 v_mfma_f32_16x16x32_bf8_fp8 across 64 threads in Wave64."""
         self._emulate_mfma_16x16x32_8bit(acc, a, b, c, self._unpack_bf8_e5m2_fnuz, self._unpack_fp8_e4m3_fnuz)
+
+    def v_mfma_f32_32x32x4_xf32(self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange):
+        """Emulates CDNA3 v_mfma_f32_32x32x4_xf32 (TF32) across 64 threads in Wave64."""
+        a_indices = [reg.index for reg in a.split()]
+        b_indices = [reg.index for reg in b.split()]
+        dst_acc_indices = [i.index for i in acc.split()]
+
+        mat_a = np.zeros((32, 4), dtype=np.float32)
+        mat_b = np.zeros((4, 32), dtype=np.float32)
+        for lane in range(self.wavefront_size):
+            rc = lane % 32
+            k_base = (lane // 32) * 2
+            for r_idx in range(len(a_indices)):
+                mat_a[rc, k_base + r_idx] = self._round_f32_to_tf32(self.v[a_indices[r_idx]][lane])
+            for r_idx in range(len(b_indices)):
+                mat_b[k_base + r_idx, rc] = self._round_f32_to_tf32(self.v[b_indices[r_idx]][lane])
+
+        result = (mat_a @ mat_b).T + self.accvgpr_to_ndarray(c, 32, 32, 4)
+        with np.nditer(result, flags=["multi_index"]) as it:
+            for x in it:
+                col, row = it.multi_index
+                accvgpr_idx = row % 4 + (row // 8) * 4
+                lane_idx = (col % 32) + ((row % 8) // 4) * 32
+                val = int.from_bytes(struct.pack("f", float(x)), "little")
+                self.a[dst_acc_indices[accvgpr_idx]][lane_idx] = val
+
+    def v_mfma_f32_16x16x8_xf32(self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange):
+        """Emulates CDNA3 v_mfma_f32_16x16x8_xf32 (TF32) across 64 threads in Wave64."""
+        a_indices = [reg.index for reg in a.split()]
+        b_indices = [reg.index for reg in b.split()]
+        dst_acc_indices = [i.index for i in acc.split()]
+
+        mat_a = np.zeros((16, 8), dtype=np.float32)
+        mat_b = np.zeros((8, 16), dtype=np.float32)
+        for lane in range(self.wavefront_size):
+            rc = lane % 16
+            k_base = (lane // 16) * 2
+            for r_idx in range(len(a_indices)):
+                mat_a[rc, k_base + r_idx] = self._round_f32_to_tf32(self.v[a_indices[r_idx]][lane])
+            for r_idx in range(len(b_indices)):
+                mat_b[k_base + r_idx, rc] = self._round_f32_to_tf32(self.v[b_indices[r_idx]][lane])
+
+        result = (mat_a @ mat_b).T + self.accvgpr_to_ndarray(c, 16, 16, 4)
+        with np.nditer(result, flags=["multi_index"]) as it:
+            for x in it:
+                col, row = it.multi_index
+                accvgpr_idx = row % 4
+                lane_idx = (col % 16) + (row // 4) * 16
+                val = int.from_bytes(struct.pack("f", float(x)), "little")
+                self.a[dst_acc_indices[accvgpr_idx]][lane_idx] = val
 
     def v_wmma_f32_16x16x16_f16(
         self, dst: VgprRange, a: VgprRange, b: VgprRange, c: VgprRange

@@ -357,6 +357,52 @@ class MFMA_F32_16x16x32_BF8_FP8(MFMA_F32_16x16x32_FP8):
         ctx.v_mfma_f32_16x16x32_bf8_fp8(dst, src_a, src_b, src_c)
 
 
+class MFMA_F32_32x32x4_XF32(MMAAtom):
+    """
+    CDNA3 v_mfma_f32_32x32x4_xf32 instruction (TF32).
+    """
+    name = "v_mfma_f32_32x32x4_xf32"
+    shape = (32, 32, 1, 4)
+    dtype_a = DataType.TF32
+    dtype_b = DataType.TF32
+    dtype_c = DataType.FP32
+    dest_reg_type = AccVgpr
+    exec_cycles = 32
+    issue_cycles = 4
+
+    def get_thread_coords_a(self, thread_id: int) -> Tuple[int, int]:
+        return thread_id & 31, (thread_id // 32) * 2
+
+    def get_thread_coords_b(self, thread_id: int) -> Tuple[int, int]:
+        return (thread_id // 32) * 2, thread_id & 31
+
+    def emit(self, ctx, dst, src_a, src_b, src_c):
+        ctx.v_mfma_f32_32x32x4_xf32(dst, src_a, src_b, src_c)
+
+
+class MFMA_F32_16x16x8_XF32(MMAAtom):
+    """
+    CDNA3 v_mfma_f32_16x16x8_xf32 instruction (TF32).
+    """
+    name = "v_mfma_f32_16x16x8_xf32"
+    shape = (16, 16, 1, 8)
+    dtype_a = DataType.TF32
+    dtype_b = DataType.TF32
+    dtype_c = DataType.FP32
+    dest_reg_type = AccVgpr
+    exec_cycles = 16
+    issue_cycles = 2
+
+    def get_thread_coords_a(self, thread_id: int) -> Tuple[int, int]:
+        return thread_id & 15, (thread_id // 16) * 2
+
+    def get_thread_coords_b(self, thread_id: int) -> Tuple[int, int]:
+        return (thread_id // 16) * 2, thread_id & 15
+
+    def emit(self, ctx, dst, src_a, src_b, src_c):
+        ctx.v_mfma_f32_16x16x8_xf32(dst, src_a, src_b, src_c)
+
+
 class WMMA_F32_16x16x16_F16(MMAAtom):
     """
     RDNA 3/4 v_wmma_f32_16x16x16_f16 instruction.

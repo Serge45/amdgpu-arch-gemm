@@ -11,10 +11,11 @@ class DataType(IntEnum):
     INT8 = 3
     FP8 = 4
     BF8 = 5
+    TF32 = 6
 
 
 def datatype_size(dtype: DataType):
-    if dtype == DataType.FP32:
+    if dtype in (DataType.FP32, DataType.TF32):
         return 4
     elif dtype in (DataType.FP16, DataType.BF16):
         return 2
@@ -199,6 +200,8 @@ class GemmSolutionConfig:
             return 8, 8
         if self.a_type in (DataType.FP16, DataType.BF16) and self.mfma[3] >= 8:
             return 4, 4
+        if self.a_type == DataType.TF32 and self.mfma[3] >= 4:
+            return 2, 2
         return 1, 1
 
     @property
@@ -368,6 +371,7 @@ class GemmSolutionConfig:
             DataType.INT8: "i8",
             DataType.FP8: "fp8",
             DataType.BF8: "bf8",
+            DataType.TF32: "tf32",
         }
         pa = type_prefixes.get(self.a_type, "custom")
         pb = type_prefixes.get(self.b_type, "custom")

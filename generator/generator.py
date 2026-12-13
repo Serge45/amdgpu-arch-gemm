@@ -2249,7 +2249,7 @@ def gemm(
 
         def make_mfma_node_list(k: int, u: int, k_a: Optional[int] = None):
             nodes = []
-            lat = 16 if (config.mfma[0] == 16 or config.a_type in (DataType.FP16, DataType.BF16, DataType.FP8, DataType.BF8)) else 32
+            lat = 16 if (config.mfma[0] == 16 or config.a_type in (DataType.FP16, DataType.BF16, DataType.FP8, DataType.BF8, DataType.TF32)) else 32
             sub_idx = 2 if (config.vector_ds_read and u % 2 == 1) else 0
             actual_k_a = k if k_a is None else k_a
             for j, col in enumerate(agprs.arpgs):
