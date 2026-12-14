@@ -102,11 +102,15 @@ def emit_tail_k(state: KernelState) -> None:
     context.s_cmp_lt_u32(Sgpr(sgprs.k_idx), Sgpr(sgprs.k))
     context.s_cbranch_scc0(lbl("tail_k_done"))
 
-    # Scratch VGPRs (disjoint from valu_a / valu_b / v_perm_a / w_row / w_col / wt_id)
+    # Scratch VGPRs (disjoint from valu_a[0] / valu_b[0] / v_perm_a / w_row / w_col / wt_id)
     v_k_coord = Vgpr(vgprs.t_row)
     v_off = Vgpr(vgprs.t_col)
     v_tmp = Vgpr(vgprs.gl_offset_b[0][0])
     v_oob = Vgpr(vgprs.gl_offset_a[0][0])
+    v_coord = Vgpr(vgprs.gl_data_b[0][0][0])
+    v_k_stride = Vgpr(
+        vgprs.valu_a[1][0][0] if config.direct_to_vgpr_a else vgprs.gl_data_a[0][0][0]
+    )
 
     v_a_base = (
         vgprs.v_perm_a[0][0]
@@ -149,19 +153,22 @@ def emit_tail_k(state: KernelState) -> None:
                 context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_step)
                 context.v_add_u32(v_off, v_off, stmp)
 
+            context.v_mov_b32(v_coord, v_off)
+
             # Byte offset into B
             if not config.trans_b:
                 context.v_mul_lo_u32(v_off, v_off, Sgpr(sgprs.stride_b_1))
                 context.v_add_u32(v_off, v_off, v_k_coord)
             else:
-                with state.alloc_tmp_vgpr(1) as v_k_stride:
-                    context.v_mul_lo_u32(v_k_stride, v_k_coord, Sgpr(sgprs.stride_b_1))
-                    context.v_add_u32(v_off, v_off, v_k_stride)
+                context.v_mul_lo_u32(v_k_stride, v_k_coord, Sgpr(sgprs.stride_b_1))
+                context.v_add_u32(v_off, v_off, v_k_stride)
             if bpe_log_b > 0:
                 context.v_lshlrev_b32(v_off, bpe_log_b, v_off)
 
-            # OOB mask when k_coord >= K
+            # OOB mask when k_coord >= K or n_coord >= N
             context.v_cmp_gt_u32(Sgpr(sgprs.k), v_k_coord)
+            context.v_cndmask_b32(v_off, v_oob, v_off)
+            context.v_cmp_gt_u32(Sgpr(sgprs.n), v_coord)
             context.v_cndmask_b32(v_off, v_oob, v_off)
 
             reg_idx = e // elems_per_reg_b
@@ -194,19 +201,19 @@ def emit_tail_k(state: KernelState) -> None:
                 context.v_and_b32(v_off, m_mfma - 1, Vgpr(vgprs.wt_id))
                 if config.direct_to_vgpr_a and not config.trans_a:
                     context.v_lshlrev_b32(v_off, 1, v_off)
-                    with state.alloc_tmp_vgpr(1) as v_wrow2:
-                        context.v_lshlrev_b32(v_wrow2, 1, Vgpr(vgprs.w_row))
-                        context.v_add_u32(v_off, v_off, v_wrow2)
+                    context.v_lshlrev_b32(v_k_stride, 1, Vgpr(vgprs.w_row))
+                    context.v_add_u32(v_off, v_off, v_k_stride)
                 else:
                     context.v_add_u32(v_off, v_off, Vgpr(vgprs.w_row))
                 with state.alloc_tmp_sgpr(1) as stmp:
                     context.s_add_i32(stmp, Sgpr(sgprs.row_idx), row_step)
                     context.v_add_u32(v_off, v_off, stmp)
 
+                context.v_mov_b32(v_coord, v_off)
+
                 if not config.trans_a:
-                    with state.alloc_tmp_vgpr(1) as v_k_stride:
-                        context.v_mul_lo_u32(v_k_stride, v_k_coord, Sgpr(sgprs.stride_a_1))
-                        context.v_add_u32(v_off, v_off, v_k_stride)
+                    context.v_mul_lo_u32(v_k_stride, v_k_coord, Sgpr(sgprs.stride_a_1))
+                    context.v_add_u32(v_off, v_off, v_k_stride)
                 else:
                     context.v_mul_lo_u32(v_off, v_off, Sgpr(sgprs.stride_a_1))
                     context.v_add_u32(v_off, v_off, v_k_coord)
@@ -214,6 +221,8 @@ def emit_tail_k(state: KernelState) -> None:
                     context.v_lshlrev_b32(v_off, bpe_log_a, v_off)
 
                 context.v_cmp_gt_u32(Sgpr(sgprs.k), v_k_coord)
+                context.v_cndmask_b32(v_off, v_oob, v_off)
+                context.v_cmp_gt_u32(Sgpr(sgprs.m), v_coord)
                 context.v_cndmask_b32(v_off, v_oob, v_off)
 
                 reg_idx = e // elems_per_reg_a

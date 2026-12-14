@@ -169,6 +169,14 @@ def emit_epilogue_stage(state: "KernelState") -> None:
         Sgpr(gw_offset_d), Sgpr(gw_offset_d), datatype_size(config.cd_type)
     )
 
+    with state.alloc_tmp_sgpr(1) as stmp:
+        context.s_add_i32(stmp, Sgpr(sgprs.row_idx), config.tile_size[0])
+        context.s_cmp_gt_u32(stmp, Sgpr(sgprs.m))
+        context.s_cbranch_scc1(state.lbl("epilogue_edge"))
+        context.s_add_i32(stmp, Sgpr(sgprs.col_idx), config.tile_size[1])
+        context.s_cmp_gt_u32(stmp, Sgpr(sgprs.n))
+        context.s_cbranch_scc1(state.lbl("epilogue_edge"))
+
     emit_epilogue(
         context=context,
         config=config,
@@ -182,6 +190,155 @@ def emit_epilogue_stage(state: "KernelState") -> None:
         alloc_tmp_sgpr=state.alloc_tmp_sgpr,
         lbl=state.lbl,
     )
+    _emit_epilogue_edge(state)
+
+
+def _emit_epilogue_edge(state: "KernelState") -> None:
+    """Element-wise M/N-guarded epilogue for edge workgroups (0 overhead on interior WGs)."""
+    context = state.context
+    config = state.config
+    sgprs = state.sgprs
+    vgprs = state.vgprs
+    agprs = state.agprs
+    lbl = state.lbl
+
+    m_mfma, n_mfma, _, _ = config.mfma
+    bpe_cd = datatype_size(config.cd_type)
+    bpe_log_cd = int(math.log2(bpe_cd))
+
+    v_m = Vgpr(vgprs.t_row)
+    v_n = Vgpr(vgprs.t_col)
+    v_off = Vgpr(vgprs.gl_offset_b[0][0])
+    v_oob = Vgpr(vgprs.gl_offset_a[0][0])
+    v_acc = Vgpr(vgprs.valu_b[0][0][0])
+    v_c = Vgpr(
+        vgprs.v_perm_a[0][0]
+        if (config.direct_to_vgpr_a and not config.trans_a)
+        else vgprs.valu_a[0][0][0]
+    )
+
+    context.label(lbl("epilogue_edge"))
+    context.comment("edge M/N guarded epilogue")
+    context.v_mov_b32(v_oob, 0x7FFFFFFF)
+
+    with state.alloc_tmp_sgpr(1) as stmp:
+        context.s_and_b32(stmp, Sgpr(sgprs.beta), 0x7FFFFFFF)
+        context.s_cmp_eq_u32(stmp, 0)
+        context.s_cbranch_scc1(lbl("epilogue_edge_beta_zero"))
+
+    def emit_edge_body(beta_zero: bool) -> None:
+        v_scratch = Vgpr(vgprs.gl_data_b[0][0][0])
+        if True:
+            for j, col in enumerate(agprs.arpgs):
+                if config.vwb > 1:
+                    col_step = (j // config.vwb) * config.wave_group[1] * n_mfma * config.vwb + (j % config.vwb)
+                else:
+                    col_step = j * config.wave_group[1] * n_mfma
+
+                context.v_and_b32(v_n, n_mfma - 1, Vgpr(vgprs.wt_id))
+                if config.vwb > 1 and not config.trans_b:
+                    context.v_mul_lo_u32(v_n, v_n, config.vwb)
+                context.v_add_u32(v_n, v_n, Vgpr(vgprs.w_col))
+                with state.alloc_tmp_sgpr(1) as stmp:
+                    context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_step)
+                    context.v_add_u32(v_n, v_n, stmp)
+
+                for i, acc_base in enumerate(col):
+                    if config.direct_to_vgpr_a and not config.trans_a:
+                        row_step = (i // 2) * config.wave_group[0] * (2 * m_mfma) + (i % 2)
+                    else:
+                        row_step = i * config.wave_group[0] * m_mfma
+
+                    for r in range(agprs.num_reg_per_thread):
+                        context.v_accvgpr_read_b32(v_acc, AccVgpr(acc_base + r))
+
+                        if config.direct_to_vgpr_a and not config.trans_a:
+                            context.v_lshrrev_b32(v_m, 4, Vgpr(vgprs.wt_id))
+                            context.v_mul_lo_u32(v_m, v_m, 8)
+                            if r > 0:
+                                context.v_add_u32(v_m, v_m, r * 2)
+                            context.v_lshlrev_b32(v_scratch, 1, Vgpr(vgprs.w_row))
+                            context.v_add_u32(v_m, v_m, v_scratch)
+                        elif m_mfma == 16:
+                            context.v_lshrrev_b32(v_m, 4, Vgpr(vgprs.wt_id))
+                            context.v_mul_lo_u32(v_m, v_m, 4)
+                            if r > 0:
+                                context.v_add_u32(v_m, v_m, r)
+                            context.v_add_u32(v_m, v_m, Vgpr(vgprs.w_row))
+                        else:
+                            block = r // 4
+                            sub = r % 4
+                            context.v_lshrrev_b32(v_m, 5, Vgpr(vgprs.wt_id))
+                            context.v_mul_lo_u32(v_m, v_m, 4)
+                            const_off = block * 8 + sub
+                            if const_off > 0:
+                                context.v_add_u32(v_m, v_m, const_off)
+                            context.v_add_u32(v_m, v_m, Vgpr(vgprs.w_row))
+
+                        with state.alloc_tmp_sgpr(1) as stmp:
+                            context.s_add_i32(stmp, Sgpr(sgprs.row_idx), row_step)
+                            context.v_add_u32(v_m, v_m, stmp)
+
+                        _emit_acc_scale(context, [v_acc], config.a_type, config.cd_type, Sgpr(sgprs.alpha))
+
+                        if not beta_zero:
+                            context.v_mul_lo_u32(v_off, v_n, Sgpr(sgprs.stride_c_1))
+                            context.v_add_u32(v_off, v_off, v_m)
+                            if bpe_log_cd > 0:
+                                context.v_lshlrev_b32(v_off, bpe_log_cd, v_off)
+                            context.v_cmp_gt_u32(Sgpr(sgprs.m), v_m)
+                            context.v_cndmask_b32(v_off, v_oob, v_off)
+                            context.v_cmp_gt_u32(Sgpr(sgprs.n), v_n)
+                            context.v_cndmask_b32(v_off, v_oob, v_off)
+                            if bpe_cd == 4:
+                                context.buffer_load_dword(v_c, v_off, SgprRange(sgprs.srd_c, 4), 0, 0)
+                            else:
+                                context.buffer_load_ushort(v_c, v_off, SgprRange(sgprs.srd_c, 4), 0, 0)
+                            context.s_waitcnt(vmcnt=0)
+                            if config.cd_type == DataType.FP16:
+                                context.v_cvt_f32_f16(v_c, v_c)
+                            elif config.cd_type == DataType.BF16:
+                                context.v_lshlrev_b32(v_c, 16, v_c)
+                            if config.cd_type == DataType.INT32:
+                                context.v_add_u32(v_acc, v_acc, v_c)
+                            else:
+                                context.v_mul_f32(v_c, v_c, Sgpr(sgprs.beta))
+                                context.v_add_f32(v_acc, v_acc, v_c)
+
+                        _emit_activation(context, [v_acc], config.activation, v_scratch)
+
+                        if config.cd_type == DataType.FP16:
+                            context.v_cvt_pkrtz_f16_f32(v_acc, v_acc, v_acc)
+                        elif config.cd_type == DataType.BF16:
+                            context.v_lshrrev_b32(v_scratch, 16, v_acc)
+                            context.v_and_b32(v_scratch, 1, v_scratch)
+                            context.v_add_u32(v_acc, 0x7FFF, v_acc)
+                            context.v_add_u32(v_acc, v_scratch, v_acc)
+                            context.v_lshrrev_b32(v_acc, 16, v_acc)
+
+                        context.v_mul_lo_u32(v_off, v_n, Sgpr(sgprs.stride_d_1))
+                        context.v_add_u32(v_off, v_off, v_m)
+                        if bpe_log_cd > 0:
+                            context.v_lshlrev_b32(v_off, bpe_log_cd, v_off)
+                        context.v_cmp_gt_u32(Sgpr(sgprs.m), v_m)
+                        context.v_cndmask_b32(v_off, v_oob, v_off)
+                        context.v_cmp_gt_u32(Sgpr(sgprs.n), v_n)
+                        context.v_cndmask_b32(v_off, v_oob, v_off)
+
+                        if bpe_cd == 4:
+                            context.buffer_store_dword(v_acc, v_off, SgprRange(sgprs.srd_d, 4), 0, 0)
+                        else:
+                            context.buffer_store_short(v_acc, v_off, SgprRange(sgprs.srd_d, 4), 0, 0)
+
+    emit_edge_body(beta_zero=False)
+    context.s_branch(lbl("epilogue_edge_end"))
+
+    context.label(lbl("epilogue_edge_beta_zero"))
+    emit_edge_body(beta_zero=True)
+
+    context.label(lbl("epilogue_edge_end"))
+    context.s_waitcnt(vmcnt=0)
+    context.s_endpgm()
 
 
 def emit_epilogue(
