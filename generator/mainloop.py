@@ -23,6 +23,7 @@ from generator.scheduler import (
 )
 from generator.mainloop_dtva import DtvaPipelineMixin
 from generator.mainloop_standard import StandardPipelineMixin
+from generator.tail_k import emit_tail_k
 
 
 def roundrobin(*iterables):
@@ -100,6 +101,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
         self._emit_initial_plr_prefetch()
         self._emit_outer_loop()
         self._emit_tail_drain()
+        emit_tail_k(self.state)
 
     def _emit_lds_ptr_init(self) -> None:
         context, config, sgprs = self.context, self.config, self.sgprs
@@ -523,7 +525,8 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
             self.context, self.config, self.opt, self.sgprs, self.vgprs, self.agprs
         )
         mem, lbl = self.mem, self.lbl
-        with self.alloc_tmp_sgpr(1) as stmp:
+        with self.alloc_tmp_sgpr(2) as stmp_pair:
+            stmp, s_k_full = stmp_pair.split()
             context.s_add_i32(Sgpr(sgprs.k_idx), Sgpr(sgprs.k_idx), config.depth_k)
 
             if config.direct_to_vgpr_a:
@@ -536,8 +539,9 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
             else:
                 self.mem.gl_increments()
 
+            context.s_and_b32(s_k_full, Sgpr(sgprs.k), ~(config.depth_k - 1) & 0xFFFFFFFF)
             context.s_add_i32(stmp, Sgpr(sgprs.k_idx), config.depth_k)
-            context.s_cmp_lt_u32(stmp, Sgpr(sgprs.k))
+            context.s_cmp_lt_u32(stmp, s_k_full)
             if config.direct_to_vgpr_a:
                 if jump_target:
                     context.s_cbranch_scc1(jump_target)

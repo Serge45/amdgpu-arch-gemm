@@ -1,6 +1,7 @@
 from __future__ import annotations
 import math
 
+from generator.isa import Sgpr
 from generator.config import (
     GemmSolutionConfig,
     datatype_size,
@@ -8,6 +9,7 @@ from generator.config import (
 from generator.prologue import KernelState
 from generator.mem_global import GlobalLoadMixin
 from generator.mem_lds import LdsOpsMixin
+from generator.tail_k import min_pipelined_k
 
 
 class MemoryOps(GlobalLoadMixin, LdsOpsMixin):
@@ -76,6 +78,8 @@ class MemoryOps(GlobalLoadMixin, LdsOpsMixin):
 
     def _emit_prefetch(self) -> None:
         context, config, opt = self.context, self.config, self.opt
+        context.s_cmp_lt_u32(Sgpr(self.sgprs.k), min_pipelined_k(config))
+        context.s_cbranch_scc1(self.lbl("small_k_entry"))
         if config.direct_to_vgpr_a:
             if config.single_buffer_lds:
                 if not config.trans_a:
