@@ -80,13 +80,16 @@ class MemoryOps(GlobalLoadMixin, LdsOpsMixin):
         context, config, opt = self.context, self.config, self.opt
         context.s_cmp_lt_u32(Sgpr(self.sgprs.k), min_pipelined_k(config))
         context.s_cbranch_scc1(self.lbl("small_k_entry"))
-        with self.alloc_tmp_sgpr(1) as stmp:
-            context.s_add_i32(stmp, Sgpr(self.sgprs.row_idx), config.tile_size[0])
-            context.s_cmp_gt_u32(stmp, Sgpr(self.sgprs.m))
-            context.s_cbranch_scc1(self.lbl("small_k_entry"))
-            context.s_add_i32(stmp, Sgpr(self.sgprs.col_idx), config.tile_size[1])
-            context.s_cmp_gt_u32(stmp, Sgpr(self.sgprs.n))
-            context.s_cbranch_scc1(self.lbl("small_k_entry"))
+        if not config.trans_a or config.trans_b:
+            with self.alloc_tmp_sgpr(1) as stmp:
+                if not config.trans_a:
+                    context.s_add_i32(stmp, Sgpr(self.sgprs.row_idx), config.tile_size[0])
+                    context.s_cmp_gt_u32(stmp, Sgpr(self.sgprs.m))
+                    context.s_cbranch_scc1(self.lbl("small_k_entry"))
+                if config.trans_b:
+                    context.s_add_i32(stmp, Sgpr(self.sgprs.col_idx), config.tile_size[1])
+                    context.s_cmp_gt_u32(stmp, Sgpr(self.sgprs.n))
+                    context.s_cbranch_scc1(self.lbl("small_k_entry"))
         if config.direct_to_vgpr_a:
             if config.single_buffer_lds:
                 if not config.trans_a:

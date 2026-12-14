@@ -246,6 +246,8 @@ def _emit_epilogue_edge(state: "KernelState") -> None:
                 for i, acc_base in enumerate(col):
                     if config.direct_to_vgpr_a and not config.trans_a:
                         row_step = (i // 2) * config.wave_group[0] * (2 * m_mfma) + (i % 2)
+                    elif config.direct_to_vgpr_a:
+                        row_step = i * m_mfma
                     else:
                         row_step = i * config.wave_group[0] * m_mfma
 
@@ -264,7 +266,11 @@ def _emit_epilogue_edge(state: "KernelState") -> None:
                             context.v_mul_lo_u32(v_m, v_m, 4)
                             if r > 0:
                                 context.v_add_u32(v_m, v_m, r)
-                            context.v_add_u32(v_m, v_m, Vgpr(vgprs.w_row))
+                            if config.direct_to_vgpr_a:
+                                context.v_mul_lo_u32(v_scratch, Vgpr(vgprs.w_row), config.wave_tiling[0])
+                                context.v_add_u32(v_m, v_m, v_scratch)
+                            else:
+                                context.v_add_u32(v_m, v_m, Vgpr(vgprs.w_row))
                         else:
                             block = r // 4
                             sub = r % 4

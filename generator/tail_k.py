@@ -37,7 +37,10 @@ def _emit_load_and_pack_elem(
     if bpe == 2:
         load_dst = dst_vgpr if sub_idx == 0 else v_tmp
         context.buffer_load_ushort(load_dst, v_off, srd, 0, 0)
-        if sub_idx > 0:
+        if sub_idx == 0:
+            context.s_waitcnt(vmcnt=0)
+            context.v_and_b32(dst_vgpr, 0xFFFF, dst_vgpr)
+        else:
             context.s_waitcnt(vmcnt=0)
             context.v_lshlrev_b32(v_tmp, sub_idx * 16, v_tmp)
             context.v_or_b32(dst_vgpr, dst_vgpr, v_tmp)
@@ -45,7 +48,10 @@ def _emit_load_and_pack_elem(
     if bpe == 1:
         load_dst = dst_vgpr if sub_idx == 0 else v_tmp
         context.buffer_load_ubyte(load_dst, v_off, srd, 0, 0)
-        if sub_idx > 0:
+        if sub_idx == 0:
+            context.s_waitcnt(vmcnt=0)
+            context.v_and_b32(dst_vgpr, 0xFF, dst_vgpr)
+        else:
             context.s_waitcnt(vmcnt=0)
             context.v_lshlrev_b32(v_tmp, sub_idx * 8, v_tmp)
             context.v_or_b32(dst_vgpr, dst_vgpr, v_tmp)
@@ -186,6 +192,8 @@ def emit_tail_k(state: KernelState) -> None:
         for i in range(config.wave_tiling[0]):
             if config.direct_to_vgpr_a and not config.trans_a:
                 row_step = (i // 2) * config.wave_group[0] * (2 * m_mfma) + (i % 2)
+            elif config.direct_to_vgpr_a:
+                row_step = i * m_mfma
             else:
                 row_step = i * config.wave_group[0] * m_mfma
             # Load A operand for tile row i
@@ -202,6 +210,9 @@ def emit_tail_k(state: KernelState) -> None:
                 if config.direct_to_vgpr_a and not config.trans_a:
                     context.v_lshlrev_b32(v_off, 1, v_off)
                     context.v_lshlrev_b32(v_k_stride, 1, Vgpr(vgprs.w_row))
+                    context.v_add_u32(v_off, v_off, v_k_stride)
+                elif config.direct_to_vgpr_a:
+                    context.v_mul_lo_u32(v_k_stride, Vgpr(vgprs.w_row), config.wave_tiling[0])
                     context.v_add_u32(v_off, v_off, v_k_stride)
                 else:
                     context.v_add_u32(v_off, v_off, Vgpr(vgprs.w_row))
@@ -238,6 +249,7 @@ def emit_tail_k(state: KernelState) -> None:
                 )
 
             context.s_waitcnt(vmcnt=0)
+            context.s_nop(2)
             acc = AccVgprRange(agprs.arpgs[j][i], agprs.num_reg_per_thread)
             context.mfma_inst(config.mfma, config.a_type, config.b_type)(
                 acc, src_a, src_b, acc
