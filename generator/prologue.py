@@ -1,6 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 import math
 
 from generator.isa import (
@@ -110,6 +110,16 @@ class KernelState:
     alloc_tmp_sgpr: Callable
     alloc_tmp_vgpr: Callable
     lbl: Callable[[str], str]
+
+    def register_summary(self) -> Dict[str, int]:
+        """Return a summary of allocated and peak SGPR/VGPR/AGPR counts."""
+        return {
+            "sgpr_count": self.context.sgpr_counter,
+            "vgpr_count": self.context.vgpr_counter,
+            "agpr_count": self.context.agpr_counter,
+            "max_sgpr": self.context.max_sgpr,
+            "max_vgpr": self.context.max_vgpr,
+        }
 
 
 def sgpr_alloc(meta: FunctionMeta) -> SgprAlloc:
