@@ -328,6 +328,46 @@ class GpuContext:
             return self.buffer_load_dwordx4
 
     @count_gprs
+    def buffer_load_ushort(
+        self,
+        dst: Vgpr,
+        voffset: Vgpr,
+        srd: SgprRange,
+        soffset: Sgpr | int,
+        const_offset: int,
+    ):
+        self.instructions.append(
+            [
+                lambda: f"buffer_load_ushort {str(dst)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}",
+                dst,
+                voffset,
+                srd,
+                soffset,
+                const_offset,
+            ]
+        )
+
+    @count_gprs
+    def buffer_load_ubyte(
+        self,
+        dst: Vgpr,
+        voffset: Vgpr,
+        srd: SgprRange,
+        soffset: Sgpr | int,
+        const_offset: int,
+    ):
+        self.instructions.append(
+            [
+                lambda: f"buffer_load_ubyte {str(dst)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}",
+                dst,
+                voffset,
+                srd,
+                soffset,
+                const_offset,
+            ]
+        )
+
+    @count_gprs
     def buffer_store_dword(
         self,
         data: Vgpr,
@@ -400,6 +440,46 @@ class GpuContext:
             return lambda *args, **kwargs: self.buffer_store_dwordx2(*args, **kwargs, nt=nt)
         elif num_dwords == 4:
             return lambda *args, **kwargs: self.buffer_store_dwordx4(*args, **kwargs, nt=nt)
+
+    @count_gprs
+    def buffer_store_short(
+        self,
+        data: Vgpr,
+        voffset: Vgpr,
+        srd: SgprRange,
+        soffset: Sgpr | int,
+        const_offset: int,
+    ):
+        self.instructions.append(
+            [
+                lambda: f"buffer_store_short {str(data)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}",
+                data,
+                voffset,
+                srd,
+                soffset,
+                const_offset,
+            ]
+        )
+
+    @count_gprs
+    def buffer_store_byte(
+        self,
+        data: Vgpr,
+        voffset: Vgpr,
+        srd: SgprRange,
+        soffset: Sgpr | int,
+        const_offset: int,
+    ):
+        self.instructions.append(
+            [
+                lambda: f"buffer_store_byte {str(data)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}",
+                data,
+                voffset,
+                srd,
+                soffset,
+                const_offset,
+            ]
+        )
 
     @count_gprs
     def ds_write_b32(self, dst: Vgpr, vdata: Vgpr, const_offset: int):
@@ -736,6 +816,31 @@ class GpuContext:
     ):
         self.instructions.append(
             [lambda: f"v_or_b32 {str(dst)}, {str(src0)}, {str(src1)}", dst, src0, src1]
+        )
+
+    @count_gprs
+    def v_cmp_gt_u32(self, src0: Sgpr | Vgpr | int, vsrc1: Vgpr):
+        self.instructions.append(
+            [lambda: f"v_cmp_gt_u32 vcc, {str(src0)}, {str(vsrc1)}", src0, vsrc1]
+        )
+
+    @count_gprs
+    def v_cmp_lt_u32(self, src0: Sgpr | Vgpr | int, vsrc1: Vgpr):
+        self.instructions.append(
+            [lambda: f"v_cmp_lt_u32 vcc, {str(src0)}, {str(vsrc1)}", src0, vsrc1]
+        )
+
+    @count_gprs
+    def v_cndmask_b32(
+        self, dst: Vgpr, src0: Sgpr | Vgpr | int, vsrc1: Vgpr
+    ):
+        self.instructions.append(
+            [
+                lambda: f"v_cndmask_b32 {str(dst)}, {str(src0)}, {str(vsrc1)}, vcc",
+                dst,
+                src0,
+                vsrc1,
+            ]
         )
 
     @count_gprs

@@ -257,6 +257,21 @@ class GcnVirtualMachine:
         for i in range(self.wavefront_size):
             self.v[dst.index][i] = (val0[i] | val1[i]) & 0xFFFFFFFF
 
+    def v_cmp_gt_u32(self, src0: Sgpr | Vgpr | int, vsrc1: Vgpr):
+        val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(vsrc1)
+        for i in range(self.wavefront_size):
+            self.vcc[i] = int((val0[i] & 0xFFFFFFFF) > (val1[i] & 0xFFFFFFFF))
+
+    def v_cmp_lt_u32(self, src0: Sgpr | Vgpr | int, vsrc1: Vgpr):
+        val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(vsrc1)
+        for i in range(self.wavefront_size):
+            self.vcc[i] = int((val0[i] & 0xFFFFFFFF) < (val1[i] & 0xFFFFFFFF))
+
+    def v_cndmask_b32(self, dst: Vgpr, src0: Sgpr | Vgpr | int, vsrc1: Vgpr):
+        val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(vsrc1)
+        for i in range(self.wavefront_size):
+            self.v[dst.index][i] = val1[i] if self.vcc[i] else val0[i]
+
     def v_add_u32(self, dst: Vgpr, src0: Vgpr | int, src1: Sgpr | Vgpr | int):
         val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(src1)
         for i in range(self.wavefront_size):
@@ -420,13 +435,14 @@ class GcnVirtualMachine:
         for i in range(self.wavefront_size):
             self.v[dst.index][i] = val[i]
 
-    def buffer_load_dword(
+    def _buffer_load_bytes(
         self,
         dst: Vgpr | VgprRange,
         voffset: Vgpr,
         srd: SgprRange,
         soffset: Sgpr | int,
         const_offset: int,
+        num_elem_bytes: int,
     ):
         assert srd.size == 4
         srd0, srd1, srd2, _ = srd.split()
@@ -436,16 +452,44 @@ class GcnVirtualMachine:
         num_bytes = self._get_v_inst_src_val(srd2)[0]
         dst_idx = dst.index
         for i in range(self.wavefront_size):
-            addr = base + voffset_val[i] + soffset_val[i] + const_offset
-            if addr >= (base + soffset_val[0] + num_bytes + const_offset):
-                print(addr, base, num_bytes)
-                print(self.v[16][0])
-                assert False
-            self.v[dst_idx][i] = (
-                int.from_bytes(self.vmem.mem[addr : addr + 4], "little")
-                if addr < (base + soffset_val[0] + num_bytes + const_offset)
-                else 0
-            )
+            offset = (voffset_val[i] & 0xFFFFFFFF) + soffset_val[i] + const_offset
+            if offset + num_elem_bytes <= num_bytes:
+                addr = base + offset
+                self.v[dst_idx][i] = int.from_bytes(
+                    self.vmem.mem[addr : addr + num_elem_bytes], "little"
+                )
+            else:
+                self.v[dst_idx][i] = 0
+
+    def buffer_load_dword(
+        self,
+        dst: Vgpr | VgprRange,
+        voffset: Vgpr,
+        srd: SgprRange,
+        soffset: Sgpr | int,
+        const_offset: int,
+    ):
+        self._buffer_load_bytes(dst, voffset, srd, soffset, const_offset, 4)
+
+    def buffer_load_ushort(
+        self,
+        dst: Vgpr,
+        voffset: Vgpr,
+        srd: SgprRange,
+        soffset: Sgpr | int,
+        const_offset: int,
+    ):
+        self._buffer_load_bytes(dst, voffset, srd, soffset, const_offset, 2)
+
+    def buffer_load_ubyte(
+        self,
+        dst: Vgpr,
+        voffset: Vgpr,
+        srd: SgprRange,
+        soffset: Sgpr | int,
+        const_offset: int,
+    ):
+        self._buffer_load_bytes(dst, voffset, srd, soffset, const_offset, 1)
 
     def buffer_load_dwordx2(
         self,
@@ -471,13 +515,14 @@ class GcnVirtualMachine:
         self.buffer_load_dwordx2(dst0, voffset, srd, soffset, const_offset)
         self.buffer_load_dwordx2(dst1, voffset, srd, soffset, const_offset + 8)
 
-    def buffer_store_dword(
+    def _buffer_store_bytes(
         self,
         data: Vgpr,
         voffset: Vgpr,
         srd: SgprRange,
         soffset: Sgpr | int,
         const_offset: int,
+        num_elem_bytes: int,
     ):
         assert srd.size == 4
         srd0, srd1, srd2, _ = srd.split()
@@ -486,10 +531,44 @@ class GcnVirtualMachine:
         voffset_val = self._get_v_inst_src_val(voffset)
         soffset_val = self._get_v_inst_src_val(soffset)
         num_bytes = self._get_v_inst_src_val(srd2)[0]
+        mask = (1 << (8 * num_elem_bytes)) - 1
         for i in range(self.wavefront_size):
-            addr = base + voffset_val[i] + soffset_val[i] + const_offset
-            if addr < base + soffset_val[i] + const_offset + num_bytes:
-                self.vmem.mem[addr : addr + 4] = int.to_bytes(val[i], 4, "little")
+            offset = (voffset_val[i] & 0xFFFFFFFF) + soffset_val[i] + const_offset
+            if offset + num_elem_bytes <= num_bytes:
+                addr = base + offset
+                self.vmem.mem[addr : addr + num_elem_bytes] = int.to_bytes(
+                    val[i] & mask, num_elem_bytes, "little"
+                )
+
+    def buffer_store_dword(
+        self,
+        data: Vgpr,
+        voffset: Vgpr,
+        srd: SgprRange,
+        soffset: Sgpr | int,
+        const_offset: int,
+    ):
+        self._buffer_store_bytes(data, voffset, srd, soffset, const_offset, 4)
+
+    def buffer_store_short(
+        self,
+        data: Vgpr,
+        voffset: Vgpr,
+        srd: SgprRange,
+        soffset: Sgpr | int,
+        const_offset: int,
+    ):
+        self._buffer_store_bytes(data, voffset, srd, soffset, const_offset, 2)
+
+    def buffer_store_byte(
+        self,
+        data: Vgpr,
+        voffset: Vgpr,
+        srd: SgprRange,
+        soffset: Sgpr | int,
+        const_offset: int,
+    ):
+        self._buffer_store_bytes(data, voffset, srd, soffset, const_offset, 1)
 
     def buffer_store_dwordx2(
         self,

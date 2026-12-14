@@ -1146,3 +1146,41 @@ def test_s_setprio():
     assert "s_setprio 0" in asm
     vm.run(context)
 
+
+def test_v_cmp_cndmask_and_subdword_buffer_ops():
+    from generator.isa import Sgpr, SgprRange, Vgpr
+    context = GpuContext()
+    vm = GcnVirtualMachine(104, 256, 64)
+
+    # Set up SRD at s[4:7]: base=0, num_bytes=8 (4 shorts / 8 bytes)
+    vm.s[4] = 0
+    vm.s[5] = 0
+    vm.s[6] = 8
+    vm.s[7] = 0x20000
+    vm.s[10] = 4  # bound = 4 elements
+
+    for lane in range(8):
+        vm.v[0][lane] = lane          # coord
+        vm.v[1][lane] = lane * 2      # byte offset for ushort
+        vm.vmem.mem[lane * 2 : lane * 2 + 2] = int.to_bytes(0x1000 + lane, 2, "little")
+
+    # Mask lanes with coord >= 4 to OOB 0x7FFFFFFF
+    context.v_cmp_gt_u32(Sgpr(10), Vgpr(0))
+    context.v_cndmask_b32(Vgpr(1), 0x7FFFFFFF, Vgpr(1))
+    context.buffer_load_ushort(Vgpr(2), Vgpr(1), SgprRange(4, 4), 0, 0)
+    context.buffer_load_ubyte(Vgpr(3), Vgpr(1), SgprRange(4, 4), 0, 0)
+    # Write 0xABCD into valid lanes only (oob lanes must not corrupt memory)
+    context.v_mov_b32(Vgpr(4), 0xABCD)
+    context.buffer_store_short(Vgpr(4), Vgpr(1), SgprRange(4, 4), 0, 0)
+    vm.run(context)
+
+    for lane in range(4):
+        assert vm.v[2][lane] == 0x1000 + lane
+        assert vm.v[3][lane] == (0x1000 + lane) & 0xFF
+        assert int.from_bytes(vm.vmem.mem[lane * 2 : lane * 2 + 2], "little") == 0xABCD
+    for lane in range(4, 8):
+        assert vm.v[2][lane] == 0
+        assert vm.v[3][lane] == 0
+        assert int.from_bytes(vm.vmem.mem[lane * 2 : lane * 2 + 2], "little") == 0x1000 + lane
+
+
