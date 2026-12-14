@@ -41,7 +41,7 @@ from generator.config import (
     GemmSolutionConfig,
     get_magic_u32,
 )
-from generator.epilogue import emit_epilogue
+from generator.epilogue import emit_epilogue, emit_epilogue_stage
 from generator.prologue import (
     SgprAlloc,
     VgprAlloc,
@@ -129,59 +129,7 @@ def gemm(
         mem = MemoryOps(state, gemm_config)
         mem.emit_init()
         emit_mainloop(state, mem)
-
-        context.s_mov_b32(Sgpr(sgprs.alpha), Sgpr(sgprs.kern_args + 15))
-        context.s_mov_b32(Sgpr(sgprs.beta), Sgpr(sgprs.kern_args + 16))
-        context.comment("setup srd{c, d}")
-        context.s_mov_b64(SgprRange(sgprs.srd_c, 2), SgprRange(sgprs.kern_args + 4, 2))
-        context.s_mov_b64(SgprRange(sgprs.srd_d, 2), SgprRange(sgprs.kern_args + 6, 2))
-        context.s_mov_b32(Sgpr(sgprs.srd_c + 3), 0x20000)
-        context.s_mov_b32(Sgpr(sgprs.srd_d + 3), 0x20000)
-        context.s_mov_b32(Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.n))
-        context.s_mul_i32(
-            Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.stride_c_1)
-        )
-        context.s_mul_i32(
-            Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.srd_c + 2), datatype_size(config.cd_type)
-        )
-        context.s_mov_b32(Sgpr(sgprs.srd_d + 2), Sgpr(sgprs.n))
-        context.s_mul_i32(
-            Sgpr(sgprs.srd_d + 2), Sgpr(sgprs.srd_d + 2), Sgpr(sgprs.stride_d_1)
-        )
-        context.s_mul_i32(
-            Sgpr(sgprs.srd_d + 2), Sgpr(sgprs.srd_d + 2), datatype_size(config.cd_type)
-        )
-        # re-use
-        gl_offset_c = sgprs.gl_offset_a
-        gw_offset_d = sgprs.gl_offset_b
-        context.s_mul_i32(
-            Sgpr(gl_offset_c), Sgpr(sgprs.col_idx), Sgpr(sgprs.stride_c_1)
-        )
-        context.s_add_i32(Sgpr(gl_offset_c), Sgpr(gl_offset_c), Sgpr(sgprs.row_idx))
-        context.s_mul_i32(
-            Sgpr(gl_offset_c), Sgpr(gl_offset_c), datatype_size(config.cd_type)
-        )
-        context.s_mul_i32(
-            Sgpr(gw_offset_d), Sgpr(sgprs.col_idx), Sgpr(sgprs.stride_d_1)
-        )
-        context.s_add_i32(Sgpr(gw_offset_d), Sgpr(gw_offset_d), Sgpr(sgprs.row_idx))
-        context.s_mul_i32(
-            Sgpr(gw_offset_d), Sgpr(gw_offset_d), datatype_size(config.cd_type)
-        )
-
-        emit_epilogue(
-            context=context,
-            config=config,
-            opt=opt,
-            arch=arch,
-            sgprs=sgprs,
-            vgprs=vgprs,
-            agprs=agprs,
-            gw_offset_d=gw_offset_d,
-            gl_offset_c=gl_offset_c,
-            alloc_tmp_sgpr=alloc_tmp_sgpr,
-            lbl=lbl,
-        )
+        emit_epilogue_stage(state)
         return context.materialize()
 
     def body():

@@ -1,7 +1,11 @@
 from __future__ import annotations
+from typing import TYPE_CHECKING
 import math
 from generator.isa import GpuContext, Vgpr, Sgpr, AccVgpr, VgprRange, SgprRange
 from generator.config import DataType, GemmSolutionConfig, GemmOptimizations, datatype_size
+
+if TYPE_CHECKING:
+    from generator.prologue import KernelState
 
 
 def _emit_acc_scale(
@@ -118,6 +122,66 @@ def _emit_activation(
                 context.v_mul_f32(v, v, scratch_list[idx])
         return
     raise ValueError(f"Unsupported activation: {activation}")
+
+
+def emit_epilogue_stage(state: "KernelState") -> None:
+    """Emit alpha/beta, SRD_C/SRD_D, and C/D global offset setup, then emit the epilogue."""
+    context = state.context
+    config = state.config
+    sgprs = state.sgprs
+
+    context.s_mov_b32(Sgpr(sgprs.alpha), Sgpr(sgprs.kern_args + 15))
+    context.s_mov_b32(Sgpr(sgprs.beta), Sgpr(sgprs.kern_args + 16))
+    context.comment("setup srd{c, d}")
+    context.s_mov_b64(SgprRange(sgprs.srd_c, 2), SgprRange(sgprs.kern_args + 4, 2))
+    context.s_mov_b64(SgprRange(sgprs.srd_d, 2), SgprRange(sgprs.kern_args + 6, 2))
+    context.s_mov_b32(Sgpr(sgprs.srd_c + 3), 0x20000)
+    context.s_mov_b32(Sgpr(sgprs.srd_d + 3), 0x20000)
+    context.s_mov_b32(Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.n))
+    context.s_mul_i32(
+        Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.stride_c_1)
+    )
+    context.s_mul_i32(
+        Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.srd_c + 2), datatype_size(config.cd_type)
+    )
+    context.s_mov_b32(Sgpr(sgprs.srd_d + 2), Sgpr(sgprs.n))
+    context.s_mul_i32(
+        Sgpr(sgprs.srd_d + 2), Sgpr(sgprs.srd_d + 2), Sgpr(sgprs.stride_d_1)
+    )
+    context.s_mul_i32(
+        Sgpr(sgprs.srd_d + 2), Sgpr(sgprs.srd_d + 2), datatype_size(config.cd_type)
+    )
+    # re-use
+    gl_offset_c = sgprs.gl_offset_a
+    gw_offset_d = sgprs.gl_offset_b
+    context.s_mul_i32(
+        Sgpr(gl_offset_c), Sgpr(sgprs.col_idx), Sgpr(sgprs.stride_c_1)
+    )
+    context.s_add_i32(Sgpr(gl_offset_c), Sgpr(gl_offset_c), Sgpr(sgprs.row_idx))
+    context.s_mul_i32(
+        Sgpr(gl_offset_c), Sgpr(gl_offset_c), datatype_size(config.cd_type)
+    )
+    context.s_mul_i32(
+        Sgpr(gw_offset_d), Sgpr(sgprs.col_idx), Sgpr(sgprs.stride_d_1)
+    )
+    context.s_add_i32(Sgpr(gw_offset_d), Sgpr(gw_offset_d), Sgpr(sgprs.row_idx))
+    context.s_mul_i32(
+        Sgpr(gw_offset_d), Sgpr(gw_offset_d), datatype_size(config.cd_type)
+    )
+
+    emit_epilogue(
+        context=context,
+        config=config,
+        opt=state.opt,
+        arch=state.arch,
+        sgprs=sgprs,
+        vgprs=state.vgprs,
+        agprs=state.agprs,
+        gw_offset_d=gw_offset_d,
+        gl_offset_c=gl_offset_c,
+        alloc_tmp_sgpr=state.alloc_tmp_sgpr,
+        lbl=state.lbl,
+    )
 
 
 def emit_epilogue(
