@@ -60,6 +60,7 @@ from generator.prologue import (
     agpr_alloc,
     emit_prologue,
 )
+from generator.memory_ops import MemoryOps
 
 
 @gpu_function
@@ -132,1239 +133,44 @@ def gemm(
             lbl=lbl,
         )
         emit_prologue(state, gemm_config)
-        bpe_log_a = int(math.log2(datatype_size(gemm_config.a_type)))
-        bpe_log_b = int(math.log2(datatype_size(gemm_config.b_type)))
-
-        def make_lw_a_write(row, vdata):
-            return lambda: context.ds_write_inst(config.num_bytes_per_buffer_load[0])(
-                Vgpr(row), vdata, config.lds_offset_bytes[0]
-            )
-
-        stride_lds_elem_b = (
-            config.tile_size[1] + config.lds_pad_bytes[1] // datatype_size(config.b_type)
-            if config.trans_b
-            else config.depth_k + config.lds_pad_bytes[1] // datatype_size(config.b_type)
-        )
-        glvw_bytes_b = config.num_bytes_per_buffer_load[1]
-        dim0_b = config.depth_k if not config.trans_b else config.tile_size[1]
-        num_load_threads0_b = (dim0_b * datatype_size(config.b_type)) // glvw_bytes_b
-        num_load_threads1_b = config.num_workitems // num_load_threads0_b
-        gl_num_elements_b = glvw_bytes_b // datatype_size(config.b_type)
-
-        def make_lw_b_write(row, vdata, const_offset=0):
-            return lambda: context.ds_write_inst(config.num_bytes_per_buffer_load[1])(
-                Vgpr(row), vdata, config.lds_offset_bytes[1] + const_offset
-            )
-
-        def make_lw_b_write_b32(row, vdata_single, const_offset=0):
-            return lambda: context.ds_write_b32(
-                Vgpr(row), vdata_single, config.lds_offset_bytes[1] + const_offset
-            )
-
-        def make_lw_b_write_b64(row, vdata_pair, const_offset=0):
-            return lambda: context.ds_write_b64(
-                Vgpr(row), vdata_pair, config.lds_offset_bytes[1] + const_offset
-            )
-
-        def lw_a_gen(g_buf_idx: int = 0):
-            for j, col in enumerate(vgprs.lw_addr_a):
-                for i, row in enumerate(col):
-                    vdata = (
-                        VgprRange(
-                            vgprs.gl_data_a[g_buf_idx][j][i],
-                            config.num_bytes_per_buffer_load[0] // 4,
-                        )
-                        if config.num_bytes_per_buffer_load[0] > 4
-                        else Vgpr(vgprs.gl_data_a[g_buf_idx][j][i])
-                    )
-                    yield make_lw_a_write(row, vdata)
-
-        def lw_b_gen(g_buf_idx: int = 0, lds_buf_idx: int = 0):
-            for j, col in enumerate(vgprs.lw_addr_b):
-                for i, row in enumerate(col):
-                    vdata = (
-                        VgprRange(
-                            vgprs.gl_data_b[g_buf_idx][j][i],
-                            config.num_bytes_per_buffer_load[1] // 4,
-                        )
-                        if config.num_bytes_per_buffer_load[1] > 4
-                        else Vgpr(vgprs.gl_data_b[g_buf_idx][j][i])
-                    )
-                    const_offset = (
-                        (j * num_load_threads1_b * stride_lds_elem_b + i * num_load_threads0_b * gl_num_elements_b)
-                        * datatype_size(config.b_type)
-                        if getattr(config, "direct_to_vgpr_a", False)
-                        else 0
-                    )
-                    if getattr(config, "lds_block_size_per_pad_b", 0) > 0 and getattr(config, "lds_pad_b", 0) > 0:
-                        pad_bytes = config.lds_pad_b * datatype_size(config.b_type)
-                        const_offset += (const_offset // config.lds_block_size_per_pad_b) * pad_bytes
-                    if getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds:
-                        const_offset += lds_buf_idx * config.lds_swap_offset_bytes
-                    yield make_lw_b_write(row, vdata, const_offset)
-
-        def make_lw_b_and_reload_write(row, vdata, j, i, num_dwords_per_load):
-            def emit():
-                context.ds_write_inst(config.num_bytes_per_buffer_load[1])(
-                    Vgpr(row), vdata, config.lds_offset_bytes[1]
-                )
-                context.buffer_load_inst(num_dwords_per_load)(
-                    vdata,
-                    Vgpr(vgprs.gl_offset_b[j][i]),
-                    SgprRange(sgprs.srd_b, 4),
-                    Sgpr(sgprs.gl_offset_b),
-                    0,
-                )
-            return emit
-
-        def lw_b_and_reload_gen(g_buf_idx: int = 0):
-            for j, col in enumerate(vgprs.lw_addr_b):
-                for i, row in enumerate(col):
-                    num_dwords_b = config.num_bytes_per_buffer_load[1] // 4
-                    vdata = (
-                        VgprRange(
-                            vgprs.gl_data_b[g_buf_idx][j][i],
-                            num_dwords_b,
-                        )
-                        if num_dwords_b > 1
-                        else Vgpr(vgprs.gl_data_b[g_buf_idx][j][i])
-                    )
-                    yield make_lw_b_and_reload_write(row, vdata, j, i, num_dwords_b)
-
-        def lw_b_write_nodes_gen(g_buf_idx: int = 0, lds_buf_idx: int = 0):
-            group_idx = 0
-            for j, col in enumerate(vgprs.lw_addr_b):
-                for i, row in enumerate(col):
-                    vdata = (
-                        VgprRange(
-                            vgprs.gl_data_b[g_buf_idx][j][i],
-                            config.num_bytes_per_buffer_load[1] // 4,
-                        )
-                        if config.num_bytes_per_buffer_load[1] > 4
-                        else Vgpr(vgprs.gl_data_b[g_buf_idx][j][i])
-                    )
-                    const_offset = (
-                        (j * num_load_threads1_b * stride_lds_elem_b + i * num_load_threads0_b * gl_num_elements_b)
-                        * datatype_size(config.b_type)
-                        if getattr(config, "direct_to_vgpr_a", False)
-                        else 0
-                    )
-                    if getattr(config, "lds_block_size_per_pad_b", 0) > 0 and getattr(config, "lds_pad_b", 0) > 0:
-                        pad_bytes = config.lds_pad_b * datatype_size(config.b_type)
-                        const_offset += (const_offset // config.lds_block_size_per_pad_b) * pad_bytes
-                    if getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds:
-                        const_offset += lds_buf_idx * config.lds_swap_offset_bytes
-                    if getattr(config, "split_lds_write_b64", False) and config.num_bytes_per_buffer_load[1] == 16:
-                        base_v = vgprs.gl_data_b[g_buf_idx][j][i]
-                        for d in range(2):
-                            v_pair = VgprRange(base_v + d * 2, 2)
-                            yield make_lw_b_write_b64(row, v_pair, const_offset + d * 8), row, v_pair, group_idx, d
-                    elif getattr(config, "split_lds_write_b32", False) and config.num_bytes_per_buffer_load[1] == 16:
-                        base_v = vgprs.gl_data_b[g_buf_idx][j][i]
-                        for d in range(4):
-                            v_single = Vgpr(base_v + d)
-                            yield make_lw_b_write_b32(row, v_single, const_offset + d * 4), row, v_single, group_idx, d
-                    else:
-                        yield make_lw_b_write(row, vdata, const_offset), row, vdata, group_idx, 0
-                    group_idx += 1
-
-        def reload_b_nodes_gen(g_buf_idx: int = 0):
-            group_idx = 0
-            for j, col in enumerate(vgprs.lw_addr_b):
-                for i, row in enumerate(col):
-                    num_dwords_b = config.num_bytes_per_buffer_load[1] // 4
-                    vdata = (
-                        VgprRange(
-                            vgprs.gl_data_b[g_buf_idx][j][i],
-                            num_dwords_b,
-                        )
-                        if num_dwords_b > 1
-                        else Vgpr(vgprs.gl_data_b[g_buf_idx][j][i])
-                    )
-                    yield make_gl_b_load(vdata, j, i, num_dwords_b), vdata, group_idx
-                    group_idx += 1
-
-        def lw_a(g_buf_idx: int = 0):
-            for inst in lw_a_gen(g_buf_idx):
-                inst()
-
-        def lw_b(g_buf_idx: int = 0, lds_buf_idx: int = 0):
-            for inst in lw_b_gen(g_buf_idx, lds_buf_idx):
-                inst()
-        context.label(lbl("addr_calculations"))
-        if getattr(config, "direct_to_vgpr_a", False):
-            if not config.trans_a:
-                context.comment("DTVA NN: 100% coalesced gl_addr_a calculation")
-                context.v_lshrrev_b32(Vgpr(vgprs.t_row), 6, Vgpr(vgprs.t_id))       # w_id
-                context.v_and_b32(Vgpr(vgprs.t_col), 63, Vgpr(vgprs.t_id))          # wt_id
-
-                with alloc_tmp_vgpr(1) as v_k_base:
-                    # t_grp = wt_id >> 4 (0..3)
-                    context.v_lshrrev_b32(v_k_base, 4, Vgpr(vgprs.t_col))
-                    # k_base = t_grp * 8 if config.vector_ds_read else t_grp * 4
-                    k_grp_shift = 3 if config.vector_ds_read else 2
-                    context.v_lshlrev_b32(v_k_base, k_grp_shift, v_k_base)
-
-                    # t_row = wt_id & 15 (0..15)
-                    context.v_and_b32(Vgpr(vgprs.t_col), 15, Vgpr(vgprs.t_col))
-
-                    # m_wave_stride = wave_tiling[0] * mfma[0] (e.g. 8 * 16 = 128)
-                    m_wave_stride = config.wave_tiling[0] * config.mfma[0]
-                    if (m_wave_stride & (m_wave_stride - 1)) == 0:
-                        context.v_lshlrev_b32(Vgpr(vgprs.t_row), int(math.log2(m_wave_stride)), Vgpr(vgprs.t_row))
-                    else:
-                        with alloc_tmp_sgpr(1) as stmp:
-                            context.s_mov_b32(stmp, m_wave_stride)
-                            context.v_mul_lo_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
-
-                    # row_base = w_id * m_wave_stride + t_row * wave_tiling[0]
-                    if (config.wave_tiling[0] & (config.wave_tiling[0] - 1)) == 0:
-                        context.v_lshlrev_b32(Vgpr(vgprs.t_col), int(math.log2(config.wave_tiling[0])), Vgpr(vgprs.t_col))
-                    else:
-                        with alloc_tmp_sgpr(1) as stmp:
-                            context.s_mov_b32(stmp, config.wave_tiling[0])
-                            context.v_mul_lo_u32(Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), stmp)
-
-                    context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), Vgpr(vgprs.t_col)) # v_row_base
-
-                    # v_base = (v_row_base + v_k_base * stride_a_1) * 2 bytes
-                    context.v_mul_lo_u32(v_k_base, v_k_base, Sgpr(sgprs.stride_a_1))
-                    context.v_add_u32(v_k_base, v_k_base, Vgpr(vgprs.t_row))
-                    context.v_lshlrev_b32(v_k_base, 1, v_k_base) # v_base in bytes
-
-                    # 16 column offsets:
-                    for i in range(16):
-                        dst_reg = Vgpr(vgprs.gl_offset_a[0][i])
-                        u = i // 4
-                        c = i % 4
-                        if config.vector_ds_read:
-                            k_const = 32 * (u // 2) + 4 * (u % 2) + c
-                        else:
-                            k_const = 16 * u + c
-                        if k_const == 0:
-                            context.v_mov_b32(dst_reg, v_k_base)
-                        else:
-                            with alloc_tmp_sgpr(1) as stmp:
-                                context.s_mov_b32(stmp, k_const)
-                                context.s_mul_i32(stmp, stmp, Sgpr(sgprs.stride_a_1_bytes))
-                                context.v_add_u32(dst_reg, v_k_base, stmp)
-            else:
-                context.comment("DTVA TN: gl_addr_a calculation")
-                context.v_lshrrev_b32(Vgpr(vgprs.t_row), 6, Vgpr(vgprs.t_id))       # w_id
-                context.v_and_b32(Vgpr(vgprs.t_col), 63, Vgpr(vgprs.t_id))          # wt_id
-
-                with alloc_tmp_vgpr(1) as v_k_base:
-                    bpe_log_a = int(math.log2(datatype_size(config.a_type)))
-                    context.v_and_b32(v_k_base, 48, Vgpr(vgprs.t_col))              # wt_id & 48
-                    if bpe_log_a > 0:
-                        context.v_lshrrev_b32(v_k_base, bpe_log_a, v_k_base)        # k_base = (wt_id // 16) * (16 // bpe)
-
-                    context.v_and_b32(Vgpr(vgprs.t_col), 15, Vgpr(vgprs.t_col))      # wt_id & 15
-                    m_per_wave = config.wave_tiling[0] * config.mfma[0]
-                    if (m_per_wave & (m_per_wave - 1)) == 0:
-                        context.v_lshlrev_b32(Vgpr(vgprs.t_row), int(math.log2(m_per_wave)), Vgpr(vgprs.t_row))
-                    else:
-                        with alloc_tmp_sgpr(1) as stmp:
-                            context.s_mov_b32(stmp, m_per_wave)
-                            context.v_mul_lo_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
-                    context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), Vgpr(vgprs.t_col)) # base m0
-
-                    for i in range(config.wave_tiling[0]):
-                        dst_reg = Vgpr(vgprs.gl_offset_a[0][i])
-                        with alloc_tmp_sgpr(1) as stmp:
-                            context.s_mov_b32(stmp, 16 * i)
-                            context.v_add_u32(dst_reg, Vgpr(vgprs.t_row), stmp)
-                            context.v_mul_lo_u32(dst_reg, dst_reg, Sgpr(sgprs.stride_a_1))
-                            context.v_add_u32(dst_reg, dst_reg, v_k_base)
-                            if bpe_log_a > 0:
-                                context.v_lshlrev_b32(dst_reg, bpe_log_a, dst_reg)
-        else:
-            gl_num_elements_a = config.num_bytes_per_buffer_load[0] // datatype_size(
-                config.a_type
-            )
-            dim0_a = config.depth_k if config.trans_a else config.tile_size[0]
-            dim1_a = config.tile_size[0] if config.trans_a else config.depth_k
-            num_load_threads0_a = dim0_a // gl_num_elements_a
-            num_load_threads1_a = config.num_workitems // num_load_threads0_a
-            context.v_and_b32(
-                Vgpr(vgprs.t_row),
-                Vgpr(vgprs.t_id),
-                dim0_a // gl_num_elements_a - 1,
-            )
-            context.v_mul_lo_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), gl_num_elements_a)
-            context.v_lshrrev_b32(
-                Vgpr(vgprs.t_col), int(math.log2(num_load_threads0_a)), Vgpr(vgprs.t_id)
-            )
-
-            for j, col in enumerate(vgprs.gl_offset_a):
-                for i, row in enumerate(col):
-                    with alloc_tmp_sgpr(1) as stmp:
-                        context.comment(f"gl_addr_a_{i}_{j}")
-                        context.s_mov_b32(stmp, j * num_load_threads1_a)
-                        context.v_add_u32(
-                            Vgpr(vgprs.gl_offset_a[j][i]), Vgpr(vgprs.t_col), stmp
-                        )
-                        context.v_mul_lo_u32(
-                            Vgpr(vgprs.gl_offset_a[j][i]),
-                            Vgpr(vgprs.gl_offset_a[j][i]),
-                            Sgpr(sgprs.stride_a_1),
-                        )
-                        context.v_add_u32(
-                            Vgpr(vgprs.gl_offset_a[j][i]),
-                            Vgpr(vgprs.gl_offset_a[j][i]),
-                            Vgpr(vgprs.t_row),
-                        )
-                        context.s_mov_b32(stmp, i * num_load_threads0_a * gl_num_elements_a)
-                        context.v_add_u32(
-                            Vgpr(vgprs.gl_offset_a[j][i]),
-                            Vgpr(vgprs.gl_offset_a[j][i]),
-                            stmp,
-                        )
-                        context.v_mul_lo_u32(
-                            Vgpr(vgprs.gl_offset_a[j][i]),
-                            datatype_size(config.a_type),
-                            Vgpr(vgprs.gl_offset_a[j][i]),
-                        )
-
-        gl_num_elements_b = config.num_bytes_per_buffer_load[1] // datatype_size(
-            config.b_type
-        )
-        dim0_b = config.tile_size[1] if config.trans_b else config.depth_k
-        dim1_b = config.depth_k if config.trans_b else config.tile_size[1]
-        num_load_threads0_b = dim0_b // gl_num_elements_b
-        num_load_threads1_b = config.num_workitems // num_load_threads0_b
-        context.v_and_b32(
-            Vgpr(vgprs.t_row), Vgpr(vgprs.t_id), dim0_b // gl_num_elements_b - 1
-        )
-        context.v_mul_lo_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), gl_num_elements_b)
-        context.v_lshrrev_b32(
-            Vgpr(vgprs.t_col), int(math.log2(num_load_threads0_b)), Vgpr(vgprs.t_id)
-        )
-
-        for j, col in enumerate(vgprs.gl_offset_b):
-            for i, row in enumerate(col):
-                with alloc_tmp_sgpr(1) as stmp:
-                    context.comment(f"gl_addr_b_{i}_{j}")
-                    context.s_mov_b32(stmp, j * num_load_threads1_b)
-                    context.v_add_u32(
-                        Vgpr(vgprs.gl_offset_b[j][i]), Vgpr(vgprs.t_col), stmp
-                    )
-                    context.v_mul_lo_u32(
-                        Vgpr(vgprs.gl_offset_b[j][i]),
-                        Vgpr(vgprs.gl_offset_b[j][i]),
-                        Sgpr(sgprs.stride_b_1),
-                    )
-                    context.v_add_u32(
-                        Vgpr(vgprs.gl_offset_b[j][i]),
-                        Vgpr(vgprs.gl_offset_b[j][i]),
-                        Vgpr(vgprs.t_row),
-                    )
-                    context.s_mov_b32(stmp, i * num_load_threads0_b * gl_num_elements_b)
-                    context.v_add_u32(
-                        Vgpr(vgprs.gl_offset_b[j][i]),
-                        Vgpr(vgprs.gl_offset_b[j][i]),
-                        stmp,
-                    )
-                    context.v_mul_lo_u32(
-                        Vgpr(vgprs.gl_offset_b[j][i]),
-                        datatype_size(config.b_type),
-                        Vgpr(vgprs.gl_offset_b[j][i]),
-                    )
-
-        valu_num_vgpr_a = max(1, config.wave_tiling[0] // 2)
-
-        def make_dtva_nn_load(dst, offset_idx):
-            fn = lambda: context.buffer_load_inst(valu_num_vgpr_a)(
-                dst,
-                Vgpr(vgprs.gl_offset_a[0][offset_idx]),
-                SgprRange(sgprs.srd_a, 4),
-                Sgpr(sgprs.gl_offset_a),
-                0,
-            )
-            return fn
-
-        def gl_a_nn_step_gen(target_buf: int, u: int):
-            for c in range(4):
-                offset_idx = 4 * u + c
-                dst = (
-                    VgprRange(vgprs.valu_a[target_buf][0][c], valu_num_vgpr_a)
-                    if valu_num_vgpr_a > 1
-                    else Vgpr(vgprs.valu_a[target_buf][0][c])
-                )
-                yield make_dtva_nn_load(dst, offset_idx)
-
-        def emit_permute_a(comp_buf: int):
-            for node in make_perm_nodes_a(comp_buf):
-                node.emit(context)
-
-        def make_perm_nodes_a(comp_buf: int):
-            num_pairs = config.wave_tiling[0] // 2
-            reg_0 = vgprs.valu_a[comp_buf][0][0]
-            reg_1 = vgprs.valu_a[comp_buf][0][1]
-            reg_2 = vgprs.valu_a[comp_buf][0][2]
-            reg_3 = vgprs.valu_a[comp_buf][0][3]
-
-            nodes = []
-            for p in range(num_pairs):
-                dst_even = vgprs.v_perm_a[0][2 * p]
-                dst_odd = vgprs.v_perm_a[0][2 * p + 1]
-
-                def emit_pair(ctx=None, p=p, dst_even=dst_even, dst_odd=dst_odd, reg_0=reg_0, reg_1=reg_1, reg_2=reg_2, reg_3=reg_3):
-                    # Even MFMA row (2*p): s_perm_lo (0x05040100)
-                    context.v_perm_b32(
-                        Vgpr(dst_even + 0),
-                        Vgpr(reg_1 + p),
-                        Vgpr(reg_0 + p),
-                        Sgpr(sgprs.s_perm_lo),
-                    )
-                    context.v_perm_b32(
-                        Vgpr(dst_even + 1),
-                        Vgpr(reg_3 + p),
-                        Vgpr(reg_2 + p),
-                        Sgpr(sgprs.s_perm_lo),
-                    )
-                    # Odd MFMA row (2*p + 1): s_perm_hi (0x07060302)
-                    context.v_perm_b32(
-                        Vgpr(dst_odd + 0),
-                        Vgpr(reg_1 + p),
-                        Vgpr(reg_0 + p),
-                        Sgpr(sgprs.s_perm_hi),
-                    )
-                    context.v_perm_b32(
-                        Vgpr(dst_odd + 1),
-                        Vgpr(reg_3 + p),
-                        Vgpr(reg_2 + p),
-                        Sgpr(sgprs.s_perm_hi),
-                    )
-
-                nodes.append(
-                    InstructionNode(
-                        inst_type=InstType.VALU,
-                        emit_fn=emit_pair,
-                        latency=4,
-                        def_regs=[VgprRange(dst_even, 2), VgprRange(dst_odd, 2)],
-                        use_regs=[Vgpr(reg_0 + p), Vgpr(reg_1 + p), Vgpr(reg_2 + p), Vgpr(reg_3 + p)],
-                        desc=f"perm_a_pair_{p}",
-                    )
-                )
-            return nodes
-
-        def make_dtva_load(dst, row_idx, const_offset):
-            fn = lambda: context.buffer_load_dwordx4(
-                dst,
-                Vgpr(vgprs.gl_offset_a[0][row_idx]),
-                SgprRange(sgprs.srd_a, 4),
-                Sgpr(sgprs.gl_offset_a),
-                const_offset,
-            )
-            return fn
-
-        def gl_a_chunk_gen(target_buf_idx: int, pair_idx: int, start_row: int, count: int, const_base: int = 0):
-            pair_k_bytes = pair_idx * (config.depth_k // 2) * datatype_size(config.a_type)
-            for r in range(start_row, start_row + count):
-                dst = VgprRange(vgprs.valu_a[target_buf_idx][0][r], 4)
-                yield make_dtva_load(dst, r, const_base + pair_k_bytes)
-
-        def gl_a_pair_gen(pair_idx: int, const_base: int = 0, target_buf_idx: int = None):
-            t_buf = pair_idx if target_buf_idx is None else target_buf_idx
-            yield from gl_a_chunk_gen(t_buf, pair_idx, 0, config.wave_tiling[0], const_base)
-
-        def make_gl_a_load(dst, j, i, num_dwords_per_load):
-            return lambda: context.buffer_load_inst(num_dwords_per_load)(
-                dst,
-                Vgpr(vgprs.gl_offset_a[j][i]),
-                SgprRange(sgprs.srd_a, 4),
-                Sgpr(sgprs.gl_offset_a),
-                0,
-            )
-
-        def make_gl_b_load(dst, j, i, num_dwords_per_load):
-            return lambda: context.buffer_load_inst(num_dwords_per_load)(
-                dst,
-                Vgpr(vgprs.gl_offset_b[j][i]),
-                SgprRange(sgprs.srd_b, 4),
-                Sgpr(sgprs.gl_offset_b),
-                0,
-            )
-
-        def gl_a_gen(g_buf_idx: int = 0):
-            if getattr(config, "direct_to_vgpr_a", False):
-                if not config.trans_a:
-                    for u in range(config.num_unrolled_iters):
-                        yield from gl_a_nn_step_gen(u, u)
-                else:
-                    yield from gl_a_pair_gen(0)
-                    yield from gl_a_pair_gen(1)
-                return
-            for j, col in enumerate(vgprs.gl_data_a[g_buf_idx]):
-                for i, row in enumerate(col):
-                    num_dwords_per_load = (
-                        gl_num_elements_a * datatype_size(config.a_type) // 4
-                    )
-                    dst = (
-                        VgprRange(row, num_dwords_per_load)
-                        if num_dwords_per_load > 1
-                        else Vgpr(row)
-                    )
-                    yield make_gl_a_load(dst, j, i, num_dwords_per_load)
-
-        def gl_b_gen(g_buf_idx: int = 0):
-            for j, col in enumerate(vgprs.gl_data_b[g_buf_idx]):
-                for i, row in enumerate(col):
-                    num_dwords_per_load = (
-                        gl_num_elements_b * datatype_size(config.b_type) // 4
-                    )
-                    dst = (
-                        VgprRange(row, num_dwords_per_load)
-                        if num_dwords_per_load > 1
-                        else Vgpr(row)
-                    )
-                    yield make_gl_b_load(dst, j, i, num_dwords_per_load)
-
-        def gl_a(g_buf_idx: int = 0):
-            context.comment(f"gl_a {g_buf_idx}")
-            for inst in gl_a_gen(g_buf_idx):
-                inst()
-
-        def gl_b(g_buf_idx: int = 0):
-            context.comment(f"gl_b {g_buf_idx}")
-            for inst in gl_b_gen(g_buf_idx):
-                inst()
-
-        num_gl_insts = len(list(gl_a_gen(0))) + len(list(gl_b_gen(0)))
-
-        def set_next_gl_soffset_a_from_k_idx(offset_idx=0):
-            context.comment(f"map k index A, offset_idx: {offset_idx}")
-            with alloc_tmp_sgpr(1) as stmp:
-                context.s_add_i32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.k_idx), Sgpr(sgprs.map_k_offset))
-                if offset_idx != 0:
-                    context.s_add_i32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.mapped_k_idx), offset_idx)
-
-                # wrap around if mapped_k_idx >= k
-                context.s_sub_i32(stmp, Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.k))
-                context.s_cmp_lt_u32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.k))
-                context.s_cselect_b32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.mapped_k_idx), stmp)
-
-                if not config.trans_a:
-                    context.s_mul_i32(stmp, Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.stride_a_1_bytes))
-                else:
-                    context.s_lshl_b32(stmp, Sgpr(sgprs.mapped_k_idx), bpe_log_a)
-                context.s_add_i32(Sgpr(sgprs.gl_offset_a), Sgpr(sgprs.gl_offset_a_base), stmp)
-
-        def set_next_gl_soffset_b_from_k_idx(offset_idx=0):
-            context.comment(f"map k index B, offset_idx: {offset_idx}")
-            with alloc_tmp_sgpr(1) as stmp:
-                context.s_add_i32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.k_idx), Sgpr(sgprs.map_k_offset))
-                if offset_idx != 0:
-                    context.s_add_i32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.mapped_k_idx), offset_idx)
-
-                # wrap around if mapped_k_idx >= k
-                context.s_sub_i32(stmp, Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.k))
-                context.s_cmp_lt_u32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.k))
-                context.s_cselect_b32(Sgpr(sgprs.mapped_k_idx), Sgpr(sgprs.mapped_k_idx), stmp)
-
-                if not config.trans_b:
-                    context.s_lshl_b32(stmp, Sgpr(sgprs.mapped_k_idx), bpe_log_b)
-                else:
-                    context.s_lshl_b32(stmp, Sgpr(sgprs.stride_b_1), bpe_log_b)
-                    context.s_mul_i32(stmp, Sgpr(sgprs.mapped_k_idx), stmp)
-                context.s_add_i32(Sgpr(sgprs.gl_offset_b), Sgpr(sgprs.gl_offset_b_base), stmp)
-
-        def set_next_gl_soffsets_from_k_idx(offset_idx=0):
-            set_next_gl_soffset_a_from_k_idx(offset_idx)
-            set_next_gl_soffset_b_from_k_idx(offset_idx)
-
-        def gl_increments():
-            with alloc_tmp_sgpr(1) as stmp:
-                context.comment("gl_offset increments for unrolled loop")
-                if not config.trans_a:
-                    context.s_mul_i32(
-                        stmp,
-                        Sgpr(sgprs.stride_a_1),
-                        config.depth_k * datatype_size(config.a_type),
-                    )
-                    context.s_add_i32(
-                        Sgpr(sgprs.gl_offset_a), Sgpr(sgprs.gl_offset_a), stmp
-                    )
-                else:
-                    context.s_add_i32(
-                        Sgpr(sgprs.gl_offset_a),
-                        Sgpr(sgprs.gl_offset_a),
-                        config.depth_k * datatype_size(config.a_type),
-                    )
-
-                if not config.trans_b:
-                    context.s_add_i32(
-                        Sgpr(sgprs.gl_offset_b),
-                        Sgpr(sgprs.gl_offset_b),
-                        config.depth_k * datatype_size(config.b_type),
-                    )
-                else:
-                    context.s_mul_i32(
-                        stmp,
-                        Sgpr(sgprs.stride_b_1),
-                        config.depth_k * datatype_size(config.b_type),
-                    )
-                    context.s_add_i32(
-                        Sgpr(sgprs.gl_offset_b), Sgpr(sgprs.gl_offset_b), stmp
-                    )
-
-        def gl_increments_a():
-            with alloc_tmp_sgpr(1) as stmp:
-                context.comment("gl_offset_a increment for unrolled loop")
-                if not config.trans_a:
-                    context.s_mul_i32(
-                        stmp,
-                        Sgpr(sgprs.stride_a_1),
-                        config.depth_k * datatype_size(config.a_type),
-                    )
-                    context.s_add_i32(
-                        Sgpr(sgprs.gl_offset_a), Sgpr(sgprs.gl_offset_a), stmp
-                    )
-                else:
-                    context.s_add_i32(
-                        Sgpr(sgprs.gl_offset_a),
-                        Sgpr(sgprs.gl_offset_a),
-                        config.depth_k * datatype_size(config.a_type),
-                    )
-
-        def gl_increments_b():
-            with alloc_tmp_sgpr(1) as stmp:
-                if not config.trans_b:
-                    context.s_add_i32(
-                        Sgpr(sgprs.gl_offset_b),
-                        Sgpr(sgprs.gl_offset_b),
-                        config.depth_k * datatype_size(config.b_type),
-                    )
-                else:
-                    context.s_mul_i32(
-                        stmp,
-                        Sgpr(sgprs.stride_b_1),
-                        config.depth_k * datatype_size(config.b_type),
-                    )
-                    context.s_add_i32(
-                        Sgpr(sgprs.gl_offset_b), Sgpr(sgprs.gl_offset_b), stmp
-                    )
-
-        def swap_lds_write_addr():
-            if config.single_buffer_lds:
-                return
-            context.comment("swap ds write address")
-            context.s_mov_b32(Sgpr(sgprs.lds_start_addr), config.lds_swap_offset_bytes)
-            for j, col in enumerate(vgprs.lw_addr_a):
-                for i, row in enumerate(col):
-                    context.v_add_u32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_start_addr))
-
-            if getattr(config, "direct_to_vgpr_a", False):
-                context.v_add_u32(Vgpr(vgprs.lw_addr_b[0][0]), Vgpr(vgprs.lw_addr_b[0][0]), Sgpr(sgprs.lds_start_addr))
-            else:
-                for j, col in enumerate(vgprs.lw_addr_b):
-                    for i, row in enumerate(col):
-                        context.v_add_u32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_start_addr))
-
-        if not getattr(config, "direct_to_vgpr_a", False):
-            # First calculate the write offsets base (which starts at buffer index 0)
-            context.comment("lw_a")
-            context.v_and_b32(
-                Vgpr(vgprs.t_row),
-                Vgpr(vgprs.t_id),
-                dim0_a // gl_num_elements_a - 1,
-            )
-
-            context.v_mul_lo_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), gl_num_elements_a)
-            context.v_lshrrev_b32(
-                Vgpr(vgprs.t_col), int(math.log2(num_load_threads0_a)), Vgpr(vgprs.t_id)
-            )
-
-            stride_lds_elem_a = (
-                config.depth_k + config.lds_pad_bytes[0] // datatype_size(config.a_type)
-                if config.trans_a
-                else config.tile_size[0] + config.lds_pad_bytes[0] // datatype_size(config.a_type)
-            )
-            for j, col in enumerate(vgprs.lw_addr_a):
-                for i, row in enumerate(col):
-                    with alloc_tmp_sgpr(1) as stmp:
-                        context.comment(f"lw_addr_a_{i}_{j}")
-                        context.s_mov_b32(stmp, j * num_load_threads1_a)
-                        context.v_add_u32(Vgpr(row), Vgpr(vgprs.t_col), stmp)
-                        context.s_mov_b32(stmp, stride_lds_elem_a)
-                        context.v_mul_lo_u32(Vgpr(row), Vgpr(row), stmp)
-                        context.s_mov_b32(stmp, i * num_load_threads0_a * gl_num_elements_a)
-                        context.v_add_u32(Vgpr(row), Vgpr(row), stmp)
-                    context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_row))
-                    context.v_mul_lo_u32(Vgpr(row), Vgpr(row), datatype_size(config.a_type))
-
-        context.comment("lw_b")
-        context.v_and_b32(
-            Vgpr(vgprs.t_row), Vgpr(vgprs.t_id), dim0_b // gl_num_elements_b - 1
-        )
-        context.v_mul_lo_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), gl_num_elements_b)
-        context.v_lshrrev_b32(
-            Vgpr(vgprs.t_col), int(math.log2(num_load_threads0_b)), Vgpr(vgprs.t_id)
-        )
-
-        stride_lds_elem_b = (
-            config.tile_size[1]
-            if getattr(config, "lds_block_size_per_pad_b", 0) > 0
-            else (config.tile_size[1] + config.lds_pad_bytes[1] // datatype_size(config.b_type))
-        ) if config.trans_b else (
-            config.depth_k
-            if getattr(config, "lds_block_size_per_pad_b", 0) > 0
-            else (config.depth_k + config.lds_pad_bytes[1] // datatype_size(config.b_type))
-        )
-        if getattr(config, "direct_to_vgpr_a", False):
-            row = vgprs.lw_addr_b[0][0]
-            with alloc_tmp_sgpr(1) as stmp:
-                context.s_mov_b32(stmp, stride_lds_elem_b)
-                context.v_mul_lo_u32(Vgpr(row), Vgpr(vgprs.t_col), stmp)
-            context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_row))
-            context.v_mul_lo_u32(Vgpr(row), Vgpr(row), datatype_size(config.b_type))
-            if getattr(config, "lds_block_size_per_pad_b", 0) > 0 and getattr(config, "lds_pad_b", 0) > 0:
-                shift_div = int(math.log2(config.lds_block_size_per_pad_b))
-                pad_bytes = config.lds_pad_b * datatype_size(config.b_type)
-                shift_mul = int(math.log2(pad_bytes))
-                with alloc_tmp_vgpr(1) as vtmp:
-                    context.v_lshrrev_b32(vtmp, shift_div, Vgpr(row))
-                    context.v_lshlrev_b32(vtmp, shift_mul, vtmp)
-                    context.v_add_u32(Vgpr(row), Vgpr(row), vtmp)
-        else:
-            for j, col in enumerate(vgprs.lw_addr_b):
-                for i, row in enumerate(col):
-                    with alloc_tmp_sgpr(1) as stmp:
-                        context.comment(f"lw_addr_b_{i}_{j}")
-                        context.s_mov_b32(stmp, j * num_load_threads1_b)
-                        context.v_add_u32(Vgpr(row), Vgpr(vgprs.t_col), stmp)
-                        context.s_mov_b32(stmp, stride_lds_elem_b)
-                        context.v_mul_lo_u32(Vgpr(row), Vgpr(row), stmp)
-                        context.s_mov_b32(stmp, i * num_load_threads0_b * gl_num_elements_b)
-                        context.v_add_u32(Vgpr(row), Vgpr(row), stmp)
-                    context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_row))
-                    context.v_mul_lo_u32(Vgpr(row), Vgpr(row), datatype_size(config.b_type))
-
-        # Perform prefetch loop config.vmem_stage times
-        if opt.map_k_idx:
-            set_next_gl_soffsets_from_k_idx(0)
-
-        if getattr(config, "direct_to_vgpr_a", False):
-            if config.single_buffer_lds:
-                if not config.trans_a:
-                    context.comment("DTVA NN prefetch: issue Tile 0 A (all 4 steps) and B")
-                    for u in range(config.num_unrolled_iters):
-                        for inst in gl_a_nn_step_gen(target_buf=u, u=u):
-                            inst()
-                else:
-                    context.comment("DTVA prefetch: issue Tile 0 A pair 0, pair 1 and B")
-                    for inst in gl_a_pair_gen(0, const_base=0):
-                        inst()
-                    for inst in gl_a_pair_gen(1, const_base=0):
-                        inst()
-                gl_b(0)
-
-                context.comment("DTVA prefetch: wait for Tile 0 loads")
-                context.s_waitcnt(vmcnt=0)
-
-                context.comment("DTVA prefetch: write Tile 0 B to LDS")
-                lw_b(0)
-                swap_lds_write_addr()
-
-                if opt.map_k_idx:
-                    set_next_gl_soffset_a_from_k_idx(1 * config.depth_k)
-                    set_next_gl_soffset_b_from_k_idx(1 * config.depth_k)
-                else:
-                    gl_increments_a()
-                    gl_increments_b()
-
-                context.comment("DTVA prefetch: issue Tile 1 B")
-                gl_b(0)
-
-                if opt.map_k_idx:
-                    set_next_gl_soffset_b_from_k_idx(2 * config.depth_k)
-                else:
-                    gl_increments_b()
-
-                if getattr(config, "dtva_pgr2", False) and not (not config.single_buffer_lds and getattr(config, "ds_read_b128", False) and not getattr(config, "split_lds_read_b64", False)):
-                    context.comment("DTVA PGR2 prefetch: issue Tile 1 A pair 0 -> valu_a[2]")
-                    for inst in gl_a_pair_gen(0, const_base=0, target_buf_idx=2):
-                        inst()
-
-                context.comment("DTVA prefetch: sync LDS for B")
-                context.s_waitcnt(lgkmcnt=0)
-                context.s_barrier()
-            else:
-                # PGR2 Double-Buffered LDS + 2-Stage VGPR Staging Prologue
-                context.comment("PGR2 DTVA prefetch: issue Tile 0 A and Tile 0 B")
-                if not config.trans_a:
-                    for u in range(config.num_unrolled_iters):
-                        for inst in gl_a_nn_step_gen(target_buf=u, u=u):
-                            inst()
-                else:
-                    for inst in gl_a_pair_gen(0, const_base=0):
-                        inst()
-                    for inst in gl_a_pair_gen(1, const_base=0):
-                        inst()
-                gl_b(0)
-
-                context.comment("PGR2 DTVA prefetch: wait for Tile 0 loads")
-                context.s_waitcnt(vmcnt=0)
-
-                context.comment("PGR2 DTVA prefetch: write Tile 0 B to LDS Buffer 0")
-                if getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds:
-                    lw_b(0, lds_buf_idx=0)
-                else:
-                    lw_b(0)
-
-                # Wait for LDS write to complete and sync workgroup
-                context.comment("PGR2 DTVA prefetch: sync LDS for Buffer 0")
-                context.s_waitcnt(lgkmcnt=0)
-                context.s_barrier()
-
-                if opt.map_k_idx:
-                    set_next_gl_soffset_a_from_k_idx(1 * config.depth_k)
-                    set_next_gl_soffset_b_from_k_idx(1 * config.depth_k)
-                else:
-                    gl_increments_a()
-                    gl_increments_b()
-
-                # Issue Tile 1 B into gl_data_b[0] BEFORE Tile 1 A pair 0 so FIFO order is [T1_B, T1_A0, T2_B]
-                context.comment("PGR2 DTVA prefetch: issue Tile 1 B -> gl_data_b[0] (VGPR staged)")
-                gl_b(0)
-
-                if getattr(config, "dtva_pgr2", False) and not (not config.single_buffer_lds and getattr(config, "ds_read_b128", False) and not getattr(config, "split_lds_read_b64", False)):
-                    context.comment("DTVA PGR2 prefetch: issue Tile 1 A pair 0 -> valu_a[2]")
-                    for inst in gl_a_pair_gen(0, const_base=0, target_buf_idx=2):
-                        inst()
-
-                if opt.map_k_idx:
-                    set_next_gl_soffset_b_from_k_idx(2 * config.depth_k)
-                else:
-                    gl_increments_b()
-
-                context.comment("PGR2 DTVA prefetch: issue Tile 2 B -> gl_data_b[1] (VGPR staged)")
-                gl_b(1)
-
-                # Set next reload offset ready for Tile 3 in Iteration 0 Step 2
-                if opt.map_k_idx:
-                    set_next_gl_soffset_b_from_k_idx(3 * config.depth_k)
-                else:
-                    gl_increments_b()
-        elif config.single_buffer_lds and config.vmem_stage >= 2:
-            # Triple-buffered VMEM prefetch for single-buffered LDS:
-            # Issue Tile 0 -> buf 0
-            context.comment("triple-buffer prefetch: issue Tile 0 -> buf 0")
-            gl_a(0)
-            gl_b(0)
-            if opt.map_k_idx:
-                set_next_gl_soffsets_from_k_idx(1 * config.depth_k)
-            else:
-                gl_increments()
-
-            # Issue Tile 1 -> buf 1
-            context.comment("triple-buffer prefetch: issue Tile 1 -> buf 1")
-            gl_a(1)
-            gl_b(1)
-            if opt.map_k_idx:
-                set_next_gl_soffsets_from_k_idx(2 * config.depth_k)
-            else:
-                gl_increments()
-
-            # Wait for Tile 0 (leaving Tile 1 in flight)
-            context.comment("triple-buffer prefetch: wait for Tile 0")
-            context.s_waitcnt(vmcnt=num_gl_insts)
-
-            # Write Tile 0 to LDS
-            context.comment("triple-buffer prefetch: write Tile 0 to LDS")
-            lw_a(0)
-            lw_b(0)
-
-            # Issue Tile 2 -> buf 2 (now Tiles 1 and 2 are in flight)
-            context.comment("triple-buffer prefetch: issue Tile 2 -> buf 2")
-            gl_a(2)
-            gl_b(2)
-            if opt.map_k_idx:
-                set_next_gl_soffsets_from_k_idx(3 * config.depth_k)
-            else:
-                gl_increments()
-
-            # Synchronize Tile 0 in LDS
-            context.comment("triple-buffer prefetch: sync LDS")
-            context.s_waitcnt(lgkmcnt=0)
-            context.s_barrier()
-        else:
-            for stage in range(config.vmem_stage):
-                context.comment(f"prefetch stage {stage}")
-                reg_buf_idx = stage % 2
-                gl_a(reg_buf_idx)
-                gl_b(reg_buf_idx)
-
-                context.s_waitcnt(vmcnt=0)
-                lw_a(reg_buf_idx)
-                lw_b(reg_buf_idx)
-
-                # Increment global offsets for the next stage tile
-                if opt.map_k_idx:
-                    set_next_gl_soffsets_from_k_idx((stage + 1) * config.depth_k)
-                else:
-                    gl_increments()
-
-                # Swap write addresses to the next stage buffer
-                swap_lds_write_addr()
-
-            # Issue the final outstanding prefetch (stage = config.vmem_stage)
-            # which will be in flight during the first outer loop iteration
-            context.comment(f"outstanding prefetch stage {config.vmem_stage}")
-            reg_buf_idx = config.vmem_stage % 2
-            gl_a(reg_buf_idx)
-            gl_b(reg_buf_idx)
-
-            if opt.map_k_idx:
-                set_next_gl_soffsets_from_k_idx((config.vmem_stage + 1) * config.depth_k)
-            else:
-                gl_increments()
-        context.label(lbl("lds_wave_offsets"))
-        context.comment("lds read addresses: wave offsets")
-        context.v_lshrrev_b32(Vgpr(vgprs.w_id), 6, Vgpr(vgprs.t_id))
-        context.v_and_b32(
-            Vgpr(vgprs.wt_id), config.wavefront_size - 1, Vgpr(vgprs.t_id)
-        )
-        context.v_lshrrev_b32(
-            Vgpr(vgprs.w_col), int(math.log2(config.wave_group[0])), Vgpr(vgprs.w_id)
-        )
-        context.v_mul_lo_u32(Vgpr(vgprs.w_col), Vgpr(vgprs.w_col), config.mfma[1])
-        context.v_and_b32(Vgpr(vgprs.w_row), config.wave_group[0] - 1, Vgpr(vgprs.w_id))
-        context.v_mul_lo_u32(Vgpr(vgprs.w_row), Vgpr(vgprs.w_row), config.mfma[0])
-
-        if not getattr(config, "direct_to_vgpr_a", False):
-            context.comment("lds read addresses: thread offsets a")
-            context.v_and_b32(Vgpr(vgprs.t_row), config.mfma[0] - 1, Vgpr(vgprs.wt_id))
-            context.v_lshrrev_b32(
-                Vgpr(vgprs.t_col), int(math.log2(config.mfma[0])), Vgpr(vgprs.wt_id)
-            )
-            elements_per_lr_a = (
-                16 // datatype_size(config.a_type)
-                if getattr(config, "ds_read_b128", False)
-                else config.num_elements_per_ds_read[0]
-            )
-            if elements_per_lr_a > 1:
-                context.v_lshlrev_b32(
-                    Vgpr(vgprs.t_col), int(math.log2(elements_per_lr_a)), Vgpr(vgprs.t_col)
-                )
-            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), Vgpr(vgprs.w_row))
-
-            stride_lds_elem_a = (
-                config.depth_k + config.lds_pad_bytes[0] // datatype_size(config.a_type)
-                if config.trans_a
-                else config.tile_size[0] + config.lds_pad_bytes[0] // datatype_size(config.a_type)
-            )
-            if getattr(config, "single_lds_base", False):
-                row = vgprs.lr_addr_a[0][0]
-                with alloc_tmp_sgpr(1) as stmp:
-                    context.s_mov_b32(stmp, stride_lds_elem_a)
-                    if not config.trans_a:
-                        context.v_mul_lo_u32(Vgpr(row), Vgpr(vgprs.t_col), stmp)
-                        context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_row))
-                    else:
-                        context.v_mul_lo_u32(Vgpr(row), Vgpr(vgprs.t_row), stmp)
-                        context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_col))
-                    context.v_mul_lo_u32(
-                        Vgpr(row), Vgpr(row), datatype_size(config.a_type)
-                    )
-            else:
-                for j, col in enumerate(vgprs.lr_addr_a):
-                    for i, row in enumerate(col):
-                        with alloc_tmp_sgpr(1) as stmp:
-                            context.s_mov_b32(stmp, stride_lds_elem_a)
-                            if not config.trans_a:
-                                context.v_mul_lo_u32(Vgpr(row), Vgpr(vgprs.t_col), stmp)
-                                context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_row))
-                            else:
-                                context.v_mul_lo_u32(Vgpr(row), Vgpr(vgprs.t_row), stmp)
-                                context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_col))
-                            context.v_mul_lo_u32(
-                                Vgpr(row), Vgpr(row), datatype_size(config.a_type)
-                            )
-                            context.s_mov_b32(stmp, config.wave_group[0] * config.mfma[0])
-                            context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), stmp)
-
-        context.comment("lds read addresses: thread offsets b")
-        context.v_and_b32(Vgpr(vgprs.t_col), config.mfma[1] - 1, Vgpr(vgprs.wt_id))
-        vwb = getattr(config, "vwb", 1)
-        if vwb > 1 and not config.trans_b:
-            context.v_lshlrev_b32(
-                Vgpr(vgprs.t_col), int(math.log2(vwb)), Vgpr(vgprs.t_col)
-            )
-        context.v_lshrrev_b32(
-            Vgpr(vgprs.t_row), int(math.log2(config.mfma[1])), Vgpr(vgprs.wt_id)
-        )
-        elements_per_lr_b = (
-            16 // datatype_size(config.b_type)
-            if (getattr(config, "ds_read_b128", False) or getattr(config, "direct_to_vgpr_a", False))
-            else config.num_elements_per_ds_read[1]
-        )
-        if elements_per_lr_b > 1:
-            context.v_lshlrev_b32(
-                Vgpr(vgprs.t_row), int(math.log2(elements_per_lr_b)), Vgpr(vgprs.t_row)
-            )
-        context.v_add_u32(Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), Vgpr(vgprs.w_col))
-
-        stride_lds_elem_b = (
-            config.tile_size[1]
-            if getattr(config, "lds_block_size_per_pad_b", 0) > 0
-            else (config.tile_size[1] + config.lds_pad_bytes[1] // datatype_size(config.b_type))
-        ) if config.trans_b else (
-            config.depth_k
-            if getattr(config, "lds_block_size_per_pad_b", 0) > 0
-            else (config.depth_k + config.lds_pad_bytes[1] // datatype_size(config.b_type))
-        )
-        if getattr(config, "single_lds_base", False):
-            row = vgprs.lr_addr_b[0][0]
-            with alloc_tmp_sgpr(1) as stmp:
-                context.s_mov_b32(stmp, stride_lds_elem_b)
-                if not config.trans_b:
-                    context.v_mul_lo_u32(Vgpr(row), Vgpr(vgprs.t_col), stmp)
-                    context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_row))
-                else:
-                    context.v_mul_lo_u32(Vgpr(row), Vgpr(vgprs.t_row), stmp)
-                    context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_col))
-                context.v_mul_lo_u32(
-                    Vgpr(row), Vgpr(row), datatype_size(config.b_type)
-                )
-                if getattr(config, "lds_block_size_per_pad_b", 0) > 0 and getattr(config, "lds_pad_b", 0) > 0:
-                    shift_div = int(math.log2(config.lds_block_size_per_pad_b))
-                    pad_bytes = config.lds_pad_b * datatype_size(config.b_type)
-                    shift_mul = int(math.log2(pad_bytes))
-                    with alloc_tmp_vgpr(1) as vtmp:
-                        context.v_lshrrev_b32(vtmp, shift_div, Vgpr(row))
-                        context.v_lshlrev_b32(vtmp, shift_mul, vtmp)
-                        context.v_add_u32(Vgpr(row), Vgpr(row), vtmp)
-                if config.vector_ds_read:
-                    context.s_mov_b32(stmp, config.lds_offset_bytes[1])
-                    context.v_add_u32(Vgpr(row), Vgpr(row), stmp)
-        else:
-            for j, col in enumerate(vgprs.lr_addr_b):
-                for i, row in enumerate(col):
-                    with alloc_tmp_sgpr(1) as stmp:
-                        context.s_mov_b32(stmp, stride_lds_elem_b)
-                        if not config.trans_b:
-                            context.v_mul_lo_u32(Vgpr(row), Vgpr(vgprs.t_col), stmp)
-                            context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_row))
-                        else:
-                            context.v_mul_lo_u32(Vgpr(row), Vgpr(vgprs.t_row), stmp)
-                            context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_col))
-                        context.v_mul_lo_u32(
-                            Vgpr(row), Vgpr(row), datatype_size(config.b_type)
-                        )
-                        if config.vector_ds_read:
-                            context.s_mov_b32(stmp, config.lds_offset_bytes[1])
-                            context.v_add_u32(Vgpr(row), Vgpr(row), stmp)
-                        context.s_mov_b32(stmp, config.wave_group[1] * config.mfma[1])
-                        context.v_add_u32(Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), stmp)
-
-        context.comment("sync prefetch")
-        context.s_waitcnt(lgkmcnt=0)
-        context.s_barrier()
-
-        unrolled_lr_offset_a, unrolled_lr_offset_b = (
-            (0, 0) if config.vector_ds_read else config.lds_offset_bytes
-        )
-
-        step_k_bytes_a = (
-            config.mfma[3]
-            * (config.tile_size[0] + config.lds_pad_bytes[0] // datatype_size(config.a_type))
-            * datatype_size(config.a_type)
-            if not config.trans_a
-            else config.mfma[3] * datatype_size(config.a_type)
-        )
-        step_k_bytes_b = (
-            config.mfma[3] * datatype_size(config.b_type)
-            if not config.trans_b
-            else (
-                config.mfma[3]
-                * (config.tile_size[1] + config.lds_pad_bytes[1] // datatype_size(config.b_type))
-                * datatype_size(config.b_type)
-            )
-        )
-
-        def make_lr_a_read(row, j, i, offset):
-            if getattr(config, "single_lds_base", False):
-                static_offset = (
-                    i * config.wave_group[0] * config.mfma[0] * stride_lds_elem_a * datatype_size(config.a_type)
-                    if config.trans_a
-                    else i * config.wave_group[0] * config.mfma[0] * datatype_size(config.a_type)
-                )
-                total_offset = offset + static_offset
-                if getattr(config, "ds_read_b128", False):
-                    dst = VgprRange(row, 4)
-                    return lambda: context.ds_read_b128(
-                        dst, Vgpr(vgprs.lr_addr_a[0][0]), total_offset
-                    )
-                elif config.vector_ds_read:
-                    dst = VgprRange(row, 4)
-                    offset0 = total_offset // 8
-                    offset1 = (total_offset + step_k_bytes_a) // 8
-                    return lambda: context.ds_read2_b64(
-                        dst, Vgpr(vgprs.lr_addr_a[0][0]), offset0, offset1
-                    )
-                else:
-                    dst = (
-                        Vgpr(row)
-                        if config.num_bytes_per_ds_read[0] == 4
-                        else VgprRange(row, config.num_bytes_per_ds_read[0] // 4)
-                    )
-                    return lambda: context.ds_read_inst(config.num_bytes_per_ds_read[0])(
-                        dst, Vgpr(vgprs.lr_addr_a[0][0]), total_offset
-                    )
-            if config.vector_ds_read:
-                dst = VgprRange(row, 4)
-                offset0 = offset // 8
-                offset1 = (offset + step_k_bytes_a) // 8
-                return lambda: context.ds_read2_b64(
-                    dst, Vgpr(vgprs.lr_addr_a[j][i]), offset0, offset1
-                )
-            dst = (
-                Vgpr(row)
-                if config.num_bytes_per_ds_read[0] == 4
-                else VgprRange(row, config.num_bytes_per_ds_read[0] // 4)
-            )
-            return lambda: context.ds_read_inst(config.num_bytes_per_ds_read[0])(
-                dst, Vgpr(vgprs.lr_addr_a[j][i]), offset
-            )
-
-        def make_lr_b_read(row, j, i, offset, sub_half: Optional[int] = None):
-            if getattr(config, "single_lds_base", False):
-                vwb = getattr(config, "vwb", 1)
-                if not config.trans_b:
-                    col_step = (
-                        ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb))
-                        if vwb > 1
-                        else (j * config.wave_group[1] * config.mfma[1])
-                    )
-                    static_offset = col_step * stride_lds_elem_b * datatype_size(config.b_type)
-                else:
-                    static_offset = j * config.wave_group[1] * config.mfma[1] * datatype_size(config.b_type)
-                total_offset = offset + static_offset
-                if getattr(config, "lds_block_size_per_pad_b", 0) > 0 and getattr(config, "lds_pad_b", 0) > 0:
-                    pad_bytes = config.lds_pad_b * datatype_size(config.b_type)
-                    swap_bytes = config.lds_swap_offset_bytes if not config.single_buffer_lds else 0
-                    if swap_bytes > 0:
-                        buf_base = (total_offset // swap_bytes) * swap_bytes
-                        within_buf = total_offset % swap_bytes
-                        total_offset = buf_base + within_buf + (within_buf // config.lds_block_size_per_pad_b) * pad_bytes
-                    else:
-                        total_offset += (total_offset // config.lds_block_size_per_pad_b) * pad_bytes
-                if getattr(config, "ds_read_b128", False):
-                    if getattr(config, "split_lds_read_b64", False):
-                        half = 0 if sub_half is None else sub_half
-                        dst = VgprRange(row + half * 2, 2)
-                        return lambda: context.ds_read_b64(
-                            dst, Vgpr(vgprs.lr_addr_b[0][0]), total_offset + half * 8
-                        )
-                    dst = VgprRange(row, 4)
-                    return lambda: context.ds_read_b128(
-                        dst, Vgpr(vgprs.lr_addr_b[0][0]), total_offset
-                    )
-                elif config.vector_ds_read:
-                    dst = VgprRange(row, 4)
-                    offset0 = total_offset // 8
-                    offset1 = (total_offset + step_k_bytes_b) // 8
-                    return lambda: context.ds_read2_b64(
-                        dst, Vgpr(vgprs.lr_addr_b[0][0]), offset0, offset1
-                    )
-                else:
-                    dst = (
-                        Vgpr(row)
-                        if config.num_bytes_per_ds_read[1] == 4
-                        else VgprRange(row, config.num_bytes_per_ds_read[1] // 4)
-                    )
-                    return lambda: context.ds_read_inst(config.num_bytes_per_ds_read[1])(
-                        dst, Vgpr(vgprs.lr_addr_b[0][0]), total_offset
-                    )
-            if config.vector_ds_read:
-                dst = VgprRange(row, 4)
-                offset0 = offset // 8
-                offset1 = (offset + step_k_bytes_b) // 8
-                return lambda: context.ds_read2_b64(
-                    dst, Vgpr(vgprs.lr_addr_b[j][i]), offset0, offset1
-                )
-            dst = (
-                Vgpr(row)
-                if config.num_bytes_per_ds_read[1] == 4
-                else VgprRange(row, config.num_bytes_per_ds_read[1] // 4)
-            )
-            return lambda: context.ds_read_inst(config.num_bytes_per_ds_read[1])(
-                dst, Vgpr(vgprs.lr_addr_b[j][i]), offset
-            )
-
-        def lr_a(k: int):
-            if getattr(config, "direct_to_vgpr_a", False):
-                return
-            nonlocal unrolled_lr_offset_a
-            for j, col in enumerate(vgprs.valu_a[k]):
-                for i, row in enumerate(col):
-                    make_lr_a_read(row, j, i, unrolled_lr_offset_a)()
-            if config.vector_ds_read:
-                unrolled_lr_offset_a += 2 * step_k_bytes_a
-            elif not config.trans_a:
-                unrolled_lr_offset_a += (
-                    config.mfma[3]
-                    * (config.tile_size[0] + config.lds_pad_bytes[0] // datatype_size(config.a_type))
-                    * datatype_size(config.a_type)
-                )
-            else:
-                unrolled_lr_offset_a += config.mfma[3] * datatype_size(config.a_type)
-
-        def lr_a_row0(k: int):
-            if getattr(config, "direct_to_vgpr_a", False):
-                return
-            nonlocal unrolled_lr_offset_a
-            if len(vgprs.valu_a[k]) > 0 and len(vgprs.valu_a[k][0]) > 0:
-                row = vgprs.valu_a[k][0][0]
-                make_lr_a_read(row, 0, 0, unrolled_lr_offset_a)()
-            if config.vector_ds_read:
-                unrolled_lr_offset_a += 2 * step_k_bytes_a
-            elif not config.trans_a:
-                unrolled_lr_offset_a += (
-                    config.mfma[3]
-                    * (config.tile_size[0] + config.lds_pad_bytes[0] // datatype_size(config.a_type))
-                    * datatype_size(config.a_type)
-                )
-            else:
-                unrolled_lr_offset_a += config.mfma[3] * datatype_size(config.a_type)
-
-        def lr_b(k: int):
-            nonlocal unrolled_lr_offset_b
-            for j, col in enumerate(vgprs.valu_b[k]):
-                for i, row in enumerate(col):
-                    make_lr_b_read(row, j, i, unrolled_lr_offset_b)()
-            if getattr(config, "direct_to_vgpr_a", False) and not getattr(config, "ds_read_b128", False):
-                unrolled_lr_offset_b += 8
-            elif config.vector_ds_read:
-                unrolled_lr_offset_b += 2 * step_k_bytes_b
-            elif not config.trans_b:
-                unrolled_lr_offset_b += config.mfma[3] * datatype_size(config.b_type)
-            else:
-                unrolled_lr_offset_b += (
-                    config.mfma[3]
-                    * (config.tile_size[1] + config.lds_pad_bytes[1] // datatype_size(config.b_type))
-                    * datatype_size(config.b_type)
-                )
-
-        def lr_b_col0(k: int):
-            nonlocal unrolled_lr_offset_b
-            if len(vgprs.valu_b[k]) > 0:
-                col = vgprs.valu_b[k][0]
-                j = 0
-                for i, row in enumerate(col):
-                    make_lr_b_read(row, j, i, unrolled_lr_offset_b)()
-            if config.vector_ds_read:
-                unrolled_lr_offset_b += 2 * step_k_bytes_b
-            elif not config.trans_b:
-                unrolled_lr_offset_b += config.mfma[3] * datatype_size(config.b_type)
-            else:
-                unrolled_lr_offset_b += (
-                    config.mfma[3]
-                    * (config.tile_size[1] + config.lds_pad_bytes[1] // datatype_size(config.b_type))
-                    * datatype_size(config.b_type)
-                )
+        mem = MemoryOps(state, gemm_config)
+        mem.emit_init()
+        gl_a_nn_step_gen = mem.gl_a_nn_step_gen
+        gl_a_pair_gen = mem.gl_a_pair_gen
+        gl_a_chunk_gen = mem.gl_a_chunk_gen
+        lw_b_write_nodes_gen = mem.lw_b_write_nodes_gen
+        reload_b_nodes_gen = mem.reload_b_nodes_gen
+        gl_a_gen = mem.gl_a_gen
+        gl_b_gen = mem.gl_b_gen
+        lw_a_gen = mem.lw_a_gen
+        lw_b_gen = mem.lw_b_gen
+        make_lr_a_read = mem.make_lr_a_read
+        make_lr_b_read = mem.make_lr_b_read
+        step_k_bytes_a = mem.step_k_bytes_a
+        step_k_bytes_b = mem.step_k_bytes_b
+        lr_a = mem.lr_a
+        lr_a_row0 = mem.lr_a_row0
+        lr_b = mem.lr_b
+        lr_b_col0 = mem.lr_b_col0
+        lr_a_gen = mem.lr_a_gen
+        lr_b_gen = mem.lr_b_gen
+        make_perm_nodes_a = mem.make_perm_nodes_a
+        emit_permute_a = mem.emit_permute_a
+        set_next_gl_soffsets_from_k_idx = mem.set_next_gl_soffsets_from_k_idx
+        set_next_gl_soffset_a_from_k_idx = mem.set_next_gl_soffset_a_from_k_idx
+        set_next_gl_soffset_b_from_k_idx = mem.set_next_gl_soffset_b_from_k_idx
+        gl_increments = mem.gl_increments
+        gl_increments_a = mem.gl_increments_a
+        gl_increments_b = mem.gl_increments_b
+        swap_lds_write_addr = mem.swap_lds_write_addr
+        swap_lds_addr = mem.swap_lds_addr
+        stride_lds_elem_a = mem.stride_lds_elem_a
+        stride_lds_elem_b = mem.stride_lds_elem_b
+        num_gl_insts = mem.num_gl_insts
+        gl_a = mem.gl_a
+        gl_b = mem.gl_b
+        lw_a = mem.lw_a
+        lw_b = mem.lw_b
 
         context.s_mov_b32(Sgpr(sgprs.lds_read_ptr), 0)
         context.s_mov_b32(Sgpr(sgprs.lds_write_ptr), 0 if config.single_buffer_lds else config.vmem_stage)
@@ -1525,40 +331,6 @@ def gemm(
                         )
             return nodes_a, nodes_b
 
-        def lr_a_gen(k: int):
-            if getattr(config, "direct_to_vgpr_a", False):
-                return
-            nonlocal unrolled_lr_offset_a
-            for j, col in enumerate(vgprs.valu_a[k]):
-                for i, row in enumerate(col):
-                    yield make_lr_a_read(row, j, i, unrolled_lr_offset_a)
-            if config.vector_ds_read:
-                unrolled_lr_offset_a += 2 * step_k_bytes_a
-            elif not config.trans_a:
-                unrolled_lr_offset_a += (
-                    config.mfma[3]
-                    * (config.tile_size[0] + config.lds_pad_bytes[0] // datatype_size(config.a_type))
-                    * datatype_size(config.a_type)
-                )
-            else:
-                unrolled_lr_offset_a += config.mfma[3] * datatype_size(config.a_type)
-
-        def lr_b_gen(k: int):
-            nonlocal unrolled_lr_offset_b
-            for j, col in enumerate(vgprs.valu_b[k]):
-                for i, row in enumerate(col):
-                    yield make_lr_b_read(row, j, i, unrolled_lr_offset_b)
-            if config.vector_ds_read:
-                unrolled_lr_offset_b += 2 * step_k_bytes_b
-            elif not config.trans_b:
-                unrolled_lr_offset_b += config.mfma[3] * datatype_size(config.b_type)
-            else:
-                unrolled_lr_offset_b += (
-                    config.mfma[3]
-                    * (config.tile_size[1] + config.lds_pad_bytes[1] // datatype_size(config.b_type))
-                    * datatype_size(config.b_type)
-                )
-
         def make_mfma_inst(row, k, j, i, u: Optional[int] = None, k_a: Optional[int] = None):
             sub_idx = 2 if (config.vector_ds_read and u is not None and u % 2 == 1) else 0
             actual_k_a = k if k_a is None else k_a
@@ -1598,60 +370,6 @@ def gemm(
             for j, col in enumerate(agprs.arpgs):
                 for i, row in enumerate(col):
                     yield make_mfma_inst(row, k, j, i, u)
-
-        def swap_lds_addr():
-            if config.single_buffer_lds:
-                return
-            context.comment("dynamic swap lds read and write addresses")
-            N = 2 if getattr(config, "direct_to_vgpr_a", False) else (config.vmem_stage + 1)
-            offset = config.lds_swap_offset_bytes
-
-            if N == 2:
-                context.s_sub_i32(Sgpr(sgprs.lds_read_diff), 0, Sgpr(sgprs.lds_read_diff))
-                context.s_sub_i32(Sgpr(sgprs.lds_write_diff), 0, Sgpr(sgprs.lds_write_diff))
-            else:
-                # 1. Update Read pointer and diff
-                context.s_add_i32(Sgpr(sgprs.lds_read_ptr), Sgpr(sgprs.lds_read_ptr), 1)
-                context.s_cmp_eq_u32(Sgpr(sgprs.lds_read_ptr), N)
-                context.s_mov_b32(Sgpr(sgprs.lds_read_diff), offset)
-                context.s_cselect_b32(Sgpr(sgprs.lds_read_diff), -(N - 1) * offset, Sgpr(sgprs.lds_read_diff))
-                context.s_cselect_b32(Sgpr(sgprs.lds_read_ptr), 0, Sgpr(sgprs.lds_read_ptr))
-
-                # 2. Update Write pointer and diff
-                context.s_add_i32(Sgpr(sgprs.lds_write_ptr), Sgpr(sgprs.lds_write_ptr), 1)
-                context.s_cmp_eq_u32(Sgpr(sgprs.lds_write_ptr), N)
-                context.s_mov_b32(Sgpr(sgprs.lds_write_diff), offset)
-                context.s_cselect_b32(Sgpr(sgprs.lds_write_diff), -(N - 1) * offset, Sgpr(sgprs.lds_write_diff))
-                context.s_cselect_b32(Sgpr(sgprs.lds_write_ptr), 0, Sgpr(sgprs.lds_write_ptr))
-
-            # 3. Apply Read difference to lr_addr_a/lr_addr_b
-            if not getattr(config, "direct_to_vgpr_a", False):
-                if getattr(config, "single_lds_base", False):
-                    context.v_add_i32(Vgpr(vgprs.lr_addr_a[0][0]), Vgpr(vgprs.lr_addr_a[0][0]), Sgpr(sgprs.lds_read_diff))
-                else:
-                    for j, col in enumerate(vgprs.lr_addr_a):
-                        for i, row in enumerate(col):
-                            context.v_add_i32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_read_diff))
-
-            if getattr(config, "single_lds_base", False):
-                context.v_add_i32(Vgpr(vgprs.lr_addr_b[0][0]), Vgpr(vgprs.lr_addr_b[0][0]), Sgpr(sgprs.lds_read_diff))
-            else:
-                for j, col in enumerate(vgprs.lr_addr_b):
-                    for i, row in enumerate(col):
-                        context.v_add_i32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_read_diff))
-
-            # 4. Apply Write difference to lw_addr_a/lw_addr_b
-            if not getattr(config, "direct_to_vgpr_a", False):
-                for j, col in enumerate(vgprs.lw_addr_a):
-                    for i, row in enumerate(col):
-                        context.v_add_i32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_write_diff))
-
-            if getattr(config, "direct_to_vgpr_a", False):
-                context.v_add_i32(Vgpr(vgprs.lw_addr_b[0][0]), Vgpr(vgprs.lw_addr_b[0][0]), Sgpr(sgprs.lds_write_diff))
-            else:
-                for j, col in enumerate(vgprs.lw_addr_b):
-                    for i, row in enumerate(col):
-                        context.v_add_i32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_write_diff))
 
         from generator.scheduler import (
             InstructionNode,
@@ -1717,10 +435,9 @@ def gemm(
             if getattr(config, "direct_to_vgpr_a", False):
                 return []
             nodes = []
-            nonlocal unrolled_lr_offset_a
             for j, col in enumerate(vgprs.valu_a[k]):
                 for i, row in enumerate(col):
-                    fn = make_lr_a_read(row, j, i, unrolled_lr_offset_a)
+                    fn = make_lr_a_read(row, j, i, mem.unrolled_lr_offset_a)
                     dst = (
                         VgprRange(row, 4)
                         if config.vector_ds_read
@@ -1743,28 +460,27 @@ def gemm(
                         )
                     )
             if config.vector_ds_read:
-                unrolled_lr_offset_a += 2 * step_k_bytes_a
+                mem.unrolled_lr_offset_a += 2 * step_k_bytes_a
             elif not config.trans_a:
-                unrolled_lr_offset_a += (
+                mem.unrolled_lr_offset_a += (
                     config.mfma[3]
                     * (config.tile_size[0] + config.lds_pad_bytes[0] // datatype_size(config.a_type))
                     * datatype_size(config.a_type)
                 )
             else:
-                unrolled_lr_offset_a += config.mfma[3] * datatype_size(config.a_type)
+                mem.unrolled_lr_offset_a += config.mfma[3] * datatype_size(config.a_type)
             return nodes
 
         def make_lr_nodes_b(k: int, u: int, g_buf: int, lds_buf_idx: Optional[int] = None, sub_half: Optional[int] = None):
             nodes = []
-            nonlocal unrolled_lr_offset_b
             if getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds and lds_buf_idx is not None:
                 buf_offset = lds_buf_idx * config.lds_swap_offset_bytes
                 if getattr(config, "ds_read_b128", False):
                     curr_offset = buf_offset + (2 * step_k_bytes_b if k == 1 else 0)
                 else:
-                    curr_offset = buf_offset + unrolled_lr_offset_b
+                    curr_offset = buf_offset + mem.unrolled_lr_offset_b
             else:
-                curr_offset = unrolled_lr_offset_b
+                curr_offset = mem.unrolled_lr_offset_b
 
             for j, col in enumerate(vgprs.valu_b[k]):
                 for i, row in enumerate(col):
@@ -1795,13 +511,13 @@ def gemm(
                         )
                     )
             if getattr(config, "direct_to_vgpr_a", False) and not getattr(config, "ds_read_b128", False):
-                unrolled_lr_offset_b += 8
+                mem.unrolled_lr_offset_b += 8
             elif config.vector_ds_read:
-                unrolled_lr_offset_b += 2 * step_k_bytes_b
+                mem.unrolled_lr_offset_b += 2 * step_k_bytes_b
             elif not config.trans_b:
-                unrolled_lr_offset_b += config.mfma[3] * datatype_size(config.b_type)
+                mem.unrolled_lr_offset_b += config.mfma[3] * datatype_size(config.b_type)
             else:
-                unrolled_lr_offset_b += (
+                mem.unrolled_lr_offset_b += (
                     config.mfma[3]
                     * (config.tile_size[1] + config.lds_pad_bytes[1] // datatype_size(config.b_type))
                     * datatype_size(config.b_type)
@@ -1809,11 +525,10 @@ def gemm(
             return nodes
 
         def emit_dtva_last_loop(comp_base: int, lds_buf_idx: int = 0):
-            nonlocal unrolled_lr_offset_b
             if getattr(config, "ds_read_b128", False):
-                unrolled_lr_offset_b = 2 * step_k_bytes_b if config.vector_ds_read else 0
+                mem.unrolled_lr_offset_b = 2 * step_k_bytes_b if config.vector_ds_read else 0
             else:
-                unrolled_lr_offset_b = 64
+                mem.unrolled_lr_offset_b = 64
             context.comment(f"DTVA last loop (comp_base={comp_base}, lds_buf_idx={lds_buf_idx})")
             context.s_waitcnt(vmcnt=0, lgkmcnt=0)
             loop_tracker = WaitcntTracker()
@@ -1857,10 +572,10 @@ def gemm(
                 )
 
         def generate_loop_iteration(lw_buf_idx: int, gl_buf_idx: int, jump_target: str = None, vmcnt_wait: Optional[int] = None, iter_k: int = 0):
-            nonlocal plr_buf_idx, unrolled_lr_offset_a, unrolled_lr_offset_b
+            nonlocal plr_buf_idx
             context.comment(f"--- Loop Iteration (lw_buf_idx = {lw_buf_idx}, gl_buf_idx = {gl_buf_idx}) ---")
             if not is_cross_plr:
-                unrolled_lr_offset_a, unrolled_lr_offset_b = (
+                mem.unrolled_lr_offset_a, mem.unrolled_lr_offset_b = (
                     (0, 0) if config.vector_ds_read else config.lds_offset_bytes
                 )
                 plr_buf_idx = 0
@@ -1910,7 +625,7 @@ def gemm(
                     context.s_waitcnt(lgkmcnt=0)
                     context.s_barrier()
                     if is_cross_plr:
-                        unrolled_lr_offset_a, unrolled_lr_offset_b = (
+                        mem.unrolled_lr_offset_a, mem.unrolled_lr_offset_b = (
                             (0, 0) if config.vector_ds_read else config.lds_offset_bytes
                         )
                         plr_buf_idx = 0
@@ -1941,7 +656,7 @@ def gemm(
                             vmcnt_wait_val = None
                             if getattr(config, "direct_to_vgpr_a", False) and not getattr(config, "ds_read_b128", False):
                                 if u == 0:
-                                    unrolled_lr_offset_b = 64
+                                    mem.unrolled_lr_offset_b = 64
                             perm_nodes = []
                             if not config.trans_a:
                                 if iter_k > 0 and (u == 0 or u == 2):
@@ -2147,7 +862,7 @@ def gemm(
                                 context.s_barrier()
                                 if not (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds):
                                     swap_lds_addr()
-                                    unrolled_lr_offset_b = 0
+                                    mem.unrolled_lr_offset_b = 0
                     else:
                         if is_cross_plr:
                             if config.vector_ds_read:
@@ -2304,7 +1019,7 @@ def gemm(
                             context.s_waitcnt(lgkmcnt=0)
                             context.s_barrier()
                             if is_cross_plr:
-                                unrolled_lr_offset_a, unrolled_lr_offset_b = (
+                                mem.unrolled_lr_offset_a, mem.unrolled_lr_offset_b = (
                                     (0, 0) if config.vector_ds_read else config.lds_offset_bytes
                                 )
                                 if config.vector_ds_read:
@@ -2445,7 +1160,7 @@ def gemm(
             context.comment("prefetch last loop")
 
         if not is_cross_plr:
-            unrolled_lr_offset_a, unrolled_lr_offset_b = (
+            mem.unrolled_lr_offset_a, mem.unrolled_lr_offset_b = (
                 (0, 0) if config.vector_ds_read else config.lds_offset_bytes
             )
             plr_buf_idx = 0
