@@ -28,15 +28,15 @@ class StandardPipelineMixin:
 
         if self.is_cross_plr:
             if config.vector_ds_read:
-                if not getattr(config, "direct_to_vgpr_a", False):
+                if not config.direct_to_vgpr_a:
                     for j, col in enumerate(vgprs.valu_a[0]):
                         for i, row in enumerate(col):
-                            if getattr(config, "disperse_reads", False) and i > 0:
+                            if config.disperse_reads and i > 0:
                                 continue
                             dst = VgprRange(row, 4)
                             loop_tracker.record_issue(InstructionNode(InstType.LDS_READ, lambda: None, latency=40, def_regs=[dst], desc=f"prologue_lr_a_0"))
                 for j, col in enumerate(vgprs.valu_b[0]):
-                    if getattr(config, "disperse_reads", False) and j > 0:
+                    if config.disperse_reads and j > 0:
                         continue
                     for i, row in enumerate(col):
                         dst = VgprRange(row, 4)
@@ -45,12 +45,12 @@ class StandardPipelineMixin:
                 for p in range(opt.plr):
                     for j, col in enumerate(vgprs.valu_a[p]):
                         for i, row in enumerate(col):
-                            if getattr(config, "disperse_reads", False) and opt.plr == 1 and i > 0:
+                            if config.disperse_reads and opt.plr == 1 and i > 0:
                                 continue
                             dst = Vgpr(row) if config.num_bytes_per_ds_read[0] == 4 else VgprRange(row, config.num_bytes_per_ds_read[0] // 4)
                             loop_tracker.record_issue(InstructionNode(InstType.LDS_READ, lambda: None, latency=40, def_regs=[dst], desc=f"prologue_lr_a_{p}"))
                     for j, col in enumerate(vgprs.valu_b[p]):
-                        if getattr(config, "disperse_reads", False) and opt.plr == 1 and j > 0:
+                        if config.disperse_reads and opt.plr == 1 and j > 0:
                             continue
                         for i, row in enumerate(col):
                             dst = Vgpr(row) if config.num_bytes_per_ds_read[1] == 4 else VgprRange(row, config.num_bytes_per_ds_read[1] // 4)
@@ -88,7 +88,7 @@ class StandardPipelineMixin:
                 lw_nodes = []
                 reload_nodes = []
                 vmcnt_wait_val = None
-                if getattr(config, "direct_to_vgpr_a", False) and u == 2:
+                if config.direct_to_vgpr_a and u == 2:
                     lw_nodes = [
                         InstructionNode(
                             inst_type=InstType.LDS_WRITE,
@@ -133,7 +133,7 @@ class StandardPipelineMixin:
 
             else:
                 if config.num_unrolled_iters - u == opt.plr:
-                    if config.single_buffer_lds and not getattr(config, "barrier_reduction", False):
+                    if config.single_buffer_lds and not config.barrier_reduction:
                         context.s_waitcnt(lgkmcnt=0)
                         context.s_barrier()
                     lw_nodes_a = [
@@ -176,7 +176,7 @@ class StandardPipelineMixin:
                         node.emit(context)
                         loop_tracker.record_issue(node)
             self.plr_buf_idx = next_plr_buf_idx
-        if not getattr(config, "direct_to_vgpr_a", False):
+        if not config.direct_to_vgpr_a:
             self.mem.swap_lds_addr()
             context.s_waitcnt(lgkmcnt=0)
             context.s_barrier()
@@ -185,21 +185,21 @@ class StandardPipelineMixin:
                     (0, 0) if config.vector_ds_read else config.lds_offset_bytes
                 )
                 if config.vector_ds_read:
-                    if getattr(config, "disperse_reads", False):
+                    if config.disperse_reads:
                         self.mem.lr_a_row0(0)
                         self.mem.lr_b_col0(0)
                     else:
                         self.mem.lr_a(0)
                         self.mem.lr_b(0)
-                    if not getattr(config, "direct_to_vgpr_a", False):
+                    if not config.direct_to_vgpr_a:
                         for j, col in enumerate(vgprs.valu_a[0]):
                             for i, row in enumerate(col):
-                                if getattr(config, "disperse_reads", False) and i > 0:
+                                if config.disperse_reads and i > 0:
                                     continue
                                 dst = VgprRange(row, 4)
                                 loop_tracker.record_issue(InstructionNode(InstType.LDS_READ, lambda: None, latency=40, def_regs=[dst], desc="cross_lr_a_0"))
                     for j, col in enumerate(vgprs.valu_b[0]):
-                        if getattr(config, "disperse_reads", False) and j > 0:
+                        if config.disperse_reads and j > 0:
                             continue
                         for i, row in enumerate(col):
                             dst = VgprRange(row, 4)
@@ -207,7 +207,7 @@ class StandardPipelineMixin:
                 else:
                     self.plr_buf_idx = 0
                     for u in range(opt.plr):
-                        if getattr(config, "disperse_reads", False) and opt.plr == 1:
+                        if config.disperse_reads and opt.plr == 1:
                             self.mem.lr_a_row0(self.plr_buf_idx)
                             self.mem.lr_b_col0(self.plr_buf_idx)
                         else:
@@ -215,12 +215,12 @@ class StandardPipelineMixin:
                             self.mem.lr_b(self.plr_buf_idx)
                         for j, col in enumerate(vgprs.valu_a[self.plr_buf_idx]):
                             for i, row in enumerate(col):
-                                if getattr(config, "disperse_reads", False) and opt.plr == 1 and i > 0:
+                                if config.disperse_reads and opt.plr == 1 and i > 0:
                                     continue
                                 dst = Vgpr(row) if config.num_bytes_per_ds_read[0] == 4 else VgprRange(row, config.num_bytes_per_ds_read[0] // 4)
                                 loop_tracker.record_issue(InstructionNode(InstType.LDS_READ, lambda: None, latency=40, def_regs=[dst], desc=f"cross_lr_a_{self.plr_buf_idx}"))
                         for j, col in enumerate(vgprs.valu_b[self.plr_buf_idx]):
-                            if getattr(config, "disperse_reads", False) and opt.plr == 1 and j > 0:
+                            if config.disperse_reads and opt.plr == 1 and j > 0:
                                 continue
                             for i, row in enumerate(col):
                                 dst = Vgpr(row) if config.num_bytes_per_ds_read[1] == 4 else VgprRange(row, config.num_bytes_per_ds_read[1] // 4)

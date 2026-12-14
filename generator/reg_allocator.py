@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import Optional, List, Dict, Any, Union
 from contextlib import contextmanager
 from generator.target_spec import TargetSpec, GFX90A
-from generator.generator import (
+from generator.isa import (
     Vgpr,
     VgprRange,
     Sgpr,

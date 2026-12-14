@@ -24,7 +24,7 @@ class DtvaPipelineMixin:
             self.context, self.config, self.opt, self.sgprs, self.vgprs, self.agprs
         )
         mem, lbl = self.mem, self.lbl
-        if getattr(config, "ds_read_b128", False):
+        if config.ds_read_b128:
             mem.unrolled_lr_offset_b = 2 * self.mem.step_k_bytes_b if config.vector_ds_read else 0
         else:
             mem.unrolled_lr_offset_b = 64
@@ -33,16 +33,16 @@ class DtvaPipelineMixin:
         loop_tracker = WaitcntTracker()
         for u in range(config.num_unrolled_iters):
             perm_nodes = self.mem.make_perm_nodes_a(comp_base + u) if not config.trans_a else []
-            if getattr(config, "ds_read_b128", False):
+            if config.ds_read_b128:
                 mfma_buf_idx = (u // 2) % 2
             else:
                 mfma_buf_idx = u
             k_a = comp_base + (u // 2)
             mfma_nodes = self.make_mfma_node_list(mfma_buf_idx, u, k_a=k_a)
             lr_nodes_b = []
-            if getattr(config, "ds_read_b128", False):
-                lds_buf = lds_buf_idx if (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds) else None
-                if getattr(config, "split_lds_read_b64", False):
+            if config.ds_read_b128:
+                lds_buf = lds_buf_idx if (config.direct_to_vgpr_a and not config.single_buffer_lds) else None
+                if config.split_lds_read_b64:
                     if u == 0:
                         lr_nodes_b = self.make_lr_nodes_b(0, u, 0, lds_buf_idx=lds_buf, sub_half=1)
                     elif u == 1:
@@ -78,10 +78,10 @@ class DtvaPipelineMixin:
         mem, lbl = self.mem, self.lbl
         loop_tracker = WaitcntTracker()
 
-        if getattr(config, "ds_read_b128", False):
+        if config.ds_read_b128:
             for j, col in enumerate(vgprs.valu_b[0]):
                 for i, row in enumerate(col):
-                    dst = VgprRange(row, 2) if getattr(config, "split_lds_read_b64", False) else VgprRange(row, 4)
+                    dst = VgprRange(row, 2) if config.split_lds_read_b64 else VgprRange(row, 4)
                     loop_tracker.record_issue(InstructionNode(InstType.LDS_READ, lambda: None, latency=40, def_regs=[dst], desc="prologue_lr_b_0"))
         else:
             for j in range(len(vgprs.valu_b[0])):
@@ -95,7 +95,7 @@ class DtvaPipelineMixin:
 
         for u in range(config.num_unrolled_iters):
             vmcnt_wait_val = None
-            if getattr(config, "direct_to_vgpr_a", False) and not getattr(config, "ds_read_b128", False):
+            if config.direct_to_vgpr_a and not config.ds_read_b128:
                 if u == 0:
                     mem.unrolled_lr_offset_b = 64
             perm_nodes = []
@@ -109,8 +109,8 @@ class DtvaPipelineMixin:
                 if u == 0:
                     n_loads_a = 2 * config.wave_tiling[0]
                     n_loads_b = len(vgprs.lw_addr_b)
-                    if getattr(config, "dtva_pgr2", False):
-                        if not config.single_buffer_lds and getattr(config, "ds_read_b128", False) and not getattr(config, "split_lds_read_b64", False):
+                    if config.dtva_pgr2:
+                        if not config.single_buffer_lds and config.ds_read_b128 and not config.split_lds_read_b64:
                             step_wait = n_loads_b
                         else:
                             step_wait = (n_loads_a + 2 * n_loads_b) if not config.single_buffer_lds else (n_loads_a + n_loads_b)
@@ -128,7 +128,7 @@ class DtvaPipelineMixin:
                 context.s_waitcnt(lgkmcnt=0)
                 loop_tracker.record_waitcnt(lgkmcnt=0)
 
-            if getattr(config, "ds_read_b128", False):
+            if config.ds_read_b128:
                 mfma_buf_idx = (u // 2) % 2
             else:
                 mfma_buf_idx = u
@@ -136,10 +136,10 @@ class DtvaPipelineMixin:
             mfma_nodes = self.make_mfma_node_list(mfma_buf_idx, u, k_a=k_a)
 
             lr_nodes_b = []
-            if getattr(config, "ds_read_b128", False):
-                if getattr(config, "split_lds_read_b64", False):
-                    lds_buf_curr = (iter_k % 2) if (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds) else None
-                    lds_buf_next = ((iter_k + 1) % 2) if (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds) else None
+            if config.ds_read_b128:
+                if config.split_lds_read_b64:
+                    lds_buf_curr = (iter_k % 2) if (config.direct_to_vgpr_a and not config.single_buffer_lds) else None
+                    lds_buf_next = ((iter_k + 1) % 2) if (config.direct_to_vgpr_a and not config.single_buffer_lds) else None
                     if u == 0:
                         lr_nodes_b = self.make_lr_nodes_b(0, u, lw_buf_idx, lds_buf_idx=lds_buf_curr, sub_half=1)
                     elif u == 1:
@@ -150,10 +150,10 @@ class DtvaPipelineMixin:
                         lr_nodes_b = self.make_lr_nodes_b(0, u, lw_buf_idx, lds_buf_idx=lds_buf_next, sub_half=0)
                 else:
                     if u == 1:
-                        lds_buf = (iter_k % 2) if (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds) else None
+                        lds_buf = (iter_k % 2) if (config.direct_to_vgpr_a and not config.single_buffer_lds) else None
                         lr_nodes_b = self.make_lr_nodes_b(1, u, lw_buf_idx, lds_buf_idx=lds_buf)
                     elif u == 3:
-                        lds_buf = ((iter_k + 1) % 2) if (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds) else None
+                        lds_buf = ((iter_k + 1) % 2) if (config.direct_to_vgpr_a and not config.single_buffer_lds) else None
                         lr_nodes_b = self.make_lr_nodes_b(0, u, lw_buf_idx, lds_buf_idx=lds_buf)
             else:
                 if u == 0:
@@ -171,9 +171,9 @@ class DtvaPipelineMixin:
                 else:
                     gl_a_insts = []
             else:
-                if getattr(config, "dtva_pgr2", False):
+                if config.dtva_pgr2:
                     self.tile_k_bytes = config.depth_k * datatype_size(config.a_type)
-                    if not config.single_buffer_lds and getattr(config, "ds_read_b128", False) and not getattr(config, "split_lds_read_b64", False):
+                    if not config.single_buffer_lds and config.ds_read_b128 and not config.split_lds_read_b64:
                         wt0 = config.wave_tiling[0]
                         half_rows = wt0 // 2
                         if u == 0:
@@ -218,9 +218,9 @@ class DtvaPipelineMixin:
 
             lw_nodes = []
             reload_nodes = []
-            is_lw_step = (u == 2) if getattr(config, "direct_to_vgpr_a", False) else ((u == 0) if not config.single_buffer_lds else (u == 2))
+            is_lw_step = (u == 2) if config.direct_to_vgpr_a else ((u == 0) if not config.single_buffer_lds else (u == 2))
             if is_lw_step:
-                lds_w_buf = ((iter_k + 1) % 2) if (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds) else 0
+                lds_w_buf = ((iter_k + 1) % 2) if (config.direct_to_vgpr_a and not config.single_buffer_lds) else 0
                 lw_nodes = [
                     InstructionNode(
                         inst_type=InstType.LDS_WRITE,
@@ -247,12 +247,12 @@ class DtvaPipelineMixin:
                     )
                     for inst_fn, vdata, g in self.mem.reload_b_nodes_gen(lw_buf_idx)
                 ]
-                if getattr(config, "direct_to_vgpr_a", False):
+                if config.direct_to_vgpr_a:
                     if not config.single_buffer_lds:
-                        if getattr(config, "dtva_pgr2", False) and getattr(config, "ds_read_b128", False) and not getattr(config, "split_lds_read_b64", False):
+                        if config.dtva_pgr2 and config.ds_read_b128 and not config.split_lds_read_b64:
                             vmcnt_wait_val = None
                         else:
-                            vmcnt_wait_val = (2 * config.wave_tiling[0] + len(vgprs.lw_addr_b)) if (getattr(config, "dtva_pgr2", False) or iter_k > 0) else (config.wave_tiling[0] + len(vgprs.lw_addr_b))
+                            vmcnt_wait_val = (2 * config.wave_tiling[0] + len(vgprs.lw_addr_b)) if (config.dtva_pgr2 or iter_k > 0) else (config.wave_tiling[0] + len(vgprs.lw_addr_b))
                     else:
                         if not config.trans_a:
                             vmcnt_wait_val = 16 if iter_k == 0 else None
@@ -268,7 +268,7 @@ class DtvaPipelineMixin:
                 else:
                     if iter_k > 0:
                         vmcnt_wait_val = 2 * config.wave_tiling[0]
-            elif u == 0 and iter_k > 0 and config.single_buffer_lds and not getattr(config, "direct_to_vgpr_a", False):
+            elif u == 0 and iter_k > 0 and config.single_buffer_lds and not config.direct_to_vgpr_a:
                 if not config.trans_a:
                     vmcnt_wait_val = None
                 else:
@@ -301,6 +301,6 @@ class DtvaPipelineMixin:
                 context.s_waitcnt(lgkmcnt=0)
                 loop_tracker.record_waitcnt(lgkmcnt=0)
                 context.s_barrier()
-                if not (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds):
+                if not (config.direct_to_vgpr_a and not config.single_buffer_lds):
                     self.mem.swap_lds_addr()
                     mem.unrolled_lr_offset_b = 0

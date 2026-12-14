@@ -43,7 +43,7 @@ class LdsPaddingSolver:
         and single-port 128-bit (ds_read_b128) reads.
         Returns: (best_pad, min_conflicts)
         """
-        from generator.generator import datatype_size
+        from generator.config import datatype_size
         elem_bytes = element_bytes if element_bytes is not None else datatype_size(atom.dtype_a)
         best_pad = 0
         min_conflicts = 999
@@ -141,7 +141,7 @@ class LdsPaddingSolver:
         and single-port 128-bit (ds_read_b128) reads.
         Returns: (best_pad, min_conflicts)
         """
-        from generator.generator import datatype_size
+        from generator.config import datatype_size
         elem_bytes = element_bytes if element_bytes is not None else datatype_size(atom.dtype_b)
         best_pad = 0
         min_conflicts = 999

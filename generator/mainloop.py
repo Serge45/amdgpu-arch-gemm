@@ -63,7 +63,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
         }
         if self.opt.level:
             for b in range(num_gl_buffers):
-                if getattr(self.config, "direct_to_vgpr_a", False):
+                if self.config.direct_to_vgpr_a:
                     if not self.config.trans_a:
                         for u in range(self.config.num_unrolled_iters):
                             self.gl_insts_per_iter[b][u] = list(mem.gl_a_nn_step_gen(u, u))
@@ -108,22 +108,22 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
         if config.single_buffer_lds:
             context.s_mov_b32(Sgpr(sgprs.lds_read_diff), 0)
             context.s_mov_b32(Sgpr(sgprs.lds_write_diff), 0)
-        elif config.vmem_stage == 1 or getattr(config, "direct_to_vgpr_a", False):
-            if not (getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds):
+        elif config.vmem_stage == 1 or config.direct_to_vgpr_a:
+            if not (config.direct_to_vgpr_a and not config.single_buffer_lds):
                 context.s_mov_b32(Sgpr(sgprs.lds_read_diff), -config.lds_swap_offset_bytes)
                 context.s_mov_b32(
                     Sgpr(sgprs.lds_write_diff),
-                    -config.lds_swap_offset_bytes if getattr(config, "direct_to_vgpr_a", False) else config.lds_swap_offset_bytes,
+                    -config.lds_swap_offset_bytes if config.direct_to_vgpr_a else config.lds_swap_offset_bytes,
                 )
 
     def _emit_initial_plr_prefetch(self) -> None:
         config, opt = self.config, self.opt
         if self.is_cross_plr:
-            if getattr(config, "direct_to_vgpr_a", False) and not getattr(config, "ds_read_b128", False):
+            if config.direct_to_vgpr_a and not config.ds_read_b128:
                 self.mem.lr_b(0)
                 self.mem.lr_b(1)
             elif config.vector_ds_read:
-                if getattr(config, "disperse_reads", False):
+                if config.disperse_reads:
                     self.mem.lr_a_row0(0)
                     self.mem.lr_b_col0(0)
                 else:
@@ -131,7 +131,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
                     self.mem.lr_b(0)
             else:
                 for u in range(opt.plr):
-                    if getattr(config, "disperse_reads", False) and opt.plr == 1:
+                    if config.disperse_reads and opt.plr == 1:
                         self.mem.lr_a_row0(self.plr_buf_idx)
                         self.mem.lr_b_col0(self.plr_buf_idx)
                     else:
@@ -177,7 +177,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
         mem, lbl = self.mem, self.lbl
         nodes_a = []
         nodes_b = []
-        if not getattr(config, "direct_to_vgpr_a", False) and getattr(config, "disperse_reads", False) and opt.plr == 1:
+        if not config.direct_to_vgpr_a and config.disperse_reads and opt.plr == 1:
             offset_a = 0 if config.vector_ds_read else config.lds_offset_bytes[0]
             if len(vgprs.valu_a[0]) > 0:
                 j = 0
@@ -237,9 +237,9 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
         mem, lbl = self.mem, self.lbl
         sub_idx = 2 if (config.vector_ds_read and u is not None and u % 2 == 1) else 0
         actual_k_a = k if k_a is None else k_a
-        if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+        if config.direct_to_vgpr_a and not config.trans_a:
             src_a = VgprRange(vgprs.v_perm_a[0][i], 2)
-        elif getattr(config, "direct_to_vgpr_a", False):
+        elif config.direct_to_vgpr_a:
             sub_idx_a = 2 if (u is not None and u % 2 == 1) else 0
             src_a = VgprRange(vgprs.valu_a[actual_k_a][0][i] + sub_idx_a, 2)
         elif config.vector_ds_read:
@@ -251,7 +251,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
                 else VgprRange(vgprs.valu_a[actual_k_a][0][i], config.num_bytes_per_ds_read[0] // 4)
             )
 
-        if getattr(config, "direct_to_vgpr_a", False) and not getattr(config, "ds_read_b128", False):
+        if config.direct_to_vgpr_a and not config.ds_read_b128:
             src_b = VgprRange(vgprs.valu_b[k][j][0], 2)
         elif config.vector_ds_read:
             src_b = VgprRange(vgprs.valu_b[k][j][0] + sub_idx, 2)
@@ -290,9 +290,9 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
         for j, col in enumerate(agprs.arpgs):
             for i, row in enumerate(col):
                 fn = self.make_mfma_inst(row, k, j, i, u, k_a=actual_k_a)
-                if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                if config.direct_to_vgpr_a and not config.trans_a:
                     src_a = VgprRange(vgprs.v_perm_a[0][i], 2)
-                elif getattr(config, "direct_to_vgpr_a", False):
+                elif config.direct_to_vgpr_a:
                     sub_idx_a = 2 if (u % 2 == 1) else 0
                     src_a = VgprRange(vgprs.valu_a[actual_k_a][0][i] + sub_idx_a, 2)
                 elif config.vector_ds_read:
@@ -304,7 +304,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
                         else VgprRange(vgprs.valu_a[actual_k_a][0][i], config.num_bytes_per_ds_read[0] // 4)
                     )
 
-                if getattr(config, "direct_to_vgpr_a", False) and not getattr(config, "ds_read_b128", False):
+                if config.direct_to_vgpr_a and not config.ds_read_b128:
                     src_b = VgprRange(vgprs.valu_b[k][j][0], 2)
                 elif config.vector_ds_read:
                     src_b = VgprRange(vgprs.valu_b[k][j][0] + sub_idx, 2)
@@ -333,7 +333,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
             self.context, self.config, self.opt, self.sgprs, self.vgprs, self.agprs
         )
         mem, lbl = self.mem, self.lbl
-        if getattr(config, "direct_to_vgpr_a", False):
+        if config.direct_to_vgpr_a:
             return []
         nodes = []
         for j, col in enumerate(vgprs.valu_a[k]):
@@ -378,9 +378,9 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
         )
         mem, lbl = self.mem, self.lbl
         nodes = []
-        if getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds and lds_buf_idx is not None:
+        if config.direct_to_vgpr_a and not config.single_buffer_lds and lds_buf_idx is not None:
             buf_offset = lds_buf_idx * config.lds_swap_offset_bytes
-            if getattr(config, "ds_read_b128", False):
+            if config.ds_read_b128:
                 curr_offset = buf_offset + (2 * self.mem.step_k_bytes_b if k == 1 else 0)
             else:
                 curr_offset = buf_offset + mem.unrolled_lr_offset_b
@@ -390,7 +390,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
         for j, col in enumerate(vgprs.valu_b[k]):
             for i, row in enumerate(col):
                 fn = self.mem.make_lr_b_read(row, j, i, curr_offset, sub_half=sub_half)
-                if getattr(config, "ds_read_b128", False) and getattr(config, "split_lds_read_b64", False):
+                if config.ds_read_b128 and config.split_lds_read_b64:
                     half = 0 if sub_half is None else sub_half
                     dst = VgprRange(row + half * 2, 2)
                 else:
@@ -415,7 +415,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
                         desc=f"lr_b_u{u}_{j}_{i}",
                     )
                 )
-        if getattr(config, "direct_to_vgpr_a", False) and not getattr(config, "ds_read_b128", False):
+        if config.direct_to_vgpr_a and not config.ds_read_b128:
             mem.unrolled_lr_offset_b += 8
         elif config.vector_ds_read:
             mem.unrolled_lr_offset_b += 2 * self.mem.step_k_bytes_b
@@ -526,7 +526,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
         with self.alloc_tmp_sgpr(1) as stmp:
             context.s_add_i32(Sgpr(sgprs.k_idx), Sgpr(sgprs.k_idx), config.depth_k)
 
-            if getattr(config, "direct_to_vgpr_a", False):
+            if config.direct_to_vgpr_a:
                 if opt.map_k_idx:
                     self.mem.set_next_gl_soffset_a_from_k_idx(1 * config.depth_k)
                 else:
@@ -538,7 +538,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
 
             context.s_add_i32(stmp, Sgpr(sgprs.k_idx), config.depth_k)
             context.s_cmp_lt_u32(stmp, Sgpr(sgprs.k))
-            if getattr(config, "direct_to_vgpr_a", False):
+            if config.direct_to_vgpr_a:
                 if jump_target:
                     context.s_cbranch_scc1(jump_target)
                 else:
@@ -595,7 +595,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
             self.context, self.config, self.opt, self.sgprs, self.vgprs, self.agprs
         )
         mem, lbl = self.mem, self.lbl
-        if getattr(config, "direct_to_vgpr_a", False):
+        if config.direct_to_vgpr_a:
             context.label(lbl("outer_loop"))
             lw_idx_1 = 0 if config.single_buffer_lds else 1
             self.generate_loop_iteration(lw_buf_idx=0, gl_buf_idx=0, iter_k=0)
@@ -631,7 +631,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
             self.context, self.config, self.opt, self.sgprs, self.vgprs, self.agprs
         )
         mem, lbl = self.mem, self.lbl
-        if not getattr(config, "direct_to_vgpr_a", False):
+        if not config.direct_to_vgpr_a:
             context.label(lbl("prefetch_last_loop"))
             context.comment("prefetch last loop")
 
@@ -797,7 +797,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
                 self.mfma(mfma_buf_idx, u)
                 next_plr_buf_idx = (self.plr_buf_idx + 1) % (opt.plr + 1)
                 self.plr_buf_idx = next_plr_buf_idx
-        if getattr(config, "direct_to_vgpr_a", False):
+        if config.direct_to_vgpr_a:
             context.label(lbl("end_last_loop"))
 
 

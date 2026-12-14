@@ -17,12 +17,16 @@ from generator.atoms import (
 from generator.layout import TiledMMA, TiledCopy, LdsPaddingSolver
 from generator.scheduler import SchedulingPolicy
 from generator.reg_allocator import RegisterAllocator
-from generator.generator import (
+from generator.isa import (
     GpuContext,
-    DataType,
     FunctionArgument,
+)
+from generator.config import (
+    DataType,
     GemmSolutionConfig,
     GemmOptimizations,
+)
+from generator.generator import (
     gemm,
     compile as compile_asm,
 )
@@ -374,8 +378,8 @@ class GemmKernel:
     def get_diagnostics(self) -> Dict[str, Any]:
         """Provides compile-time microarchitecture performance diagnostics."""
         config, _ = self.to_gemm_solution_config()
-        is_b128 = getattr(config, "ds_read_b128", False)
-        if getattr(config, "direct_to_vgpr_a", False):
+        is_b128 = config.ds_read_b128
+        if config.direct_to_vgpr_a:
             pad_a, conf_a = 0, 0
         else:
             pad_a, conf_a = LdsPaddingSolver.solve_pad_a(

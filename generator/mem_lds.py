@@ -62,13 +62,13 @@ class LdsOpsMixin:
                 const_offset = (
                     (j * self.num_load_threads1_b * self.stride_lds_elem_b + i * self.num_load_threads0_b * self.gl_num_elements_b)
                     * datatype_size(config.b_type)
-                    if getattr(config, "direct_to_vgpr_a", False)
+                    if config.direct_to_vgpr_a
                     else 0
                 )
-                if getattr(config, "lds_block_size_per_pad_b", 0) > 0 and getattr(config, "lds_pad_b", 0) > 0:
+                if config.lds_block_size_per_pad_b > 0 and config.lds_pad_b > 0:
                     pad_bytes = config.lds_pad_b * datatype_size(config.b_type)
                     const_offset += (const_offset // config.lds_block_size_per_pad_b) * pad_bytes
-                if getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds:
+                if config.direct_to_vgpr_a and not config.single_buffer_lds:
                     const_offset += lds_buf_idx * config.lds_swap_offset_bytes
                 yield self.make_lw_b_write(row, vdata, const_offset)
 
@@ -114,20 +114,20 @@ class LdsOpsMixin:
                 const_offset = (
                     (j * self.num_load_threads1_b * self.stride_lds_elem_b + i * self.num_load_threads0_b * self.gl_num_elements_b)
                     * datatype_size(config.b_type)
-                    if getattr(config, "direct_to_vgpr_a", False)
+                    if config.direct_to_vgpr_a
                     else 0
                 )
-                if getattr(config, "lds_block_size_per_pad_b", 0) > 0 and getattr(config, "lds_pad_b", 0) > 0:
+                if config.lds_block_size_per_pad_b > 0 and config.lds_pad_b > 0:
                     pad_bytes = config.lds_pad_b * datatype_size(config.b_type)
                     const_offset += (const_offset // config.lds_block_size_per_pad_b) * pad_bytes
-                if getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds:
+                if config.direct_to_vgpr_a and not config.single_buffer_lds:
                     const_offset += lds_buf_idx * config.lds_swap_offset_bytes
-                if getattr(config, "split_lds_write_b64", False) and config.num_bytes_per_buffer_load[1] == 16:
+                if config.split_lds_write_b64 and config.num_bytes_per_buffer_load[1] == 16:
                     base_v = vgprs.gl_data_b[g_buf_idx][j][i]
                     for d in range(2):
                         v_pair = VgprRange(base_v + d * 2, 2)
                         yield self.make_lw_b_write_b64(row, v_pair, const_offset + d * 8), row, v_pair, group_idx, d
-                elif getattr(config, "split_lds_write_b32", False) and config.num_bytes_per_buffer_load[1] == 16:
+                elif config.split_lds_write_b32 and config.num_bytes_per_buffer_load[1] == 16:
                     base_v = vgprs.gl_data_b[g_buf_idx][j][i]
                     for d in range(4):
                         v_single = Vgpr(base_v + d)
@@ -169,7 +169,7 @@ class LdsOpsMixin:
             for i, row in enumerate(col):
                 context.v_add_u32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_start_addr))
 
-        if getattr(self.config, "direct_to_vgpr_a", False):
+        if self.config.direct_to_vgpr_a:
             context.v_add_u32(Vgpr(vgprs.lw_addr_b[0][0]), Vgpr(vgprs.lw_addr_b[0][0]), Sgpr(sgprs.lds_start_addr))
         else:
             for j, col in enumerate(vgprs.lw_addr_b):
@@ -179,14 +179,14 @@ class LdsOpsMixin:
 
     def make_lr_a_read(self, row, j, i, offset):
         context, config, vgprs = self.context, self.config, self.vgprs
-        if getattr(config, "single_lds_base", False):
+        if config.single_lds_base:
             static_offset = (
                 i * config.wave_group[0] * config.mfma[0] * self.stride_lds_elem_a * datatype_size(config.a_type)
                 if config.trans_a
                 else i * config.wave_group[0] * config.mfma[0] * datatype_size(config.a_type)
             )
             total_offset = offset + static_offset
-            if getattr(config, "ds_read_b128", False):
+            if config.ds_read_b128:
                 dst = VgprRange(row, 4)
                 return lambda: context.ds_read_b128(dst, Vgpr(vgprs.lr_addr_a[0][0]), total_offset)
             elif config.vector_ds_read:
@@ -219,8 +219,8 @@ class LdsOpsMixin:
 
     def make_lr_b_read(self, row, j, i, offset, sub_half: Optional[int] = None):
         context, config, vgprs = self.context, self.config, self.vgprs
-        if getattr(config, "single_lds_base", False):
-            vwb = getattr(config, "vwb", 1)
+        if config.single_lds_base:
+            vwb = config.vwb
             if not config.trans_b:
                 col_step = (
                     ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb))
@@ -231,7 +231,7 @@ class LdsOpsMixin:
             else:
                 static_offset = j * config.wave_group[1] * config.mfma[1] * datatype_size(config.b_type)
             total_offset = offset + static_offset
-            if getattr(config, "lds_block_size_per_pad_b", 0) > 0 and getattr(config, "lds_pad_b", 0) > 0:
+            if config.lds_block_size_per_pad_b > 0 and config.lds_pad_b > 0:
                 pad_bytes = config.lds_pad_b * datatype_size(config.b_type)
                 swap_bytes = config.lds_swap_offset_bytes if not config.single_buffer_lds else 0
                 if swap_bytes > 0:
@@ -240,8 +240,8 @@ class LdsOpsMixin:
                     total_offset = buf_base + within_buf + (within_buf // config.lds_block_size_per_pad_b) * pad_bytes
                 else:
                     total_offset += (total_offset // config.lds_block_size_per_pad_b) * pad_bytes
-            if getattr(config, "ds_read_b128", False):
-                if getattr(config, "split_lds_read_b64", False):
+            if config.ds_read_b128:
+                if config.split_lds_read_b64:
                     half = 0 if sub_half is None else sub_half
                     dst = VgprRange(row + half * 2, 2)
                     return lambda: context.ds_read_b64(dst, Vgpr(vgprs.lr_addr_b[0][0]), total_offset + half * 8)
@@ -277,7 +277,7 @@ class LdsOpsMixin:
 
     def lr_a(self, k: int):
         config = self.config
-        if getattr(config, "direct_to_vgpr_a", False):
+        if config.direct_to_vgpr_a:
             return
         for j, col in enumerate(self.vgprs.valu_a[k]):
             for i, row in enumerate(col):
@@ -295,7 +295,7 @@ class LdsOpsMixin:
 
     def lr_a_row0(self, k: int):
         config, vgprs = self.config, self.vgprs
-        if getattr(config, "direct_to_vgpr_a", False):
+        if config.direct_to_vgpr_a:
             return
         if len(vgprs.valu_a[k]) > 0 and len(vgprs.valu_a[k][0]) > 0:
             row = vgprs.valu_a[k][0][0]
@@ -316,7 +316,7 @@ class LdsOpsMixin:
         for j, col in enumerate(self.vgprs.valu_b[k]):
             for i, row in enumerate(col):
                 self.make_lr_b_read(row, j, i, self.unrolled_lr_offset_b)()
-        if getattr(config, "direct_to_vgpr_a", False) and not getattr(config, "ds_read_b128", False):
+        if config.direct_to_vgpr_a and not config.ds_read_b128:
             self.unrolled_lr_offset_b += 8
         elif config.vector_ds_read:
             self.unrolled_lr_offset_b += 2 * self.step_k_bytes_b
@@ -348,7 +348,7 @@ class LdsOpsMixin:
 
     def lr_a_gen(self, k: int):
         config = self.config
-        if getattr(config, "direct_to_vgpr_a", False):
+        if config.direct_to_vgpr_a:
             return
         for j, col in enumerate(self.vgprs.valu_a[k]):
             for i, row in enumerate(col):
@@ -385,7 +385,7 @@ class LdsOpsMixin:
             return
         context, sgprs, config = self.context, self.sgprs, self.config
         context.comment("dynamic swap lds read and write addresses")
-        N = 2 if getattr(config, "direct_to_vgpr_a", False) else (config.vmem_stage + 1)
+        N = 2 if config.direct_to_vgpr_a else (config.vmem_stage + 1)
         offset = config.lds_swap_offset_bytes
 
         if N == 2:
@@ -405,27 +405,27 @@ class LdsOpsMixin:
             context.s_cselect_b32(Sgpr(sgprs.lds_write_ptr), 0, Sgpr(sgprs.lds_write_ptr))
 
         vgprs = self.vgprs
-        if not getattr(config, "direct_to_vgpr_a", False):
-            if getattr(config, "single_lds_base", False):
+        if not config.direct_to_vgpr_a:
+            if config.single_lds_base:
                 context.v_add_i32(Vgpr(vgprs.lr_addr_a[0][0]), Vgpr(vgprs.lr_addr_a[0][0]), Sgpr(sgprs.lds_read_diff))
             else:
                 for j, col in enumerate(vgprs.lr_addr_a):
                     for i, row in enumerate(col):
                         context.v_add_i32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_read_diff))
 
-        if getattr(config, "single_lds_base", False):
+        if config.single_lds_base:
             context.v_add_i32(Vgpr(vgprs.lr_addr_b[0][0]), Vgpr(vgprs.lr_addr_b[0][0]), Sgpr(sgprs.lds_read_diff))
         else:
             for j, col in enumerate(vgprs.lr_addr_b):
                 for i, row in enumerate(col):
                     context.v_add_i32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_read_diff))
 
-        if not getattr(config, "direct_to_vgpr_a", False):
+        if not config.direct_to_vgpr_a:
             for j, col in enumerate(vgprs.lw_addr_a):
                 for i, row in enumerate(col):
                     context.v_add_i32(Vgpr(row), Vgpr(row), Sgpr(sgprs.lds_write_diff))
 
-        if getattr(config, "direct_to_vgpr_a", False):
+        if config.direct_to_vgpr_a:
             context.v_add_i32(Vgpr(vgprs.lw_addr_b[0][0]), Vgpr(vgprs.lw_addr_b[0][0]), Sgpr(sgprs.lds_write_diff))
         else:
             for j, col in enumerate(vgprs.lw_addr_b):
@@ -435,7 +435,7 @@ class LdsOpsMixin:
 
     def _emit_lw_addr_setup(self) -> None:
         context, config, opt, vgprs = self.context, self.config, self.opt, self.vgprs
-        if not getattr(config, "direct_to_vgpr_a", False):
+        if not config.direct_to_vgpr_a:
             context.comment("lw_a")
             context.v_and_b32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_id), self.dim0_a // self.gl_num_elements_a - 1)
             context.v_mul_lo_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), self.gl_num_elements_a)
@@ -462,22 +462,22 @@ class LdsOpsMixin:
 
         stride_lds_elem_b = (
             config.tile_size[1]
-            if getattr(config, "lds_block_size_per_pad_b", 0) > 0
+            if config.lds_block_size_per_pad_b > 0
             else (config.tile_size[1] + config.lds_pad_bytes[1] // datatype_size(config.b_type))
         ) if config.trans_b else (
             config.depth_k
-            if getattr(config, "lds_block_size_per_pad_b", 0) > 0
+            if config.lds_block_size_per_pad_b > 0
             else (config.depth_k + config.lds_pad_bytes[1] // datatype_size(config.b_type))
         )
         self.stride_lds_elem_b = stride_lds_elem_b
-        if getattr(config, "direct_to_vgpr_a", False):
+        if config.direct_to_vgpr_a:
             row = vgprs.lw_addr_b[0][0]
             with self.alloc_tmp_sgpr(1) as stmp:
                 context.s_mov_b32(stmp, stride_lds_elem_b)
                 context.v_mul_lo_u32(Vgpr(row), Vgpr(vgprs.t_col), stmp)
             context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_row))
             context.v_mul_lo_u32(Vgpr(row), Vgpr(row), datatype_size(config.b_type))
-            if getattr(config, "lds_block_size_per_pad_b", 0) > 0 and getattr(config, "lds_pad_b", 0) > 0:
+            if config.lds_block_size_per_pad_b > 0 and config.lds_pad_b > 0:
                 shift_div = int(math.log2(config.lds_block_size_per_pad_b))
                 pad_bytes = config.lds_pad_b * datatype_size(config.b_type)
                 shift_mul = int(math.log2(pad_bytes))
@@ -513,13 +513,13 @@ class LdsOpsMixin:
         context.v_and_b32(Vgpr(vgprs.w_row), config.wave_group[0] - 1, Vgpr(vgprs.w_id))
         context.v_mul_lo_u32(Vgpr(vgprs.w_row), Vgpr(vgprs.w_row), config.mfma[0])
 
-        if not getattr(config, "direct_to_vgpr_a", False):
+        if not config.direct_to_vgpr_a:
             context.comment("lds read addresses: thread offsets a")
             context.v_and_b32(Vgpr(vgprs.t_row), config.mfma[0] - 1, Vgpr(vgprs.wt_id))
             context.v_lshrrev_b32(Vgpr(vgprs.t_col), int(math.log2(config.mfma[0])), Vgpr(vgprs.wt_id))
             elements_per_lr_a = (
                 16 // datatype_size(config.a_type)
-                if getattr(config, "ds_read_b128", False)
+                if config.ds_read_b128
                 else config.num_elements_per_ds_read[0]
             )
             if elements_per_lr_a > 1:
@@ -527,7 +527,7 @@ class LdsOpsMixin:
             context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), Vgpr(vgprs.w_row))
 
             stride_lds_elem_a = self.stride_lds_elem_a
-            if getattr(config, "single_lds_base", False):
+            if config.single_lds_base:
                 row = vgprs.lr_addr_a[0][0]
                 with self.alloc_tmp_sgpr(1) as stmp:
                     context.s_mov_b32(stmp, stride_lds_elem_a)
@@ -555,20 +555,20 @@ class LdsOpsMixin:
 
         context.comment("lds read addresses: thread offsets b")
         context.v_and_b32(Vgpr(vgprs.t_col), config.mfma[1] - 1, Vgpr(vgprs.wt_id))
-        vwb = getattr(config, "vwb", 1)
+        vwb = config.vwb
         if vwb > 1 and not config.trans_b:
             context.v_lshlrev_b32(Vgpr(vgprs.t_col), int(math.log2(vwb)), Vgpr(vgprs.t_col))
         context.v_lshrrev_b32(Vgpr(vgprs.t_row), int(math.log2(config.mfma[1])), Vgpr(vgprs.wt_id))
         elements_per_lr_b = (
             16 // datatype_size(config.b_type)
-            if (getattr(config, "ds_read_b128", False) or getattr(config, "direct_to_vgpr_a", False))
+            if (config.ds_read_b128 or config.direct_to_vgpr_a)
             else config.num_elements_per_ds_read[1]
         )
         if elements_per_lr_b > 1:
             context.v_lshlrev_b32(Vgpr(vgprs.t_row), int(math.log2(elements_per_lr_b)), Vgpr(vgprs.t_row))
         context.v_add_u32(Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), Vgpr(vgprs.w_col))
 
-        if getattr(config, "single_lds_base", False):
+        if config.single_lds_base:
             row = vgprs.lr_addr_b[0][0]
             with self.alloc_tmp_sgpr(1) as stmp:
                 context.s_mov_b32(stmp, self.stride_lds_elem_b)
@@ -579,7 +579,7 @@ class LdsOpsMixin:
                     context.v_mul_lo_u32(Vgpr(row), Vgpr(vgprs.t_row), stmp)
                     context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_col))
                 context.v_mul_lo_u32(Vgpr(row), Vgpr(row), datatype_size(config.b_type))
-                if getattr(config, "lds_block_size_per_pad_b", 0) > 0 and getattr(config, "lds_pad_b", 0) > 0:
+                if config.lds_block_size_per_pad_b > 0 and config.lds_pad_b > 0:
                     shift_div = int(math.log2(config.lds_block_size_per_pad_b))
                     pad_bytes = config.lds_pad_b * datatype_size(config.b_type)
                     shift_mul = int(math.log2(pad_bytes))

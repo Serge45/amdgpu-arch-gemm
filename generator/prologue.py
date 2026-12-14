@@ -223,7 +223,7 @@ def vgpr_alloc(config: GemmSolutionConfig, opt: GemmOptimizations) -> VgprAlloc:
         return gl_datas
 
     num_gl_buffers = max(2, config.vmem_stage + 1)
-    if getattr(config, "direct_to_vgpr_a", False):
+    if config.direct_to_vgpr_a:
         gl_data_a = [[] for _ in range(num_gl_buffers)]
         num_gl_offsets_a = 16 if not config.trans_a else config.wave_tiling[0]
         gl_voffset_a = gl_read_data(num_gl_offsets_a, 1, 1)
@@ -239,7 +239,7 @@ def vgpr_alloc(config: GemmSolutionConfig, opt: GemmOptimizations) -> VgprAlloc:
         lw_voffset_a = gl_read_data(num_loads_a_0, num_loads_a_1, 1)
 
     gl_data_b = []
-    if getattr(config, "direct_to_vgpr_a", False):
+    if config.direct_to_vgpr_a:
         num_gl_b_buffers = 1 if config.single_buffer_lds else 2
     else:
         num_gl_b_buffers = num_gl_buffers
@@ -249,14 +249,14 @@ def vgpr_alloc(config: GemmSolutionConfig, opt: GemmOptimizations) -> VgprAlloc:
         gl_data_b.append(gl_read_data(num_loads_b_0, num_loads_b_1, glvw_num_vgpr_b))
 
     gl_voffset_b = gl_read_data(num_loads_b_0, num_loads_b_1, 1)
-    if getattr(config, "direct_to_vgpr_a", False):
+    if config.direct_to_vgpr_a:
         lw_base_b = gl_read_data(1, 1, 1)[0][0]
         lw_voffset_b = [[lw_base_b] for _ in range(num_loads_b_1)]
     else:
         lw_voffset_b = gl_read_data(num_loads_b_0, num_loads_b_1, 1)
 
-    if not getattr(config, "direct_to_vgpr_a", False):
-        if getattr(config, "single_lds_base", False):
+    if not config.direct_to_vgpr_a:
+        if config.single_lds_base:
             base_addr_a = gl_read_data(1, 1, 1)[0][0]
             base_addr_b = gl_read_data(1, 1, 1)[0][0]
             lr_addr_a = [[base_addr_a for _ in range(config.wave_tiling[0])]]
@@ -265,7 +265,7 @@ def vgpr_alloc(config: GemmSolutionConfig, opt: GemmOptimizations) -> VgprAlloc:
             lr_addr_a = gl_read_data(config.wave_tiling[0], 1, 1)
             lr_addr_b = gl_read_data(1, config.wave_tiling[1], 1)
     else:
-        if getattr(config, "single_lds_base", False):
+        if config.single_lds_base:
             base_addr_b = gl_read_data(1, 1, 1)[0][0]
             lr_addr_b = [[base_addr_b] for _ in range(config.wave_tiling[1])]
         else:
@@ -273,7 +273,7 @@ def vgpr_alloc(config: GemmSolutionConfig, opt: GemmOptimizations) -> VgprAlloc:
 
     valu_num_vgpr_b = config.num_bytes_per_ds_read[1] // 4
     v_perm_a = None
-    if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+    if config.direct_to_vgpr_a and not config.trans_a:
         valu_num_vgpr_a = max(1, config.wave_tiling[0] // 2)
         num_valu_a_buffers = 8
         valu_a = []
@@ -284,7 +284,7 @@ def vgpr_alloc(config: GemmSolutionConfig, opt: GemmOptimizations) -> VgprAlloc:
                 vgpr_counter = (vgpr_counter + 1) // 2 * 2
             valu_a.append(gl_read_data(4, 1, valu_num_vgpr_a))
         v_perm_a = gl_read_data(config.wave_tiling[0], 1, 2)
-    elif getattr(config, "direct_to_vgpr_a", False):
+    elif config.direct_to_vgpr_a:
         valu_num_vgpr_a = 4
         num_valu_a_buffers = 4
         valu_a = []
@@ -302,7 +302,7 @@ def vgpr_alloc(config: GemmSolutionConfig, opt: GemmOptimizations) -> VgprAlloc:
                 vgpr_counter = (vgpr_counter + 1) // 2 * 2
             valu_a.append(gl_read_data(config.wave_tiling[0], 1, valu_num_vgpr_a))
 
-    num_valu_b_buffers = 4 if getattr(config, "direct_to_vgpr_a", False) and not getattr(config, "ds_read_b128", False) else (2 if config.vector_ds_read else (opt.plr + 1))
+    num_valu_b_buffers = 4 if config.direct_to_vgpr_a and not config.ds_read_b128 else (2 if config.vector_ds_read else (opt.plr + 1))
     valu_b = []
     for _ in range(num_valu_b_buffers):
         if valu_num_vgpr_b >= 4:
@@ -353,7 +353,7 @@ def vgpr_alloc(config: GemmSolutionConfig, opt: GemmOptimizations) -> VgprAlloc:
 
 def agpr_alloc(config: GemmSolutionConfig) -> AgprAlloc:
     num_reg_per_thread = config.mfma[0] * config.mfma[1] // config.wavefront_size
-    if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+    if config.direct_to_vgpr_a and not config.trans_a:
         num_reg_contiguous = 1
     else:
         num_reg_contiguous = min(4, num_reg_per_thread)
@@ -411,7 +411,7 @@ def emit_prologue(state: KernelState, gemm_config: GemmSolutionConfig) -> None:
             num_sgpr_kernarg -= 1
     context.s_waitcnt(lgkmcnt=0)
 
-    wgm_xcc = getattr(opt, "wgm_xcc", getattr(config, "wgm_xcc", 1))
+    wgm_xcc = getattr(opt, "wgm_xcc", config.wgm_xcc)
     target_wgm = opt.wgm if opt.wgm > 1 else (wgm_xcc if wgm_xcc > 1 else 1)
     if target_wgm > 1 or wgm_xcc > 1:
         context.label(lbl("wgm_remap_beg"))
@@ -573,7 +573,7 @@ def emit_prologue(state: KernelState, gemm_config: GemmSolutionConfig) -> None:
             1 << bpe_log_a,
         )
 
-    if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+    if config.direct_to_vgpr_a and not config.trans_a:
         context.s_mov_b32(Sgpr(sgprs.s_perm_lo), 0x05040100)
         context.s_mov_b32(Sgpr(sgprs.s_perm_hi), 0x07060302)
 

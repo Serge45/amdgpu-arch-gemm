@@ -202,7 +202,7 @@ def emit_epilogue(
             for i, row in enumerate(col):
                 context.comment(f"gw_addr_{i}_{j}")
                 with alloc_tmp_sgpr(1) as stmp:
-                    vwb = getattr(config, "vwb", 1)
+                    vwb = config.vwb
                     context.v_and_b32(
                         Vgpr(vgprs.t_col), config.mfma[1] - 1, Vgpr(vgprs.wt_id)
                     )
@@ -218,7 +218,7 @@ def emit_epilogue(
                     context.v_add_i32(
                         Vgpr(vgprs.t_col), Vgpr(vgprs.t_col), Vgpr(vgprs.w_col)
                     )
-                    if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                    if config.direct_to_vgpr_a and not config.trans_a:
                         W = config.wave_tiling[0]
                         context.v_lshrrev_b32(
                             Vgpr(vgprs.t_row),
@@ -231,7 +231,7 @@ def emit_epilogue(
                         vtmp = Vgpr(vgprs.valu_c[0][0])
                         context.v_mul_lo_u32(vtmp, W, Vgpr(vgprs.w_row))
                         context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
-                    elif getattr(config, "direct_to_vgpr_a", False):
+                    elif config.direct_to_vgpr_a:
                         context.v_lshrrev_b32(
                             Vgpr(vgprs.t_row),
                             int(math.log2(config.mfma[1])),
@@ -309,7 +309,7 @@ def emit_epilogue(
                         context.s_cbranch_scc1(skip_lbl)
                 if needs_boundary_check_n:
                     with alloc_tmp_sgpr(1) as stmp:
-                        vwb = getattr(config, "vwb", 1)
+                        vwb = config.vwb
                         col_base = ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb)) if vwb > 1 else (j * config.wave_group[1] * config.mfma[1])
                         context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_base)
                         context.s_cmp_ge_u32(stmp, Sgpr(sgprs.n))
@@ -332,7 +332,7 @@ def emit_epilogue(
 
                     if agprs.num_reg_per_thread // agprs.num_reg_contiguous > 1:
                         with alloc_tmp_sgpr(1) as stmp:
-                            if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                            if config.direct_to_vgpr_a and not config.trans_a:
                                 increments = config.wave_tiling[0]
                             else:
                                 increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
@@ -365,7 +365,7 @@ def emit_epilogue(
                 _emit_activation(
                     context,
                     [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
-                    getattr(config, "activation", "none"),
+                    config.activation,
                     [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
                 )
                 _emit_pack_d(context, vgprs.valu_acc[j][i], agprs.num_reg_per_thread, config.cd_type, Vgpr(vgprs.valu_d[0][0]), alloc_tmp_sgpr)
@@ -382,7 +382,7 @@ def emit_epilogue(
 
                     if agprs.num_reg_per_thread // agprs.num_reg_contiguous > 1:
                         with alloc_tmp_sgpr(1) as stmp:
-                            if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                            if config.direct_to_vgpr_a and not config.trans_a:
                                 increments = config.wave_tiling[0]
                             else:
                                 increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
@@ -411,7 +411,7 @@ def emit_epilogue(
                         context.s_cbranch_scc1(skip_lbl)
                 if needs_boundary_check_n:
                     with alloc_tmp_sgpr(1) as stmp:
-                        vwb = getattr(config, "vwb", 1)
+                        vwb = config.vwb
                         col_base = ((j // vwb) * config.wave_group[1] * config.mfma[1] * vwb + (j % vwb)) if vwb > 1 else (j * config.wave_group[1] * config.mfma[1])
                         context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_base)
                         context.s_cmp_ge_u32(stmp, Sgpr(sgprs.n))
@@ -432,7 +432,7 @@ def emit_epilogue(
                 _emit_activation(
                     context,
                     [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
-                    getattr(config, "activation", "none"),
+                    config.activation,
                     [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
                 )
                 _emit_pack_d(context, vgprs.valu_acc[j][i], agprs.num_reg_per_thread, config.cd_type, Vgpr(vgprs.valu_d[0][0]), alloc_tmp_sgpr)
@@ -450,7 +450,7 @@ def emit_epilogue(
 
                     if agprs.num_reg_per_thread // agprs.num_reg_contiguous > 1:
                         with alloc_tmp_sgpr(1) as stmp:
-                            if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+                            if config.direct_to_vgpr_a and not config.trans_a:
                                 increments = config.wave_tiling[0]
                             else:
                                 increments = config.wavefront_size//config.mfma[1]*agprs.num_reg_contiguous
@@ -465,7 +465,7 @@ def emit_epilogue(
         context.s_waitcnt(vmcnt=0)
 
     def gw_vgpr_minimized():
-        vwb = getattr(config, "vwb", 1)
+        vwb = config.vwb
         # 1. Compute base t_col and base t_row at (i=0, j=0)
         context.v_and_b32(
             Vgpr(vgprs.t_col), config.mfma[1] - 1, Vgpr(vgprs.wt_id)
@@ -483,13 +483,13 @@ def emit_epilogue(
             int(math.log2(config.mfma[1])),
             Vgpr(vgprs.wt_id),
         )
-        if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+        if config.direct_to_vgpr_a and not config.trans_a:
             W = config.wave_tiling[0]
             context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4 * W, Vgpr(vgprs.t_row))
             vtmp = Vgpr(vgprs.valu_c[0][0])
             context.v_mul_lo_u32(vtmp, W, Vgpr(vgprs.w_row))
             context.v_add_u32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_row), vtmp)
-        elif getattr(config, "direct_to_vgpr_a", False):
+        elif config.direct_to_vgpr_a:
             context.v_mul_lo_u32(Vgpr(vgprs.t_row), 4, Vgpr(vgprs.t_row))
             vtmp = Vgpr(vgprs.valu_c[0][0])
             context.v_mul_lo_u32(vtmp, config.wave_tiling[0], Vgpr(vgprs.w_row))
@@ -519,16 +519,16 @@ def emit_epilogue(
         )
 
         # Row step (in bytes) between consecutive row tiles i:
-        if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+        if config.direct_to_vgpr_a and not config.trans_a:
             row_elem_step = 1
-        elif getattr(config, "direct_to_vgpr_a", False):
+        elif config.direct_to_vgpr_a:
             row_elem_step = config.mfma[0]
         else:
             row_elem_step = config.wave_group[0] * config.mfma[0]
         row_step_bytes = row_elem_step * datatype_size(config.cd_type)
 
         # Intra-tile chunk step (in bytes) if num_reg_per_thread > num_reg_contiguous:
-        if getattr(config, "direct_to_vgpr_a", False) and not config.trans_a:
+        if config.direct_to_vgpr_a and not config.trans_a:
             chunk_increments = config.wave_tiling[0]
         else:
             chunk_increments = (config.wavefront_size // config.mfma[1]) * agprs.num_reg_contiguous
@@ -643,7 +643,7 @@ def emit_epilogue(
                     _emit_activation(
                         context,
                         [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
-                        getattr(config, "activation", "none"),
+                        config.activation,
                         [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
                     )
                     _emit_pack_d(context, vgprs.valu_acc[j][i], agprs.num_reg_per_thread, config.cd_type, Vgpr(vgprs.valu_d[0][0]), alloc_tmp_sgpr)
@@ -733,7 +733,7 @@ def emit_epilogue(
                             for i in range(wt0)
                             for r in range(agprs.num_reg_per_thread)
                         ],
-                        getattr(config, "activation", "none"),
+                        config.activation,
                         [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
                     )
                     cd_dwords = (agprs.num_reg_contiguous * datatype_size(config.cd_type)) // 4
@@ -788,7 +788,7 @@ def emit_epilogue(
                         _emit_activation(
                             context,
                             [Vgpr(vgprs.valu_acc[j][i] + r) for r in range(agprs.num_reg_per_thread)],
-                            getattr(config, "activation", "none"),
+                            config.activation,
                             [Vgpr(vgprs.valu_d[0][0] + k) for k in range(min(4, agprs.num_reg_per_thread))],
                         )
                         _emit_pack_d(context, vgprs.valu_acc[j][i], agprs.num_reg_per_thread, config.cd_type, Vgpr(vgprs.valu_d[0][0]), alloc_tmp_sgpr)

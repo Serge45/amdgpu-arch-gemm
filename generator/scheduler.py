@@ -3,7 +3,7 @@ from enum import Enum, auto
 from typing import List, Tuple, Dict, Optional, Callable, Iterable, Union, Set
 from itertools import cycle, islice
 import inspect
-from generator.generator import (
+from generator.isa import (
     GpuContext,
     Gpr,
     GprRange,

@@ -76,7 +76,7 @@ class MemoryOps(GlobalLoadMixin, LdsOpsMixin):
 
     def _emit_prefetch(self) -> None:
         context, config, opt = self.context, self.config, self.opt
-        if getattr(config, "direct_to_vgpr_a", False):
+        if config.direct_to_vgpr_a:
             if config.single_buffer_lds:
                 if not config.trans_a:
                     context.comment("DTVA NN prefetch: issue Tile 0 A (all 4 steps) and B")
@@ -113,7 +113,7 @@ class MemoryOps(GlobalLoadMixin, LdsOpsMixin):
                 else:
                     self.gl_increments_b()
 
-                if getattr(config, "dtva_pgr2", False) and not (not config.single_buffer_lds and getattr(config, "ds_read_b128", False) and not getattr(config, "split_lds_read_b64", False)):
+                if config.dtva_pgr2 and not (not config.single_buffer_lds and config.ds_read_b128 and not config.split_lds_read_b64):
                     context.comment("DTVA PGR2 prefetch: issue Tile 1 A pair 0 -> valu_a[2]")
                     for inst in self.gl_a_pair_gen(0, const_base=0, target_buf_idx=2):
                         inst()
@@ -138,7 +138,7 @@ class MemoryOps(GlobalLoadMixin, LdsOpsMixin):
                 context.s_waitcnt(vmcnt=0)
 
                 context.comment("PGR2 DTVA prefetch: write Tile 0 B to LDS Buffer 0")
-                if getattr(config, "direct_to_vgpr_a", False) and not config.single_buffer_lds:
+                if config.direct_to_vgpr_a and not config.single_buffer_lds:
                     self.lw_b(0, lds_buf_idx=0)
                 else:
                     self.lw_b(0)
@@ -157,7 +157,7 @@ class MemoryOps(GlobalLoadMixin, LdsOpsMixin):
                 context.comment("PGR2 DTVA prefetch: issue Tile 1 B -> gl_data_b[0] (VGPR staged)")
                 self.gl_b(0)
 
-                if getattr(config, "dtva_pgr2", False) and not (not config.single_buffer_lds and getattr(config, "ds_read_b128", False) and not getattr(config, "split_lds_read_b64", False)):
+                if config.dtva_pgr2 and not (not config.single_buffer_lds and config.ds_read_b128 and not config.split_lds_read_b64):
                     context.comment("DTVA PGR2 prefetch: issue Tile 1 A pair 0 -> valu_a[2]")
                     for inst in self.gl_a_pair_gen(0, const_base=0, target_buf_idx=2):
                         inst()

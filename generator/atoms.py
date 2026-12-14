@@ -1,7 +1,7 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Tuple, Type, Union, Optional
-from generator.generator import (
+from generator.isa import (
     GpuContext,
     Vgpr,
     Sgpr,
@@ -9,8 +9,8 @@ from generator.generator import (
     VgprRange,
     SgprRange,
     AccVgprRange,
-    DataType,
 )
+from generator.config import DataType
 
 
 class MMAAtom(ABC):

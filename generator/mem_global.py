@@ -129,7 +129,7 @@ class GlobalLoadMixin:
 
     def gl_a_gen(self, g_buf_idx: int = 0):
         config, vgprs = self.config, self.vgprs
-        if getattr(config, "direct_to_vgpr_a", False):
+        if config.direct_to_vgpr_a:
             if not config.trans_a:
                 for u in range(config.num_unrolled_iters):
                     yield from self.gl_a_nn_step_gen(u, u)
@@ -273,7 +273,7 @@ class GlobalLoadMixin:
     def _emit_gl_addr_setup(self) -> None:
         context, config, sgprs, vgprs = self.context, self.config, self.sgprs, self.vgprs
         context.label(self.lbl("addr_calculations"))
-        if getattr(config, "direct_to_vgpr_a", False):
+        if config.direct_to_vgpr_a:
             if not config.trans_a:
                 context.comment("DTVA NN: 100% coalesced gl_addr_a calculation")
                 context.v_lshrrev_b32(Vgpr(vgprs.t_row), 6, Vgpr(vgprs.t_id))

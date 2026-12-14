@@ -4,10 +4,10 @@ import subprocess
 from typing import Dict, List, Optional, Any
 from generator.dsl.kernel import GemmKernel
 from generator.target_spec import TargetSpec, GFX90A
+from generator.config import GemmSolutionConfig
 from generator.generator import (
     generate_bundle_assembly,
     compile_bundle,
-    GemmSolutionConfig,
 )
 
 
