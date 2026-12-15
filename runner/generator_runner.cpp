@@ -376,7 +376,7 @@ AutoSelection selectBestKernel(
         // Mode 1: DP (splitK=1, streamK=false)
         const uint64_t waves = (grid + cus - 1) / cus;
         const double cuEffDp = static_cast<double>(grid) / static_cast<double>(waves * cus);
-        const bool preferXcc = (waves <= 2 || m < n);
+        const bool preferXcc = (waves > 1);
         const double xccTie = ((cfg.wgmXcc > 1) == preferXcc) ? 1e-4 : 0.0;
         const double scoreDp = cuEffDp * tileEff * aiFactor * kAlign + xccTie;
         if (scoreDp > bestScore) {

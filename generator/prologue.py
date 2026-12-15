@@ -627,12 +627,25 @@ def emit_prologue(state: KernelState, gemm_config: GemmSolutionConfig) -> None:
                 context.s_cmp_eq_u32(s_wgm_eff, 1)
                 context.s_cbranch_scc1(lbl("wgm_fallback_2d"))
 
+                context.s_lshr_b32(s_w, Sgpr(num_workgroups_x), s_log_wgm)
+                context.s_lshl_b32(s_w, s_w, s_log_wgm)
+                context.s_mul_i32(stmp, s_w, Sgpr(num_workgroups_y))
+                context.s_cmp_lt_u32(s_1d, stmp)
+                context.s_cbranch_scc0(lbl("wgm_rem_strip"))
+
                 context.s_sub_i32(stmp, s_wgm_eff, 1)
                 context.s_and_b32(s_rem, s_1d, stmp)
                 context.s_lshr_b32(s_q, s_1d, s_log_wgm)
                 context.s_div_u32(s_macro_col, Sgpr(sgprs.wg_id_y), s_q, Sgpr(num_workgroups_y), label_prefix=lbl("wgm_div_"))
                 context.s_lshl_b32(stmp, s_macro_col, s_log_wgm)
                 context.s_add_i32(Sgpr(sgprs.wg_id_x), s_rem, stmp)
+                context.s_branch(lbl("wgm_remap_end"))
+
+                context.label(lbl("wgm_rem_strip"))
+                context.s_sub_i32(s_q, s_1d, stmp)
+                context.s_sub_i32(s_rem, Sgpr(num_workgroups_x), s_w)
+                context.s_div_u32(Sgpr(sgprs.wg_id_y), s_macro_col, s_q, s_rem, label_prefix=lbl("wgm_rem_div_"))
+                context.s_add_i32(Sgpr(sgprs.wg_id_x), s_w, s_macro_col)
                 context.s_branch(lbl("wgm_remap_end"))
 
                 context.label(lbl("wgm_fallback_2d"))

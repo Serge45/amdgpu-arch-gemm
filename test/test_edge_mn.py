@@ -432,3 +432,30 @@ def test_edge_shift_inplace_race_safety():
     opt.plr = 1
     opt.gw = 1
     _run_edge_vm(35, 37, 19, cfg, opt, np.float32, "fp32", beta=0.5, inplace=True)
+
+
+def test_edge_mn_wgm2_odd_num_wg_x():
+    cfg = GemmSolutionConfig(
+        a_type=DataType.FP16,
+        b_type=DataType.FP16,
+        cd_type=DataType.FP16,
+        scalar_type=DataType.FP32,
+        mfma=(16, 16, 1, 16),
+        wave_group=(1, 1),
+        wave_tiling=(2, 2),
+        depth_k=64,
+        trans_a=True,
+        trans_b=False,
+        vmem_stage=1,
+        single_buffer_lds=True,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=True,
+        dtva_pgr2=True,
+        wgm=2,
+        wgm_xcc=1,
+    )
+    opt = GemmOptimizations(1, scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE, wgm=2, wgm_xcc=1)
+    opt.plr = 1
+    opt.gw = 1
+    _run_edge_vm(70, 64, 64, cfg, opt, np.float16, "fp16", beta=0.25, atol=2e-2, rtol=2e-2)
