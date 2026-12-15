@@ -151,6 +151,7 @@ class FunctionMeta:
   .amdhsa_user_sgpr_kernarg_segment_ptr 1
   .amdhsa_system_sgpr_workgroup_id_x 1
   .amdhsa_system_sgpr_workgroup_id_y 1
+  .amdhsa_system_sgpr_workgroup_id_z 1
   .amdhsa_accum_offset {max((self.vgpr_count+3)//4*4, 4)}
   .amdhsa_group_segment_fixed_size {self.group_segment_fixed_size}
   .amdhsa_next_free_vgpr {self.vgpr_count+self.agpr_count}
@@ -623,6 +624,18 @@ class GpuContext:
     def s_add_i32(self, dst: Sgpr, src0: Sgpr, src1: int | Sgpr):
         self.instructions.append(
             [lambda: f"s_add_i32 {str(dst)}, {str(src0)}, {str(src1)}", dst, src0, src1]
+        )
+
+    @count_gprs
+    def s_add_u32(self, dst: Sgpr, src0: Sgpr, src1: int | Sgpr):
+        self.instructions.append(
+            [lambda: f"s_add_u32 {str(dst)}, {str(src0)}, {str(src1)}", dst, src0, src1]
+        )
+
+    @count_gprs
+    def s_addc_u32(self, dst: Sgpr, src0: Sgpr, src1: int | Sgpr):
+        self.instructions.append(
+            [lambda: f"s_addc_u32 {str(dst)}, {str(src0)}, {str(src1)}", dst, src0, src1]
         )
 
     @count_gprs

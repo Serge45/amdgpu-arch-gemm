@@ -130,6 +130,10 @@ def emit_epilogue_stage(state: "KernelState") -> None:
     config = state.config
     sgprs = state.sgprs
 
+    if state.meta.argument_num_sgpr >= 20:
+        context.s_cmp_gt_u32(Sgpr(sgprs.kern_args + 19), 1)
+        context.s_cbranch_scc1(state.lbl("epilogue_split_k"))
+
     context.s_mov_b32(Sgpr(sgprs.alpha), Sgpr(sgprs.kern_args + 15))
     context.s_mov_b32(Sgpr(sgprs.beta), Sgpr(sgprs.kern_args + 16))
     context.comment("setup srd{c, d}")
@@ -191,6 +195,163 @@ def emit_epilogue_stage(state: "KernelState") -> None:
         lbl=state.lbl,
     )
     _emit_epilogue_edge(state)
+    if state.meta.argument_num_sgpr >= 20:
+        _emit_epilogue_split_k(state)
+
+
+def _emit_epilogue_split_k(state: "KernelState") -> None:
+    """Write raw FP32/INT32 accumulators to wg_id_z workspace slice (no alpha/beta/activation)."""
+    context = state.context
+    config = state.config
+    sgprs = state.sgprs
+    vgprs = state.vgprs
+    agprs = state.agprs
+    lbl = state.lbl
+
+    m_mfma, n_mfma, _, _ = config.mfma
+    v_m = Vgpr(vgprs.t_row)
+    v_n = Vgpr(vgprs.t_col)
+    v_scratch = Vgpr(vgprs.gl_offset_c[0][0])
+    v_off = Vgpr(vgprs.gl_offset_d[0][0])
+
+    context.label(lbl("epilogue_split_k"))
+    context.comment("Split-K workspace store (FP32/INT32 partial sums)")
+    with state.alloc_tmp_sgpr(3) as stmp_tri:
+        s_slice, s_lo, s_hi = stmp_tri.split(1)
+        context.s_mul_i32(s_slice, Sgpr(sgprs.n), Sgpr(sgprs.stride_d_1))
+        context.s_lshl_b32(s_slice, s_slice, 2)
+        context.s_mul_i32(s_lo, Sgpr(sgprs.wg_id_z), s_slice)
+        context.s_mul_hi_u32(s_hi, Sgpr(sgprs.wg_id_z), s_slice)
+        context.s_add_u32(Sgpr(sgprs.srd_d), Sgpr(sgprs.kern_args + 6), s_lo)
+        context.s_addc_u32(Sgpr(sgprs.srd_d + 1), Sgpr(sgprs.kern_args + 7), s_hi)
+        context.s_mov_b32(Sgpr(sgprs.srd_d + 2), s_slice)
+        context.s_mov_b32(Sgpr(sgprs.srd_d + 3), 0x20000)
+
+    def _emit_col_coord(j: int) -> None:
+        if config.vwb > 1:
+            col_step = (j // config.vwb) * config.wave_group[1] * n_mfma * config.vwb + (j % config.vwb)
+        else:
+            col_step = j * config.wave_group[1] * n_mfma
+        context.v_and_b32(v_n, n_mfma - 1, Vgpr(vgprs.wt_id))
+        if config.vwb > 1 and not config.trans_b:
+            context.v_mul_lo_u32(v_n, v_n, config.vwb)
+        context.v_add_u32(v_n, v_n, Vgpr(vgprs.w_col))
+        with state.alloc_tmp_sgpr(1) as stmp:
+            context.s_add_i32(stmp, Sgpr(sgprs.col_idx), col_step)
+            context.v_add_u32(v_n, v_n, stmp)
+
+    def _row_step(i: int) -> int:
+        if config.direct_to_vgpr_a and not config.trans_a:
+            return (i // 2) * config.wave_group[0] * (2 * m_mfma) + (i % 2)
+        if config.direct_to_vgpr_a:
+            return i * m_mfma
+        return i * config.wave_group[0] * m_mfma
+
+    use_vec = m_mfma == 16 and not (config.direct_to_vgpr_a and not config.trans_a)
+    if use_vec:
+        with state.alloc_tmp_sgpr(1) as stmp:
+            context.s_add_i32(stmp, Sgpr(sgprs.row_idx), config.tile_size[0])
+            context.s_cmp_gt_u32(stmp, Sgpr(sgprs.m))
+            context.s_cbranch_scc1(lbl("epilogue_split_k_edge"))
+            context.s_add_i32(stmp, Sgpr(sgprs.col_idx), config.tile_size[1])
+            context.s_cmp_gt_u32(stmp, Sgpr(sgprs.n))
+            context.s_cbranch_scc1(lbl("epilogue_split_k_edge"))
+
+        slots = [vgprs.valu_c[0][0], vgprs.valu_d[0][0], vgprs.valu_acc[0][0]]
+        store_idx = 0
+        for j, col in enumerate(agprs.arpgs):
+            _emit_col_coord(j)
+            for i, acc_base in enumerate(col):
+                context.v_lshrrev_b32(v_m, 4, Vgpr(vgprs.wt_id))
+                context.v_mul_lo_u32(v_m, v_m, 4)
+                if config.direct_to_vgpr_a:
+                    context.v_mul_lo_u32(v_scratch, Vgpr(vgprs.w_row), config.wave_tiling[0])
+                    context.v_add_u32(v_m, v_m, v_scratch)
+                else:
+                    context.v_add_u32(v_m, v_m, Vgpr(vgprs.w_row))
+                with state.alloc_tmp_sgpr(1) as stmp:
+                    context.s_add_i32(stmp, Sgpr(sgprs.row_idx), _row_step(i))
+                    context.v_add_u32(v_m, v_m, stmp)
+
+                context.v_mul_lo_u32(v_off, v_n, Sgpr(sgprs.stride_d_1))
+                context.v_add_u32(v_off, v_off, v_m)
+                context.v_lshlrev_b32(v_off, 2, v_off)
+
+                if store_idx >= len(slots):
+                    context.s_waitcnt(vmcnt=len(slots) - 1)
+                slot_base = slots[store_idx % len(slots)]
+                for r in range(4):
+                    context.v_accvgpr_read_b32(Vgpr(slot_base + r), AccVgpr(acc_base + r))
+                context.buffer_store_dwordx4(
+                    VgprRange(slot_base, 4),
+                    v_off,
+                    SgprRange(sgprs.srd_d, 4),
+                    0,
+                    0,
+                )
+                store_idx += 1
+        context.s_waitcnt(vmcnt=0)
+        context.s_endpgm()
+
+    context.label(lbl("epilogue_split_k_edge"))
+    v_oob = Vgpr(vgprs.valu_c[0][0])
+    context.v_mov_b32(v_oob, 0x7FFFFFFF)
+    num_acc_slots = min(4, agprs.num_reg_per_thread)
+    acc_slots = [vgprs.valu_d[0][0] + k for k in range(num_acc_slots)]
+    store_idx = 0
+    for j, col in enumerate(agprs.arpgs):
+        _emit_col_coord(j)
+        for i, acc_base in enumerate(col):
+            row_step = _row_step(i)
+            for r in range(agprs.num_reg_per_thread):
+                if config.direct_to_vgpr_a and not config.trans_a:
+                    context.v_lshrrev_b32(v_m, 4, Vgpr(vgprs.wt_id))
+                    context.v_mul_lo_u32(v_m, v_m, 8)
+                    if r > 0:
+                        context.v_add_u32(v_m, v_m, r * 2)
+                    context.v_lshlrev_b32(v_scratch, 1, Vgpr(vgprs.w_row))
+                    context.v_add_u32(v_m, v_m, v_scratch)
+                elif m_mfma == 16:
+                    context.v_lshrrev_b32(v_m, 4, Vgpr(vgprs.wt_id))
+                    context.v_mul_lo_u32(v_m, v_m, 4)
+                    if r > 0:
+                        context.v_add_u32(v_m, v_m, r)
+                    if config.direct_to_vgpr_a:
+                        context.v_mul_lo_u32(v_scratch, Vgpr(vgprs.w_row), config.wave_tiling[0])
+                        context.v_add_u32(v_m, v_m, v_scratch)
+                    else:
+                        context.v_add_u32(v_m, v_m, Vgpr(vgprs.w_row))
+                else:
+                    block = r // 4
+                    sub = r % 4
+                    context.v_lshrrev_b32(v_m, 5, Vgpr(vgprs.wt_id))
+                    context.v_mul_lo_u32(v_m, v_m, 4)
+                    const_off = block * 8 + sub
+                    if const_off > 0:
+                        context.v_add_u32(v_m, v_m, const_off)
+                    context.v_add_u32(v_m, v_m, Vgpr(vgprs.w_row))
+
+                with state.alloc_tmp_sgpr(1) as stmp:
+                    context.s_add_i32(stmp, Sgpr(sgprs.row_idx), row_step)
+                    context.v_add_u32(v_m, v_m, stmp)
+
+                context.v_mul_lo_u32(v_off, v_n, Sgpr(sgprs.stride_d_1))
+                context.v_add_u32(v_off, v_off, v_m)
+                context.v_lshlrev_b32(v_off, 2, v_off)
+                context.v_cmp_gt_u32(Sgpr(sgprs.m), v_m)
+                context.v_cndmask_b32(v_off, v_oob, v_off)
+                context.v_cmp_gt_u32(Sgpr(sgprs.n), v_n)
+                context.v_cndmask_b32(v_off, v_oob, v_off)
+
+                if store_idx >= num_acc_slots:
+                    context.s_waitcnt(vmcnt=num_acc_slots - 1)
+                v_acc = Vgpr(acc_slots[store_idx % num_acc_slots])
+                context.v_accvgpr_read_b32(v_acc, AccVgpr(acc_base + r))
+                context.buffer_store_dword(v_acc, v_off, SgprRange(sgprs.srd_d, 4), 0, 0)
+                store_idx += 1
+
+    context.s_waitcnt(vmcnt=0)
+    context.s_endpgm()
 
 
 def _emit_epilogue_edge(state: "KernelState") -> None:

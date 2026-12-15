@@ -387,8 +387,80 @@ std::string selectBestKernel(
     return bestName;
 }
 
-using AsmLaunchArgs = std::tuple<KernelArguments, int, int, int, int, int, int, int, int, int>;
-AsmLaunchArgs makeKernelArguments(const AsmKernelConfig &config, const void *a, const void *b, const void *c, void *d, float alpha, float beta, uint32_t m, uint32_t n, uint32_t k) {
+inline int parseActType(const std::string &act) {
+    if (act == "relu") return 1;
+    if (act == "silu") return 2;
+    if (act == "gelu") return 3;
+    return 0;
+}
+
+__global__ void splitk_reduce_kernel(
+    const void *workspace,
+    const void *c,
+    void *d,
+    uint32_t totalElems,
+    uint32_t splitK,
+    float alpha,
+    float beta,
+    uint32_t cdType,
+    int actType
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= totalElems) return;
+
+    if (cdType == 7) {
+        const int32_t *ws = static_cast<const int32_t *>(workspace);
+        int64_t sum = 0;
+        for (uint32_t s = 0; s < splitK; ++s) {
+            sum += ws[static_cast<size_t>(s) * totalElems + idx];
+        }
+        int64_t res = static_cast<int64_t>(alpha) * sum;
+        if (beta != 0.0f) {
+            res += static_cast<int64_t>(beta) * static_cast<const int32_t *>(c)[idx];
+        }
+        static_cast<int32_t *>(d)[idx] = static_cast<int32_t>(res);
+        return;
+    }
+
+    const float *ws = static_cast<const float *>(workspace);
+    float sum = 0.0f;
+    for (uint32_t s = 0; s < splitK; ++s) {
+        sum += ws[static_cast<size_t>(s) * totalElems + idx];
+    }
+    float res = alpha * sum;
+    if (beta != 0.0f) {
+        float cVal = 0.0f;
+        if (cdType == 1) {
+            cVal = __half2float(static_cast<const __half *>(c)[idx]);
+        } else if (cdType == 2) {
+            uint32_t u = static_cast<uint32_t>(static_cast<const uint16_t *>(c)[idx]) << 16;
+            cVal = __uint_as_float(u);
+        } else {
+            cVal = static_cast<const float *>(c)[idx];
+        }
+        res += beta * cVal;
+    }
+    if (actType == 1) {
+        res = res > 0.0f ? res : 0.0f;
+    } else if (actType == 2) {
+        res = res / (1.0f + expf(-res));
+    } else if (actType == 3) {
+        res = res / (1.0f + expf(-1.702f * res));
+    }
+    if (cdType == 1) {
+        static_cast<__half *>(d)[idx] = __float2half(res);
+    } else if (cdType == 2) {
+        uint32_t u = __float_as_uint(res);
+        uint32_t lsb = (u >> 16) & 1u;
+        u += 0x7fffu + lsb;
+        static_cast<uint16_t *>(d)[idx] = static_cast<uint16_t>(u >> 16);
+    } else {
+        static_cast<float *>(d)[idx] = res;
+    }
+}
+
+using AsmLaunchArgs = std::tuple<KernelArguments, int, int, int, int, int, int, int, int, int, uint32_t>;
+AsmLaunchArgs makeKernelArguments(const AsmKernelConfig &config, const void *a, const void *b, const void *c, void *d, float alpha, float beta, uint32_t m, uint32_t n, uint32_t k, uint32_t splitK = 1) {
     const auto mt0 = std::get<0>(config.mfma) * std::get<0>(config.waveGroup) * std::get<0>(config.waveTiling);
     const auto mt1 = std::get<1>(config.mfma) * std::get<1>(config.waveGroup) * std::get<1>(config.waveTiling);
     const auto numWorkgroups0 = m / mt0 + !!(m % mt0);
@@ -413,11 +485,12 @@ AsmLaunchArgs makeKernelArguments(const AsmKernelConfig &config, const void *a, 
     kArgs.append(beta);
     kArgs.append<int32_t>(numWorkgroups0);
     kArgs.append<int32_t>(numWorkgroups1);
+    kArgs.append<int32_t>(splitK);
     kArgs.applyAlignment();
     const auto ldsUsageBytes = config.ldsUsageBytes;
     const auto numWaves = std::get<0>(config.waveGroup) * std::get<1>(config.waveGroup);
     const auto numWorkitems = numWaves * config.wavefrontSize;
-    return {kArgs, mt0, mt1, config.depthK, numWorkgroups0, numWorkgroups1, ldsUsageBytes, numWaves, numWorkitems, config.wgmXcc};
+    return {kArgs, mt0, mt1, config.depthK, numWorkgroups0, numWorkgroups1, ldsUsageBytes, numWaves, numWorkitems, config.wgmXcc, splitK};
 }
 
 hipError_t launchASMKernel(hipFunction_t func, AsmLaunchArgs &launchArgs) {
@@ -427,6 +500,7 @@ hipError_t launchASMKernel(hipFunction_t func, AsmLaunchArgs &launchArgs) {
     const auto numWorkgroups0 = std::get<4>(launchArgs);
     const auto numWorkgroups1 = std::get<5>(launchArgs);
     const auto wgmXcc = std::get<9>(launchArgs);
+    const auto splitK = std::get<10>(launchArgs);
     auto &kArgs = std::get<0>(launchArgs);
     std::size_t argSize = kArgs.size();
     void *args[] = {
@@ -438,11 +512,11 @@ hipError_t launchASMKernel(hipFunction_t func, AsmLaunchArgs &launchArgs) {
     };
     const auto gridDim0 = (wgmXcc > 1) ? (numWorkgroups0 * numWorkgroups1 * numWorkitems) : (numWorkgroups0 * numWorkitems);
     const auto gridDim1 = (wgmXcc > 1) ? 1 : numWorkgroups1;
-    return hipExtModuleLaunchKernel(func, gridDim0, gridDim1, 1, numWorkitems, 1, 1, 0, nullptr, nullptr, args);
+    return hipExtModuleLaunchKernel(func, gridDim0, gridDim1, splitK, numWorkitems, 1, 1, 0, nullptr, nullptr, args);
 }
 
-hipError_t launchASMKernel(hipFunction_t func, AsmKernelConfig &config, const void *a, const void *b, const void *c, void *d, float alpha, float beta, uint32_t m, uint32_t n, uint32_t k) {
-    auto launchArgs = makeKernelArguments(config, a, b, c, d, alpha, beta, m, n, k);
+hipError_t launchASMKernel(hipFunction_t func, AsmKernelConfig &config, const void *a, const void *b, const void *c, void *d, float alpha, float beta, uint32_t m, uint32_t n, uint32_t k, uint32_t splitK = 1) {
+    auto launchArgs = makeKernelArguments(config, a, b, c, d, alpha, beta, m, n, k, splitK);
     return launchASMKernel(func, launchArgs);
 }
 
@@ -454,12 +528,15 @@ int main(int argc, char **argv) {
 
     bool initConst = false;
     float alpha{1.f};
+    uint32_t splitK = 1;
     for (int i = 10; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--init-const") {
             initConst = true;
         } else if (arg == "--alpha" && i + 1 < argc) {
             alpha = static_cast<float>(std::atof(argv[++i]));
+        } else if (arg == "--split-k" && i + 1 < argc) {
+            splitK = std::max<uint32_t>(1, static_cast<uint32_t>(std::atoi(argv[++i])));
         }
     }
 
@@ -501,10 +578,10 @@ int main(int argc, char **argv) {
     randomize(begin(cpuA), end(cpuA));
     randomize(begin(cpuB), end(cpuB));
     randomize(begin(cpuC), end(cpuC));
-    float beta = (argc > 10 && std::string(argv[10]) != "--init-const" && std::string(argv[10]) != "--alpha")
+    float beta = (argc > 10 && std::string(argv[10]) != "--init-const" && std::string(argv[10]) != "--alpha" && std::string(argv[10]) != "--split-k")
                      ? static_cast<float>(std::atof(argv[10]))
                      : 0.0f;
-    std::cout << "[INFO] Running with alpha=" << alpha << ", beta=" << beta << '\n';
+    std::cout << "[INFO] Running with alpha=" << alpha << ", beta=" << beta << ", splitK=" << splitK << '\n';
     const uint32_t numRuns = std::atoi(argv[7]);
     const uint32_t numWarmupRuns = std::atoi(argv[6]);
     const bool validation = (std::atoi(argv[8]) != 0);
@@ -815,6 +892,16 @@ int main(int argc, char **argv) {
     }
 
     size_t numMismatches{};
+    void *gpuWorkspace = nullptr;
+    if (splitK > 1) {
+        err = hipMalloc(&gpuWorkspace, static_cast<size_t>(splitK) * m * n * sizeof(float));
+        if (err != hipSuccess) {
+            std::cerr << "Failed to allocate Split-K workspace\n";
+            return -1;
+        }
+    }
+    const uint32_t totalElems = m * n;
+    const uint32_t reduceBlocks = (totalElems + 255) / 256;
 
     if (targetKernel == "--all") {
         std::string bestKernel;
@@ -848,15 +935,25 @@ int main(int argc, char **argv) {
                 uploadMatrix(gpuB, cfg.bType, n * k, false);
                 if (beta != 0.0f) uploadC(cfg.cdType);
             }
-            auto asmKernArgs = makeKernelArguments(cfg, gpuA, gpuB, gpuC, gpuD, alpha, beta, m, n, k);
+            const uint32_t kTiles = (k + cfg.depthK - 1) / cfg.depthK;
+            const uint32_t effSplitK = std::max<uint32_t>(1, std::min<uint32_t>(splitK, kTiles));
+            void *pass1Out = (effSplitK > 1) ? gpuWorkspace : gpuD;
+            auto asmKernArgs = makeKernelArguments(cfg, gpuA, gpuB, gpuC, pass1Out, alpha, beta, m, n, k, effSplitK);
+            int actType = parseActType(cfg.activation);
             for (uint32_t i = 0; i < numWarmupRuns; ++i) {
                 (void)launchASMKernel(func, asmKernArgs);
+                if (effSplitK > 1) {
+                    hipLaunchKernelGGL(splitk_reduce_kernel, dim3(reduceBlocks), dim3(256), 0, nullptr, gpuWorkspace, gpuC, gpuD, totalElems, effSplitK, alpha, beta, cfg.cdType, actType);
+                }
             }
             err = hipDeviceSynchronize();
 
             err = hipEventRecord(start);
             for (uint32_t i = 0; i < numRuns; ++i) {
                 (void)launchASMKernel(func, asmKernArgs);
+                if (effSplitK > 1) {
+                    hipLaunchKernelGGL(splitk_reduce_kernel, dim3(reduceBlocks), dim3(256), 0, nullptr, gpuWorkspace, gpuC, gpuD, totalElems, effSplitK, alpha, beta, cfg.cdType, actType);
+                }
             }
             err = hipEventRecord(stop);
             err = hipDeviceSynchronize();
@@ -941,14 +1038,24 @@ int main(int argc, char **argv) {
             uploadMatrix(gpuB, gemmConfig.bType, n * k, false);
             if (beta != 0.0f) uploadC(gemmConfig.cdType);
         }
-        auto asmKernArgs = makeKernelArguments(gemmConfig, gpuA, gpuB, gpuC, gpuD, alpha, beta, m, n, k);
+        const uint32_t kTiles = (k + gemmConfig.depthK - 1) / gemmConfig.depthK;
+        const uint32_t effSplitK = std::max<uint32_t>(1, std::min<uint32_t>(splitK, kTiles));
+        void *pass1Out = (effSplitK > 1) ? gpuWorkspace : gpuD;
+        auto asmKernArgs = makeKernelArguments(gemmConfig, gpuA, gpuB, gpuC, pass1Out, alpha, beta, m, n, k, effSplitK);
+        int actType = parseActType(gemmConfig.activation);
         for (uint32_t i = 0; i < numWarmupRuns; ++i) {
             (void)launchASMKernel(func, asmKernArgs);
+            if (effSplitK > 1) {
+                hipLaunchKernelGGL(splitk_reduce_kernel, dim3(reduceBlocks), dim3(256), 0, nullptr, gpuWorkspace, gpuC, gpuD, totalElems, effSplitK, alpha, beta, gemmConfig.cdType, actType);
+            }
         }
         err = hipDeviceSynchronize();
         err = hipEventRecord(start);
         for (uint32_t i = 0; i < numRuns; ++i) {
             (void)launchASMKernel(func, asmKernArgs);
+            if (effSplitK > 1) {
+                hipLaunchKernelGGL(splitk_reduce_kernel, dim3(reduceBlocks), dim3(256), 0, nullptr, gpuWorkspace, gpuC, gpuD, totalElems, effSplitK, alpha, beta, gemmConfig.cdType, actType);
+            }
         }
         err = hipEventRecord(stop);
         err = hipDeviceSynchronize();
@@ -993,5 +1100,8 @@ int main(int argc, char **argv) {
     err = hipFree(gpuB);
     err = hipFree(gpuC);
     err = hipFree(gpuD);
+    if (gpuWorkspace) {
+        err = hipFree(gpuWorkspace);
+    }
     return numMismatches ? -1 : 0;
 }

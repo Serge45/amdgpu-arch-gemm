@@ -58,6 +58,7 @@ class SgprAlloc:
     gl_offset_b_base: int
     s_perm_lo: int
     s_perm_hi: int
+    wg_id_z: int
     end: int
 
 
@@ -163,7 +164,8 @@ def sgpr_alloc(meta: FunctionMeta) -> SgprAlloc:
         gl_offset_b_base=end_arg + 3,
         s_perm_lo=end_arg + 4,
         s_perm_hi=end_arg + 5,
-        end=end_arg + 6,
+        wg_id_z=end_arg + 6,
+        end=end_arg + 7,
     )
 
 
@@ -390,6 +392,7 @@ def emit_prologue(state: KernelState, gemm_config: GemmSolutionConfig) -> None:
     lbl = state.lbl
 
     context.sgpr_counter = max(context.sgpr_counter, sgprs.end)
+    context.s_mov_b32(Sgpr(sgprs.wg_id_z), Sgpr(4))
     num_sgpr_kernarg = meta.argument_num_sgpr
     kern_arg_sgpr_offset = 0
     context.label(lbl("load_args"))
@@ -642,6 +645,55 @@ def emit_prologue(state: KernelState, gemm_config: GemmSolutionConfig) -> None:
         context.s_mov_b32(Sgpr(sgprs.gl_offset_a_base), Sgpr(sgprs.gl_offset_a))
         context.s_mov_b32(Sgpr(sgprs.gl_offset_b_base), Sgpr(sgprs.gl_offset_b))
     context.s_mov_b32(Sgpr(sgprs.k_idx), 0)
+
+    if meta.argument_num_sgpr >= 20:
+        context.comment("Split-K [k_start, k_end) slicing when splitK > 1")
+        context.s_cmp_gt_u32(Sgpr(sgprs.kern_args + 19), 1)
+        context.s_cbranch_scc0(lbl("split_k_skip"))
+        with alloc_tmp_sgpr(4) as stmp_quad:
+            s_ntiles, s_q, s_rem, stmp = stmp_quad.split(1)
+            log2_dk = int(math.log2(config.depth_k))
+            context.s_add_i32(s_ntiles, Sgpr(sgprs.k), config.depth_k - 1)
+            context.s_lshr_b32(s_ntiles, s_ntiles, log2_dk)
+            context.s_div_u32(
+                s_q,
+                s_rem,
+                s_ntiles,
+                Sgpr(sgprs.kern_args + 19),
+                label_prefix=lbl("splitk_div_"),
+            )
+            context.s_mul_i32(s_ntiles, Sgpr(sgprs.wg_id_z), s_q)
+            context.s_cmp_lt_u32(Sgpr(sgprs.wg_id_z), s_rem)
+            context.s_cselect_b32(stmp, Sgpr(sgprs.wg_id_z), s_rem)
+            context.s_add_i32(s_ntiles, s_ntiles, stmp)
+            context.s_lshl_b32(Sgpr(sgprs.k_idx), s_ntiles, log2_dk)
+
+            context.s_cmp_lt_u32(Sgpr(sgprs.wg_id_z), s_rem)
+            context.s_cselect_b32(stmp, 1, 0)
+            context.s_add_i32(s_q, s_q, stmp)
+            context.s_add_i32(s_ntiles, s_ntiles, s_q)
+            context.s_lshl_b32(s_ntiles, s_ntiles, log2_dk)
+            context.s_cmp_lt_u32(s_ntiles, Sgpr(sgprs.k))
+            context.s_cselect_b32(Sgpr(sgprs.k), s_ntiles, Sgpr(sgprs.k))
+
+            if config.trans_a:
+                context.s_lshl_b32(stmp, Sgpr(sgprs.k_idx), bpe_log_a)
+            else:
+                context.s_mul_i32(stmp, Sgpr(sgprs.k_idx), Sgpr(sgprs.stride_a_1))
+                context.s_lshl_b32(stmp, stmp, bpe_log_a)
+            context.s_add_i32(Sgpr(sgprs.gl_offset_a), Sgpr(sgprs.gl_offset_a), stmp)
+
+            if not config.trans_b:
+                context.s_lshl_b32(stmp, Sgpr(sgprs.k_idx), bpe_log_b)
+            else:
+                context.s_mul_i32(stmp, Sgpr(sgprs.k_idx), Sgpr(sgprs.stride_b_1))
+                context.s_lshl_b32(stmp, stmp, bpe_log_b)
+            context.s_add_i32(Sgpr(sgprs.gl_offset_b), Sgpr(sgprs.gl_offset_b), stmp)
+
+            if opt.map_k_idx:
+                context.s_mov_b32(Sgpr(sgprs.gl_offset_a_base), Sgpr(sgprs.gl_offset_a))
+                context.s_mov_b32(Sgpr(sgprs.gl_offset_b_base), Sgpr(sgprs.gl_offset_b))
+        context.label(lbl("split_k_skip"))
 
     for col in agprs.arpgs:
         for row in col:

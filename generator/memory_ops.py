@@ -78,7 +78,11 @@ class MemoryOps(GlobalLoadMixin, LdsOpsMixin):
 
     def _emit_prefetch(self) -> None:
         context, config, opt = self.context, self.config, self.opt
-        context.s_cmp_lt_u32(Sgpr(self.sgprs.k), min_pipelined_k(config))
+        context.s_cmp_le_u32(Sgpr(self.sgprs.k), Sgpr(self.sgprs.k_idx))
+        context.s_cbranch_scc1(self.lbl("small_k_entry"))
+        with self.alloc_tmp_sgpr(1) as stmp:
+            context.s_sub_i32(stmp, Sgpr(self.sgprs.k), Sgpr(self.sgprs.k_idx))
+            context.s_cmp_lt_u32(stmp, min_pipelined_k(config))
         context.s_cbranch_scc1(self.lbl("small_k_entry"))
         if not config.trans_a or config.trans_b:
             with self.alloc_tmp_sgpr(1) as stmp:

@@ -333,6 +333,7 @@ class GemmKernel:
             FunctionArgument("by_value", "beta", None, 4),
             FunctionArgument("by_value", "numWorkgroupX", None, 4),
             FunctionArgument("by_value", "numWorkgroupY", None, 4),
+            FunctionArgument("by_value", "splitK", None, 4),
         ]
 
     @property
