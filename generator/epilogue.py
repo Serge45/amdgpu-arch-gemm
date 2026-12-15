@@ -130,6 +130,10 @@ def emit_epilogue_stage(state: "KernelState") -> None:
     config = state.config
     sgprs = state.sgprs
 
+    # Drain any speculative in-flight VMEM loads from mainloop/prefetch before
+    # epilogue (DP / Split-K / Stream-K) reuses gl_data VGPRs as staging slots.
+    context.s_waitcnt(vmcnt=0)
+
     has_sk = state.meta.argument_num_sgpr >= 26
     if has_sk:
         context.s_cmp_gt_u32(Sgpr(sgprs.kern_args + 25), 0)
