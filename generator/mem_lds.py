@@ -186,6 +186,16 @@ class LdsOpsMixin:
                 else i * config.wave_group[0] * config.mfma[0] * datatype_size(config.a_type)
             )
             total_offset = offset + static_offset
+            blk_a = getattr(config, "lds_block_size_per_pad_a", 0)
+            pad_bytes_a = config.lds_pad_bytes[0]
+            if blk_a > 0 and pad_bytes_a > 0:
+                swap_bytes = config.lds_swap_offset_bytes if not config.single_buffer_lds else 0
+                if swap_bytes > 0:
+                    buf_base = (total_offset // swap_bytes) * swap_bytes
+                    within_buf = total_offset % swap_bytes
+                    total_offset = buf_base + within_buf + (within_buf // blk_a) * pad_bytes_a
+                else:
+                    total_offset += (total_offset // blk_a) * pad_bytes_a
             if config.ds_read_b128:
                 dst = VgprRange(row, 4)
                 return lambda: context.ds_read_b128(dst, Vgpr(vgprs.lr_addr_a[0][0]), total_offset)
@@ -454,6 +464,15 @@ class LdsOpsMixin:
                         context.v_add_u32(Vgpr(row), Vgpr(row), stmp)
                     context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_row))
                     context.v_mul_lo_u32(Vgpr(row), Vgpr(row), datatype_size(config.a_type))
+                    blk_a = getattr(config, "lds_block_size_per_pad_a", 0)
+                    pad_bytes_a = config.lds_pad_bytes[0]
+                    if blk_a > 0 and pad_bytes_a > 0:
+                        shift_div = int(math.log2(blk_a))
+                        shift_mul = int(math.log2(pad_bytes_a))
+                        with self.alloc_tmp_vgpr(1) as vtmp:
+                            context.v_lshrrev_b32(vtmp, shift_div, Vgpr(row))
+                            context.v_lshlrev_b32(vtmp, shift_mul, vtmp)
+                            context.v_add_u32(Vgpr(row), Vgpr(row), vtmp)
 
         context.comment("lw_b")
         context.v_and_b32(Vgpr(vgprs.t_row), Vgpr(vgprs.t_id), self.dim0_b // self.gl_num_elements_b - 1)
@@ -498,6 +517,14 @@ class LdsOpsMixin:
                         context.v_add_u32(Vgpr(row), Vgpr(row), stmp)
                     context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_row))
                     context.v_mul_lo_u32(Vgpr(row), Vgpr(row), datatype_size(config.b_type))
+                    if config.lds_block_size_per_pad_b > 0 and config.lds_pad_b > 0:
+                        shift_div = int(math.log2(config.lds_block_size_per_pad_b))
+                        pad_bytes = config.lds_pad_bytes[1]
+                        shift_mul = int(math.log2(pad_bytes))
+                        with self.alloc_tmp_vgpr(1) as vtmp:
+                            context.v_lshrrev_b32(vtmp, shift_div, Vgpr(row))
+                            context.v_lshlrev_b32(vtmp, shift_mul, vtmp)
+                            context.v_add_u32(Vgpr(row), Vgpr(row), vtmp)
 
         if opt.map_k_idx:
             self.set_next_gl_soffsets_from_k_idx(0)
@@ -538,6 +565,15 @@ class LdsOpsMixin:
                         context.v_mul_lo_u32(Vgpr(row), Vgpr(vgprs.t_row), stmp)
                         context.v_add_u32(Vgpr(row), Vgpr(row), Vgpr(vgprs.t_col))
                     context.v_mul_lo_u32(Vgpr(row), Vgpr(row), datatype_size(config.a_type))
+                    blk_a = getattr(config, "lds_block_size_per_pad_a", 0)
+                    pad_bytes_a = config.lds_pad_bytes[0]
+                    if blk_a > 0 and pad_bytes_a > 0:
+                        shift_div = int(math.log2(blk_a))
+                        shift_mul = int(math.log2(pad_bytes_a))
+                        with self.alloc_tmp_vgpr(1) as vtmp:
+                            context.v_lshrrev_b32(vtmp, shift_div, Vgpr(row))
+                            context.v_lshlrev_b32(vtmp, shift_mul, vtmp)
+                            context.v_add_u32(Vgpr(row), Vgpr(row), vtmp)
             else:
                 for j, col in enumerate(vgprs.lr_addr_a):
                     for i, row in enumerate(col):

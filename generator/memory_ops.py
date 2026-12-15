@@ -49,9 +49,17 @@ class MemoryOps(GlobalLoadMixin, LdsOpsMixin):
         self.num_gl_insts = 0
 
         self.stride_lds_elem_a = (
-            config.depth_k + config.lds_pad_bytes[0] // datatype_size(config.a_type)
+            (
+                config.depth_k
+                if getattr(config, "lds_block_size_per_pad_a", 0) > 0
+                else (config.depth_k + config.lds_pad_bytes[0] // datatype_size(config.a_type))
+            )
             if config.trans_a
-            else config.tile_size[0] + config.lds_pad_bytes[0] // datatype_size(config.a_type)
+            else (
+                config.tile_size[0]
+                if getattr(config, "lds_block_size_per_pad_a", 0) > 0
+                else (config.tile_size[0] + config.lds_pad_bytes[0] // datatype_size(config.a_type))
+            )
         )
         self.stride_lds_elem_b = self.stride_lds_elem_b_lw
 

@@ -170,6 +170,7 @@ class GemmKernel:
         stagger_u: Optional[int] = None,
         lds_pad_a: Optional[int] = None,
         lds_pad_b: Optional[int] = None,
+        lds_block_size_per_pad_a: Optional[int] = None,
         lds_block_size_per_pad_b: Optional[int] = None,
         split_lds_write_b32: bool = False,
         split_lds_write_b64: bool = False,
@@ -191,6 +192,7 @@ class GemmKernel:
         self.stagger_u = stagger_u
         self.lds_pad_a = lds_pad_a
         self.lds_pad_b = lds_pad_b
+        self.lds_block_size_per_pad_a = lds_block_size_per_pad_a
         self.lds_block_size_per_pad_b = lds_block_size_per_pad_b
         self.split_lds_write_b32 = split_lds_write_b32
         self.split_lds_write_b64 = split_lds_write_b64
@@ -294,6 +296,7 @@ class GemmKernel:
             stagger_u=self.stagger_u or 0,
             lds_pad_a=getattr(self, "lds_pad_a", None),
             lds_pad_b=getattr(self, "lds_pad_b", None),
+            lds_block_size_per_pad_a=getattr(self, "lds_block_size_per_pad_a", 0) or 0,
             lds_block_size_per_pad_b=getattr(self, "lds_block_size_per_pad_b", 0) or 0,
             split_lds_write_b32=bool(getattr(self, "split_lds_write_b32", False)),
             split_lds_write_b64=bool(getattr(self, "split_lds_write_b64", False)),

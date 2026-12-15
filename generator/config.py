@@ -87,6 +87,7 @@ class GemmSolutionConfig:
         single_lds_base: bool = False,
         lds_pad_a: Optional[int] = None,
         lds_pad_b: Optional[int] = None,
+        lds_block_size_per_pad_a: int = 0,
         lds_block_size_per_pad_b: int = 0,
         direct_to_vgpr_a: bool = False,
         stagger_u: int = 0,
@@ -127,6 +128,7 @@ class GemmSolutionConfig:
         self.vector_ds_read = True if ds_read_b128 else vector_ds_read
         self.user_lds_pad_a = lds_pad_a
         self.user_lds_pad_b = lds_pad_b
+        self.lds_block_size_per_pad_a = lds_block_size_per_pad_a
         self.lds_block_size_per_pad_b = lds_block_size_per_pad_b
         self.direct_to_vgpr_a = direct_to_vgpr_a
         self.wavefront_size = 64
@@ -214,17 +216,35 @@ class GemmSolutionConfig:
             self.num_elements_per_ds_read[1] * datatype_size(self.b_type),
         )
 
+    def _size_a_bytes(self) -> int:
+        dim0_a = self.depth_k if self.trans_a else self.tile_size[0]
+        dim1_a = self.tile_size[0] if self.trans_a else self.depth_k
+        bpe_a = datatype_size(self.a_type)
+        blk_a = getattr(self, "lds_block_size_per_pad_a", 0)
+        pad_bytes_a = self.lds_pad_bytes[0]
+        if blk_a > 0 and pad_bytes_a > 0:
+            unpadded_size = dim0_a * dim1_a * bpe_a
+            return unpadded_size + (unpadded_size // blk_a) * pad_bytes_a
+        stride_elem_a = dim0_a + pad_bytes_a // bpe_a
+        return stride_elem_a * dim1_a * bpe_a
+
+    def _size_b_bytes(self) -> int:
+        dim0_b = self.tile_size[1] if self.trans_b else self.depth_k
+        dim1_b = self.depth_k if self.trans_b else self.tile_size[1]
+        bpe_b = datatype_size(self.b_type)
+        blk_b = getattr(self, "lds_block_size_per_pad_b", 0)
+        pad_bytes_b = self.lds_pad_bytes[1]
+        if blk_b > 0 and pad_bytes_b > 0:
+            unpadded_size = dim0_b * dim1_b * bpe_b
+            return unpadded_size + (unpadded_size // blk_b) * pad_bytes_b
+        stride_elem_b = dim0_b + pad_bytes_b // bpe_b
+        return stride_elem_b * dim1_b * bpe_b
+
     @property
     def lds_offset_bytes(self) -> Tuple[int, int]:
         if getattr(self, "direct_to_vgpr_a", False):
             return 0, 0
-        stride_elem_a = (
-            self.depth_k + self.lds_pad_bytes[0] // datatype_size(self.a_type)
-            if self.trans_a
-            else self.tile_size[0] + self.lds_pad_bytes[0] // datatype_size(self.a_type)
-        )
-        dim1_a = self.tile_size[0] if self.trans_a else self.depth_k
-        return 0, stride_elem_a * dim1_a * datatype_size(self.a_type)
+        return 0, self._size_a_bytes()
 
     @property
     def lds_pad_b(self) -> int:
@@ -233,35 +253,8 @@ class GemmSolutionConfig:
     @property
     def lds_swap_offset_bytes(self) -> int:
         if getattr(self, "direct_to_vgpr_a", False):
-            if getattr(self, "lds_block_size_per_pad_b", 0) > 0 and self.lds_pad_b > 0:
-                unpadded_size = (self.tile_size[1] if self.trans_b else self.depth_k) * (self.depth_k if self.trans_b else self.tile_size[1]) * datatype_size(self.b_type)
-                pad_bytes = self.lds_pad_b * datatype_size(self.b_type)
-                return unpadded_size + (unpadded_size // self.lds_block_size_per_pad_b) * pad_bytes
-            stride_elem_b = (
-                self.tile_size[1] + self.lds_pad_bytes[1] // datatype_size(self.b_type)
-                if self.trans_b
-                else self.depth_k + self.lds_pad_bytes[1] // datatype_size(self.b_type)
-            )
-            dim1_b = self.depth_k if self.trans_b else self.tile_size[1]
-            return stride_elem_b * dim1_b * datatype_size(self.b_type)
-
-        stride_elem_a = (
-            self.depth_k + self.lds_pad_bytes[0] // datatype_size(self.a_type)
-            if self.trans_a
-            else self.tile_size[0] + self.lds_pad_bytes[0] // datatype_size(self.a_type)
-        )
-        dim1_a = self.tile_size[0] if self.trans_a else self.depth_k
-        size_a = stride_elem_a * dim1_a * datatype_size(self.a_type)
-
-        stride_elem_b = (
-            self.tile_size[1] + self.lds_pad_bytes[1] // datatype_size(self.b_type)
-            if self.trans_b
-            else self.depth_k + self.lds_pad_bytes[1] // datatype_size(self.b_type)
-        )
-        dim1_b = self.depth_k if self.trans_b else self.tile_size[1]
-        size_b = stride_elem_b * dim1_b * datatype_size(self.b_type)
-
-        return size_a + size_b
+            return self._size_b_bytes()
+        return self._size_a_bytes() + self._size_b_bytes()
 
     @property
     def lds_partitions(self) -> int:
@@ -439,6 +432,7 @@ class GemmSolutionConfig:
             "split_lds_read_b64": getattr(self, "split_lds_read_b64", False),
             "vwb": getattr(self, "vwb", 1),
             "stagger_u": getattr(self, "stagger_u", 0),
+            "lds_block_size_per_pad_a": getattr(self, "lds_block_size_per_pad_a", 0),
             "lds_block_size_per_pad_b": getattr(self, "lds_block_size_per_pad_b", 0),
             "wavefront_size": self.wavefront_size,
             "lds_usage_bytes": self.lds_usage_bytes,
@@ -468,6 +462,7 @@ class GemmSolutionConfig:
         self.vector_ds_read = d.get("vector_ds_read", False) or self.ds_read_b128
         self.single_lds_base = self.single_lds_base or self.ds_read_b128
         self.direct_to_vgpr_a = d.get("direct_to_vgpr_a", False)
+        self.lds_block_size_per_pad_a = d.get("lds_block_size_per_pad_a", 0)
         self.lds_block_size_per_pad_b = d.get("lds_block_size_per_pad_b", 0)
         self.dtva_pgr2 = d.get("dtva_pgr2", False)
         self.activation = d.get("activation", "none").lower()
