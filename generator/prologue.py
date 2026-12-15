@@ -59,6 +59,14 @@ class SgprAlloc:
     s_perm_lo: int
     s_perm_hi: int
     wg_id_z: int
+    sk_pid: int
+    sk_iter: int
+    sk_iter_end: int
+    sk_k_tiles: int
+    sk_k_tile_start: int
+    sk_k_tile_end: int
+    sk_dp_idx: int
+    sk_total_tiles: int
     end: int
 
 
@@ -165,7 +173,15 @@ def sgpr_alloc(meta: FunctionMeta) -> SgprAlloc:
         s_perm_lo=end_arg + 4,
         s_perm_hi=end_arg + 5,
         wg_id_z=end_arg + 6,
-        end=end_arg + 7,
+        sk_pid=end_arg + 7,
+        sk_iter=end_arg + 8,
+        sk_iter_end=end_arg + 9,
+        sk_k_tiles=end_arg + 10,
+        sk_k_tile_start=end_arg + 11,
+        sk_k_tile_end=end_arg + 12,
+        sk_dp_idx=end_arg + 13,
+        sk_total_tiles=end_arg + 14,
+        end=end_arg + 15,
     )
 
 
@@ -424,6 +440,91 @@ def emit_prologue(state: KernelState, gemm_config: GemmSolutionConfig) -> None:
             num_sgpr_kernarg -= 1
     context.s_waitcnt(lgkmcnt=0)
 
+    has_sk = meta.argument_num_sgpr >= 26
+    if has_sk:
+        context.s_mov_b32(Sgpr(sgprs.sk_pid), Sgpr(sgprs.wg_id_x))
+        context.s_cmp_gt_u32(Sgpr(sgprs.kern_args + 25), 0)
+        context.s_cbranch_scc0(lbl("sk_normal_entry"))
+
+        context.comment("Stream-K persistent initialization")
+        log2_dk = int(math.log2(config.depth_k))
+        context.s_add_i32(Sgpr(sgprs.sk_k_tiles), Sgpr(sgprs.kern_args + 10), config.depth_k - 1)
+        context.s_lshr_b32(Sgpr(sgprs.sk_k_tiles), Sgpr(sgprs.sk_k_tiles), log2_dk)
+        context.s_mul_i32(
+            Sgpr(sgprs.sk_total_tiles),
+            Sgpr(sgprs.kern_args + 17),
+            Sgpr(sgprs.kern_args + 18),
+        )
+        with alloc_tmp_sgpr(4) as stmp_quad:
+            s_total_iters, s_q, s_rem, stmp = stmp_quad.split(1)
+            context.s_mul_i32(s_total_iters, Sgpr(sgprs.kern_args + 24), Sgpr(sgprs.sk_k_tiles))
+            context.s_div_u32(
+                s_q,
+                s_rem,
+                s_total_iters,
+                Sgpr(sgprs.kern_args + 25),
+                label_prefix=lbl("sk_init_div_"),
+            )
+            context.s_mul_i32(Sgpr(sgprs.sk_iter), Sgpr(sgprs.sk_pid), s_q)
+            context.s_cmp_lt_u32(Sgpr(sgprs.sk_pid), s_rem)
+            context.s_cselect_b32(stmp, Sgpr(sgprs.sk_pid), s_rem)
+            context.s_add_i32(Sgpr(sgprs.sk_iter), Sgpr(sgprs.sk_iter), stmp)
+
+            context.s_cmp_lt_u32(Sgpr(sgprs.sk_pid), s_rem)
+            context.s_cselect_b32(stmp, 1, 0)
+            context.s_add_i32(s_q, s_q, stmp)
+            context.s_add_i32(Sgpr(sgprs.sk_iter_end), Sgpr(sgprs.sk_iter), s_q)
+            context.s_add_i32(Sgpr(sgprs.sk_dp_idx), Sgpr(sgprs.kern_args + 24), Sgpr(sgprs.sk_pid))
+
+        context.label(lbl("sk_tile_fetch"))
+        context.s_cmp_lt_u32(Sgpr(sgprs.sk_iter), Sgpr(sgprs.sk_iter_end))
+        context.s_cbranch_scc0(lbl("sk_dp_fetch"))
+        with alloc_tmp_sgpr(4) as stmp_quad:
+            s_tile, s_rem_this, s_avail, stmp = stmp_quad.split(1)
+            context.s_div_u32(
+                s_tile,
+                Sgpr(sgprs.sk_k_tile_start),
+                Sgpr(sgprs.sk_iter),
+                Sgpr(sgprs.sk_k_tiles),
+                label_prefix=lbl("sk_iter_div_"),
+            )
+            context.s_sub_i32(s_rem_this, Sgpr(sgprs.sk_iter_end), Sgpr(sgprs.sk_iter))
+            context.s_sub_i32(s_avail, Sgpr(sgprs.sk_k_tiles), Sgpr(sgprs.sk_k_tile_start))
+            context.s_cmp_lt_u32(s_avail, s_rem_this)
+            context.s_cselect_b32(stmp, s_avail, s_rem_this)
+            context.s_add_i32(Sgpr(sgprs.sk_k_tile_end), Sgpr(sgprs.sk_k_tile_start), stmp)
+            context.s_add_i32(Sgpr(sgprs.sk_iter), Sgpr(sgprs.sk_iter), stmp)
+            context.s_div_u32(
+                Sgpr(sgprs.wg_id_y),
+                Sgpr(sgprs.wg_id_x),
+                s_tile,
+                Sgpr(sgprs.kern_args + 17),
+                label_prefix=lbl("sk_tile_div_"),
+            )
+        context.s_branch(lbl("sk_tile_dispatch"))
+
+        context.label(lbl("sk_dp_fetch"))
+        context.s_cmp_lt_u32(Sgpr(sgprs.sk_dp_idx), Sgpr(sgprs.sk_total_tiles))
+        context.s_cbranch_scc0(lbl("sk_all_done"))
+        with alloc_tmp_sgpr(1) as s_tile:
+            context.s_mov_b32(s_tile, Sgpr(sgprs.sk_dp_idx))
+            context.s_add_i32(Sgpr(sgprs.sk_dp_idx), Sgpr(sgprs.sk_dp_idx), Sgpr(sgprs.kern_args + 25))
+            context.s_mov_b32(Sgpr(sgprs.sk_k_tile_start), 0)
+            context.s_mov_b32(Sgpr(sgprs.sk_k_tile_end), Sgpr(sgprs.sk_k_tiles))
+            context.s_div_u32(
+                Sgpr(sgprs.wg_id_y),
+                Sgpr(sgprs.wg_id_x),
+                s_tile,
+                Sgpr(sgprs.kern_args + 17),
+                label_prefix=lbl("sk_dp_div_"),
+            )
+        context.s_branch(lbl("sk_tile_dispatch"))
+
+        context.label(lbl("sk_all_done"))
+        context.s_endpgm()
+
+        context.label(lbl("sk_normal_entry"))
+
     wgm_xcc = getattr(opt, "wgm_xcc", config.wgm_xcc)
     target_wgm = opt.wgm if opt.wgm > 1 else (wgm_xcc if wgm_xcc > 1 else 1)
     if target_wgm > 1 or wgm_xcc > 1:
@@ -503,6 +604,8 @@ def emit_prologue(state: KernelState, gemm_config: GemmSolutionConfig) -> None:
                 context.s_div_u32(Sgpr(sgprs.wg_id_y), Sgpr(sgprs.wg_id_x), s_1d, Sgpr(num_workgroups_x), label_prefix=lbl("wgm_fallback_div_"))
         context.label(lbl("wgm_remap_end"))
 
+    if has_sk:
+        context.label(lbl("sk_tile_dispatch"))
     context.comment("Setup Srd{A, B}")
     context.s_mov_b32(Sgpr(sgprs.srd_a + 3), 0x20000)
     context.s_mov_b32(Sgpr(sgprs.srd_b + 3), 0x20000)
@@ -645,6 +748,36 @@ def emit_prologue(state: KernelState, gemm_config: GemmSolutionConfig) -> None:
         context.s_mov_b32(Sgpr(sgprs.gl_offset_a_base), Sgpr(sgprs.gl_offset_a))
         context.s_mov_b32(Sgpr(sgprs.gl_offset_b_base), Sgpr(sgprs.gl_offset_b))
     context.s_mov_b32(Sgpr(sgprs.k_idx), 0)
+
+    if has_sk:
+        context.s_cmp_gt_u32(Sgpr(sgprs.kern_args + 25), 0)
+        context.s_cbranch_scc0(lbl("sk_slicing_skip"))
+        log2_dk = int(math.log2(config.depth_k))
+        context.s_lshl_b32(Sgpr(sgprs.k_idx), Sgpr(sgprs.sk_k_tile_start), log2_dk)
+        with alloc_tmp_sgpr(1) as stmp:
+            context.s_lshl_b32(stmp, Sgpr(sgprs.sk_k_tile_end), log2_dk)
+            context.s_cmp_lt_u32(stmp, Sgpr(sgprs.k))
+            context.s_cselect_b32(Sgpr(sgprs.k), stmp, Sgpr(sgprs.k))
+
+            if config.trans_a:
+                context.s_lshl_b32(stmp, Sgpr(sgprs.k_idx), bpe_log_a)
+            else:
+                context.s_mul_i32(stmp, Sgpr(sgprs.k_idx), Sgpr(sgprs.stride_a_1))
+                context.s_lshl_b32(stmp, stmp, bpe_log_a)
+            context.s_add_i32(Sgpr(sgprs.gl_offset_a), Sgpr(sgprs.gl_offset_a), stmp)
+
+            if not config.trans_b:
+                context.s_lshl_b32(stmp, Sgpr(sgprs.k_idx), bpe_log_b)
+            else:
+                context.s_mul_i32(stmp, Sgpr(sgprs.k_idx), Sgpr(sgprs.stride_b_1))
+                context.s_lshl_b32(stmp, stmp, bpe_log_b)
+            context.s_add_i32(Sgpr(sgprs.gl_offset_b), Sgpr(sgprs.gl_offset_b), stmp)
+
+            if opt.map_k_idx:
+                context.s_mov_b32(Sgpr(sgprs.gl_offset_a_base), Sgpr(sgprs.gl_offset_a))
+                context.s_mov_b32(Sgpr(sgprs.gl_offset_b_base), Sgpr(sgprs.gl_offset_b))
+        context.s_branch(lbl("split_k_skip"))
+        context.label(lbl("sk_slicing_skip"))
 
     if meta.argument_num_sgpr >= 20:
         context.comment("Split-K [k_start, k_end) slicing when splitK > 1")

@@ -130,9 +130,29 @@ def emit_epilogue_stage(state: "KernelState") -> None:
     config = state.config
     sgprs = state.sgprs
 
+    has_sk = state.meta.argument_num_sgpr >= 26
+    if has_sk:
+        context.s_cmp_gt_u32(Sgpr(sgprs.kern_args + 25), 0)
+        context.s_cbranch_scc0(state.lbl("sk_epilogue_skip"))
+        context.s_cmp_gt_u32(Sgpr(sgprs.sk_k_tile_start), 0)
+        context.s_cbranch_scc0(state.lbl("sk_not_producer"))
+        with state.alloc_tmp_sgpr(3) as stmp_tri:
+            context.s_long_branch(stmp_tri, state.lbl("sk_producer"))
+        context.label(state.lbl("sk_not_producer"))
+        context.s_cmp_lt_u32(Sgpr(sgprs.sk_k_tile_end), Sgpr(sgprs.sk_k_tiles))
+        context.s_cbranch_scc0(state.lbl("sk_not_consumer"))
+        with state.alloc_tmp_sgpr(3) as stmp_tri:
+            context.s_long_branch(stmp_tri, state.lbl("sk_consumer"))
+        context.label(state.lbl("sk_not_consumer"))
+        context.s_branch(state.lbl("epilogue_normal_start"))
+        context.label(state.lbl("sk_epilogue_skip"))
+
     if state.meta.argument_num_sgpr >= 20:
         context.s_cmp_gt_u32(Sgpr(sgprs.kern_args + 19), 1)
         context.s_cbranch_scc1(state.lbl("epilogue_split_k"))
+
+    if has_sk:
+        context.label(state.lbl("epilogue_normal_start"))
 
     context.s_mov_b32(Sgpr(sgprs.alpha), Sgpr(sgprs.kern_args + 15))
     context.s_mov_b32(Sgpr(sgprs.beta), Sgpr(sgprs.kern_args + 16))
@@ -193,10 +213,202 @@ def emit_epilogue_stage(state: "KernelState") -> None:
         gl_offset_c=gl_offset_c,
         alloc_tmp_sgpr=state.alloc_tmp_sgpr,
         lbl=state.lbl,
+        has_sk=has_sk,
     )
     _emit_epilogue_edge(state)
     if state.meta.argument_num_sgpr >= 20:
         _emit_epilogue_split_k(state)
+    if has_sk:
+        _emit_epilogue_stream_k(state)
+
+
+def _emit_epilogue_exit(context: GpuContext, sgprs, alloc_tmp_sgpr, lbl, has_sk: bool, tag: str) -> None:
+    if has_sk:
+        context.s_cmp_gt_u32(Sgpr(sgprs.kern_args + 25), 0)
+        context.s_cbranch_scc0(lbl(f"{tag}_endpgm"))
+        context.s_barrier()
+        with alloc_tmp_sgpr(3) as stmp_tri:
+            context.s_long_branch(stmp_tri, lbl("sk_tile_fetch"))
+        context.label(lbl(f"{tag}_endpgm"))
+    context.s_endpgm()
+
+
+def _emit_epilogue_stream_k(state: "KernelState") -> None:
+    """Single-pass Stream-K producer/consumer workspace reduction with self-resetting coherent flags."""
+    context = state.context
+    config = state.config
+    sgprs = state.sgprs
+    vgprs = state.vgprs
+    agprs = state.agprs
+    lbl = state.lbl
+
+    slice_bytes = config.tile_size[0] * config.tile_size[1] * 4
+    chunk_stride_bytes = config.num_workitems * 16
+    slots = [vgprs.valu_c[0][0], vgprs.valu_d[0][0], vgprs.valu_acc[0][0]]
+    is_gfx94x = "gfx94" in state.arch or "gfx95" in state.arch
+    coh_kw = {"sc0": is_gfx94x, "sc1": is_gfx94x, "glc": not is_gfx94x, "slc": not is_gfx94x}
+
+    # ---------------- Producer ----------------
+    context.label(lbl("sk_producer"))
+    context.comment("Stream-K producer: store raw accumulators to skWorkspace[sk_pid] and signal skFlags[sk_pid]")
+    with state.alloc_tmp_sgpr(3) as stmp_tri:
+        s_lo, s_hi, s_off = stmp_tri.split(1)
+        context.s_mul_i32(s_lo, Sgpr(sgprs.sk_pid), slice_bytes)
+        context.s_mul_hi_u32(s_hi, Sgpr(sgprs.sk_pid), slice_bytes)
+        context.s_add_u32(Sgpr(sgprs.srd_d), Sgpr(sgprs.kern_args + 20), s_lo)
+        context.s_addc_u32(Sgpr(sgprs.srd_d + 1), Sgpr(sgprs.kern_args + 21), s_hi)
+        context.s_mov_b32(Sgpr(sgprs.srd_d + 2), slice_bytes)
+        context.s_mov_b32(Sgpr(sgprs.srd_d + 3), 0x20000)
+
+        v_off = Vgpr(vgprs.gl_offset_d[0][0])
+        context.v_lshlrev_b32(v_off, 4, Vgpr(vgprs.t_id))
+        context.s_mov_b32(s_off, 0)
+        store_idx = 0
+        for j, col in enumerate(agprs.arpgs):
+            for i, acc_base in enumerate(col):
+                for blk in range(0, agprs.num_reg_per_thread, 4):
+                    if store_idx >= len(slots):
+                        context.s_waitcnt(vmcnt=len(slots) - 1)
+                    slot_base = slots[store_idx % len(slots)]
+                    for r in range(4):
+                        context.v_accvgpr_read_b32(
+                            Vgpr(slot_base + r), AccVgpr(acc_base + blk + r)
+                        )
+                    context.buffer_store_dwordx4(
+                        VgprRange(slot_base, 4),
+                        v_off,
+                        SgprRange(sgprs.srd_d, 4),
+                        s_off,
+                        0,
+                        **coh_kw,
+                    )
+                    context.s_add_i32(s_off, s_off, chunk_stride_bytes)
+                    store_idx += 1
+
+    context.s_waitcnt(vmcnt=0)
+    context.s_barrier()
+
+    # Publish flag[sk_pid] = sk_k_tile_end - sk_k_tile_start from thread 0 only
+    context.s_mov_b64(SgprRange(sgprs.srd_c, 2), SgprRange(sgprs.kern_args + 22, 2))
+    context.s_lshl_b32(Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.kern_args + 25), 2)
+    context.s_mov_b32(Sgpr(sgprs.srd_c + 3), 0x20000)
+    v_flag_off = Vgpr(vgprs.gl_offset_c[0][0])
+    v_flag_val = Vgpr(vgprs.valu_c[0][0])
+    v_oob = Vgpr(vgprs.gl_offset_d[0][0])
+    with state.alloc_tmp_sgpr(1) as stmp:
+        context.s_sub_i32(stmp, Sgpr(sgprs.sk_k_tile_end), Sgpr(sgprs.sk_k_tile_start))
+        context.v_mov_b32(v_flag_val, stmp)
+    context.v_lshlrev_b32(v_flag_off, 2, Sgpr(sgprs.sk_pid))
+    context.v_mov_b32(v_oob, 0x7FFFFFFF)
+    context.v_cmp_gt_u32(1, Vgpr(vgprs.t_id))
+    context.v_cndmask_b32(v_flag_off, v_oob, v_flag_off)
+    context.buffer_store_dword(
+        v_flag_val,
+        v_flag_off,
+        SgprRange(sgprs.srd_c, 4),
+        0,
+        0,
+        **coh_kw,
+    )
+    context.s_waitcnt(vmcnt=0)
+    context.s_barrier()
+    with state.alloc_tmp_sgpr(3) as stmp_tri:
+        context.s_long_branch(stmp_tri, lbl("sk_tile_fetch"))
+
+    # ---------------- Consumer ----------------
+    context.label(lbl("sk_consumer"))
+    context.comment("Stream-K consumer: wait on peers, accumulate partials, reset flags, then normal epilogue")
+    context.s_mov_b64(SgprRange(sgprs.srd_c, 2), SgprRange(sgprs.kern_args + 22, 2))
+    context.s_lshl_b32(Sgpr(sgprs.srd_c + 2), Sgpr(sgprs.kern_args + 25), 2)
+    context.s_mov_b32(Sgpr(sgprs.srd_c + 3), 0x20000)
+
+    with state.alloc_tmp_sgpr(3) as stmp_tri:
+        s_acc_tiles, s_peer_pid, s_flag_val = stmp_tri.split(1)
+        context.s_mov_b32(s_acc_tiles, Sgpr(sgprs.sk_k_tile_end))
+        context.s_add_i32(s_peer_pid, Sgpr(sgprs.sk_pid), 1)
+
+        context.label(lbl("sk_consume_loop"))
+        context.label(lbl("sk_spin"))
+        v_flag_off = Vgpr(vgprs.gl_offset_c[0][0])
+        v_flag_val = Vgpr(vgprs.valu_c[0][0])
+        context.v_lshlrev_b32(v_flag_off, 2, s_peer_pid)
+        context.buffer_load_dword(
+            v_flag_val,
+            v_flag_off,
+            SgprRange(sgprs.srd_c, 4),
+            0,
+            0,
+            **coh_kw,
+        )
+        context.s_waitcnt(vmcnt=0)
+        context.v_readfirstlane_b32(s_flag_val, v_flag_val)
+        context.s_cmp_eq_u32(s_flag_val, 0)
+        context.s_cbranch_scc0(lbl("sk_peer_ready"))
+        context.s_sleep(1)
+        context.s_branch(lbl("sk_spin"))
+
+        context.label(lbl("sk_peer_ready"))
+        with state.alloc_tmp_sgpr(3) as ws_tri:
+            s_lo, s_hi, s_off = ws_tri.split(1)
+            context.s_mul_i32(s_lo, s_peer_pid, slice_bytes)
+            context.s_mul_hi_u32(s_hi, s_peer_pid, slice_bytes)
+            context.s_add_u32(Sgpr(sgprs.srd_d), Sgpr(sgprs.kern_args + 20), s_lo)
+            context.s_addc_u32(Sgpr(sgprs.srd_d + 1), Sgpr(sgprs.kern_args + 21), s_hi)
+            context.s_mov_b32(Sgpr(sgprs.srd_d + 2), slice_bytes)
+            context.s_mov_b32(Sgpr(sgprs.srd_d + 3), 0x20000)
+
+            v_off = Vgpr(vgprs.gl_offset_d[0][0])
+            context.v_lshlrev_b32(v_off, 4, Vgpr(vgprs.t_id))
+            context.s_mov_b32(s_off, 0)
+            for j, col in enumerate(agprs.arpgs):
+                for i, acc_base in enumerate(col):
+                    for blk in range(0, agprs.num_reg_per_thread, 4):
+                        context.buffer_load_dwordx4(
+                            VgprRange(vgprs.valu_d[0][0], 4),
+                            v_off,
+                            SgprRange(sgprs.srd_d, 4),
+                            s_off,
+                            0,
+                            **coh_kw,
+                        )
+                        context.s_waitcnt(vmcnt=0)
+                        for r in range(4):
+                            v_acc_r = Vgpr(vgprs.valu_acc[0][0] + r)
+                            v_peer_r = Vgpr(vgprs.valu_d[0][0] + r)
+                            context.v_accvgpr_read_b32(v_acc_r, AccVgpr(acc_base + blk + r))
+                            if config.cd_type == DataType.INT32:
+                                context.v_add_u32(v_acc_r, v_acc_r, v_peer_r)
+                            else:
+                                context.v_add_f32(v_acc_r, v_acc_r, v_peer_r)
+                            context.v_accvgpr_write_b32(AccVgpr(acc_base + blk + r), v_acc_r)
+                        context.s_add_i32(s_off, s_off, chunk_stride_bytes)
+
+        context.s_barrier()
+        # Reset skFlags[s_peer_pid] = 0 from thread 0
+        v_oob = Vgpr(vgprs.gl_offset_d[0][0])
+        context.v_mov_b32(v_flag_val, 0)
+        context.v_lshlrev_b32(v_flag_off, 2, s_peer_pid)
+        context.v_mov_b32(v_oob, 0x7FFFFFFF)
+        context.v_cmp_gt_u32(1, Vgpr(vgprs.t_id))
+        context.v_cndmask_b32(v_flag_off, v_oob, v_flag_off)
+        context.buffer_store_dword(
+            v_flag_val,
+            v_flag_off,
+            SgprRange(sgprs.srd_c, 4),
+            0,
+            0,
+            **coh_kw,
+        )
+        context.s_waitcnt(vmcnt=0)
+
+        context.s_add_i32(s_acc_tiles, s_acc_tiles, s_flag_val)
+        context.s_add_i32(s_peer_pid, s_peer_pid, 1)
+        context.s_cmp_lt_u32(s_acc_tiles, Sgpr(sgprs.sk_k_tiles))
+        context.s_cbranch_scc1(lbl("sk_consume_loop"))
+
+    context.s_nop(1)
+    with state.alloc_tmp_sgpr(3) as stmp_tri:
+        context.s_long_branch(stmp_tri, lbl("epilogue_normal_start"))
 
 
 def _emit_epilogue_split_k(state: "KernelState") -> None:
@@ -505,7 +717,7 @@ def _emit_epilogue_edge(state: "KernelState") -> None:
 
     context.label(lbl("epilogue_edge_end"))
     context.s_waitcnt(vmcnt=0)
-    context.s_endpgm()
+    _emit_epilogue_exit(context, sgprs, state.alloc_tmp_sgpr, lbl, state.meta.argument_num_sgpr >= 26, "epilogue_edge")
 
 
 def emit_epilogue(
@@ -520,6 +732,7 @@ def emit_epilogue(
     gl_offset_c: int,
     alloc_tmp_sgpr,
     lbl,
+    has_sk: bool = False,
 ) -> None:
     def gw_naive():
         for j, col in enumerate(vgprs.gl_offset_d):
@@ -1144,4 +1357,4 @@ def emit_epilogue(
     else:
         gw_vgpr_minimized()
 
-    context.s_endpgm()
+    _emit_epilogue_exit(context, sgprs, alloc_tmp_sgpr, lbl, has_sk, "epilogue_norm")

@@ -1304,3 +1304,13 @@ class GcnVirtualMachine:
                 val_f = mat_d[row, col_base + i]
                 val_u32 = int.from_bytes(struct.pack("f", float(val_f)), "little")
                 self.v[dst_indices[i]][lane] = val_u32
+
+    def v_readfirstlane_b32(self, dst: Sgpr, src: Vgpr):
+        self.s[dst.index] = self.v[src.index][0]
+
+    def s_sleep(self, imm: int):
+        pass
+
+    def s_getpc_b64(self, sgpr_pair: SgprRange, label: str = None):
+        if label is not None:
+            self.s_branch(label)

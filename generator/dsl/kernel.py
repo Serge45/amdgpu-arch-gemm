@@ -334,6 +334,10 @@ class GemmKernel:
             FunctionArgument("by_value", "numWorkgroupX", None, 4),
             FunctionArgument("by_value", "numWorkgroupY", None, 4),
             FunctionArgument("by_value", "splitK", None, 4),
+            FunctionArgument("global_buffer", "skWorkspace", None, 8),
+            FunctionArgument("global_buffer", "skFlags", None, 8),
+            FunctionArgument("by_value", "skTiles", None, 4),
+            FunctionArgument("by_value", "skWgs", None, 4),
         ]
 
     @property

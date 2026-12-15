@@ -268,10 +268,15 @@ class GpuContext:
         srd: SgprRange,
         soffset: Sgpr | int,
         const_offset: int,
+        sc0: bool = False,
+        sc1: bool = False,
+        glc: bool = False,
+        slc: bool = False,
     ):
+        sc_str = (" glc" if glc else "") + (" slc" if slc else "") + (" sc0" if sc0 else "") + (" sc1" if sc1 else "")
         self.instructions.append(
             [
-                lambda: f"buffer_load_dword {str(dst)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}",
+                lambda: f"buffer_load_dword {str(dst)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}{sc_str}",
                 dst,
                 voffset,
                 srd,
@@ -308,10 +313,15 @@ class GpuContext:
         srd: SgprRange,
         soffset: Sgpr | int,
         const_offset: int,
+        sc0: bool = False,
+        sc1: bool = False,
+        glc: bool = False,
+        slc: bool = False,
     ):
+        sc_str = (" glc" if glc else "") + (" slc" if slc else "") + (" sc0" if sc0 else "") + (" sc1" if sc1 else "")
         self.instructions.append(
             [
-                lambda: f"buffer_load_dwordx4 {str(dst)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}",
+                lambda: f"buffer_load_dwordx4 {str(dst)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}{sc_str}",
                 dst,
                 voffset,
                 srd,
@@ -377,11 +387,16 @@ class GpuContext:
         soffset: Sgpr | int,
         const_offset: int,
         nt: bool = False,
+        sc0: bool = False,
+        sc1: bool = False,
+        glc: bool = False,
+        slc: bool = False,
     ):
         nt_str = " nt" if nt else ""
+        sc_str = (" glc" if glc else "") + (" slc" if slc else "") + (" sc0" if sc0 else "") + (" sc1" if sc1 else "")
         self.instructions.append(
             [
-                lambda: f"buffer_store_dword {str(data)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}{nt_str}",
+                lambda: f"buffer_store_dword {str(data)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}{nt_str}{sc_str}",
                 data,
                 voffset,
                 srd,
@@ -421,11 +436,16 @@ class GpuContext:
         soffset: Sgpr | int,
         const_offset: int,
         nt: bool = False,
+        sc0: bool = False,
+        sc1: bool = False,
+        glc: bool = False,
+        slc: bool = False,
     ):
         nt_str = " nt" if nt else ""
+        sc_str = (" glc" if glc else "") + (" slc" if slc else "") + (" sc0" if sc0 else "") + (" sc1" if sc1 else "")
         self.instructions.append(
             [
-                lambda: f"buffer_store_dwordx4 {str(data)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}{nt_str}",
+                lambda: f"buffer_store_dwordx4 {str(data)}, {str(voffset)}, {str(srd)}, {str(soffset)} offen offset:{const_offset}{nt_str}{sc_str}",
                 data,
                 voffset,
                 srd,
@@ -1346,6 +1366,35 @@ class GpuContext:
                 (5, 4): self.v_mfma_f32_16x16x32_bf8_fp8,
             }[(a_dt, b_dt)]
         assert False, f"Unsupported mfma shape: {mfma}"
+
+    @count_gprs
+    def v_readfirstlane_b32(self, dst: Sgpr, src: Vgpr):
+        self.instructions.append(
+            [lambda: f"v_readfirstlane_b32 {str(dst)}, {str(src)}", dst, src]
+        )
+
+    @count_gprs
+    def s_sleep(self, imm: int):
+        self.instructions.append([lambda: f"s_sleep {imm}", imm])
+
+    @count_gprs
+    def s_long_branch(self, sgpr_tri: SgprRange, label: str):
+        even_idx = sgpr_tri.index + (sgpr_tri.index % 2)
+        pair = SgprRange(even_idx, 2)
+        lo = Sgpr(even_idx)
+        hi = Sgpr(even_idx + 1)
+        self.instructions.append(
+            [
+                lambda: (
+                    f"s_getpc_b64 {str(pair)}\n"
+                    f"s_add_u32 {str(lo)}, {str(lo)}, label_{label}@rel32@lo+4\n"
+                    f"s_addc_u32 {str(hi)}, {str(hi)}, label_{label}@rel32@hi+4\n"
+                    f"s_setpc_b64 {str(pair)}"
+                ),
+                pair,
+                label,
+            ]
+        )
 
     def materialize(self):
         return "\n".join([inst[0]() for inst in self.instructions])
