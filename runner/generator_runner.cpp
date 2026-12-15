@@ -336,55 +336,80 @@ std::map<std::string, std::string> getDispatchMap(const std::string &path) {
     return dispatch;
 }
 
-std::string selectBestKernel(
+struct AutoSelection {
+    std::string kernelName;
+    uint32_t splitK = 1;
+    bool useStreamK = false;
+    std::string source;
+};
+
+AutoSelection selectBestKernel(
     const std::map<std::string, AsmKernelConfig> &configs,
     const std::map<std::string, std::string> &dispatchMap,
     uint32_t m,
     uint32_t n,
     uint32_t k,
-    int numCUs,
-    std::string &sourceOut
+    int numCUs
 ) {
     const std::string key = std::to_string(m) + "x" + std::to_string(n) + "x" + std::to_string(k);
     auto it = dispatchMap.find(key);
     if (it != dispatchMap.end() && configs.count(it->second)) {
-        sourceOut = "dispatch";
-        return it->second;
+        return {it->second, 1, false, "dispatch"};
     }
 
-    std::vector<std::pair<std::string, AsmKernelConfig>> eligible;
-    for (const auto &[name, cfg] : configs) {
-        if (cfg.depthK > 0 && (k % cfg.depthK) != 0) continue;
-        eligible.emplace_back(name, cfg);
-    }
-    if (eligible.empty()) {
-        for (const auto &[name, cfg] : configs) eligible.emplace_back(name, cfg);
-    }
-
-    std::string bestName = eligible.front().first;
+    AutoSelection best{configs.begin()->first, 1, false, "heuristic"};
     double bestScore = -1.0;
-    const int cus = std::max(1, numCUs);
-    for (const auto &[name, cfg] : eligible) {
+    const uint64_t cus = static_cast<uint64_t>(std::max(1, numCUs));
+    for (const auto &[name, cfg] : configs) {
         const uint64_t bm = static_cast<uint64_t>(std::get<0>(cfg.mfma)) * std::get<0>(cfg.waveGroup) * std::get<0>(cfg.waveTiling);
         const uint64_t bn = static_cast<uint64_t>(std::get<1>(cfg.mfma)) * std::get<1>(cfg.waveGroup) * std::get<1>(cfg.waveTiling);
+        const uint64_t depthK = std::max<uint64_t>(1, cfg.depthK);
         const uint64_t gridM = (m + bm - 1) / bm;
         const uint64_t gridN = (n + bn - 1) / bn;
         const uint64_t grid = gridM * gridN;
-        const uint64_t waves = (grid + cus - 1) / cus;
-        const double cuEff = static_cast<double>(grid) / static_cast<double>(waves * cus);
+        const uint64_t kTiles = (k + depthK - 1) / depthK;
         const double tileEff = static_cast<double>(static_cast<uint64_t>(m) * n) / static_cast<double>(gridM * bm * gridN * bn);
         const double ai = static_cast<double>(bm * bn) / static_cast<double>(bm + bn);
         const double aiFactor = 0.85 + 0.15 * std::min(ai / 120.0, 1.0);
+        const double kAlign = ((k % depthK) == 0) ? 1.02 : 1.0;
+
+        // Mode 1: DP (splitK=1, streamK=false)
+        const uint64_t waves = (grid + cus - 1) / cus;
+        const double cuEffDp = static_cast<double>(grid) / static_cast<double>(waves * cus);
         const bool preferXcc = (waves <= 2 || m < n);
         const double xccTie = ((cfg.wgmXcc > 1) == preferXcc) ? 1e-4 : 0.0;
-        const double score = cuEff * tileEff * aiFactor + xccTie;
-        if (score > bestScore) {
-            bestScore = score;
-            bestName = name;
+        const double scoreDp = cuEffDp * tileEff * aiFactor * kAlign + xccTie;
+        if (scoreDp > bestScore) {
+            bestScore = scoreDp;
+            best = {name, 1, false, "heuristic"};
+        }
+
+        // Mode 2: Stream-K (for wave-quantized grids > cus)
+        if (grid > cus && (grid % cus) != 0 && kTiles >= 4) {
+            const double scoreSk = 0.88 * tileEff * aiFactor * kAlign;
+            if (scoreSk > bestScore) {
+                bestScore = scoreSk;
+                best = {name, 1, true, "heuristic"};
+            }
+        }
+
+        // Mode 3: Split-K (for small-grid deep-K problems)
+        if (grid < cus) {
+            for (uint32_t s : {2u, 4u, 8u}) {
+                if (kTiles < 4 * s) continue;
+                const uint64_t effGrid = grid * s;
+                const uint64_t wavesS = (effGrid + cus - 1) / cus;
+                const double cuEffS = static_cast<double>(effGrid) / static_cast<double>(wavesS * cus);
+                const double wsPenalty = 1.0 / (1.0 + 0.08 * s * static_cast<double>(static_cast<uint64_t>(m) * n) / std::max(1.0, static_cast<double>(k) * (m + n)));
+                const double scoreSplitK = cuEffS * tileEff * aiFactor * kAlign * wsPenalty * 0.94;
+                if (scoreSplitK > bestScore) {
+                    bestScore = scoreSplitK;
+                    best = {name, s, false, "heuristic"};
+                }
+            }
         }
     }
-    sourceOut = "heuristic";
-    return bestName;
+    return best;
 }
 
 inline int parseActType(const std::string &act) {
@@ -551,18 +576,22 @@ int main(int argc, char **argv) {
 
     bool initConst = false;
     bool streamK = false;
+    bool userStreamK = false;
     float alpha{1.f};
     uint32_t splitK = 1;
+    bool userSplitK = false;
     for (int i = 10; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--init-const") {
             initConst = true;
         } else if (arg == "--stream-k") {
             streamK = true;
+            userStreamK = true;
         } else if (arg == "--alpha" && i + 1 < argc) {
             alpha = static_cast<float>(std::atof(argv[++i]));
         } else if (arg == "--split-k" && i + 1 < argc) {
             splitK = std::max<uint32_t>(1, static_cast<uint32_t>(std::atoi(argv[++i])));
+            userSplitK = true;
         }
     }
 
@@ -592,10 +621,16 @@ int main(int argc, char **argv) {
         auto dispatchMap = getDispatchMap(argv[2]);
         int numCUs = 304;
         (void)hipDeviceGetAttribute(&numCUs, hipDeviceAttributeMultiprocessorCount, 0);
-        std::string source;
-        targetKernel = selectBestKernel(allConfigs, dispatchMap, m, n, k, numCUs, source);
+        auto sel = selectBestKernel(allConfigs, dispatchMap, m, n, k, numCUs);
+        targetKernel = sel.kernelName;
+        if (!userSplitK && !userStreamK) {
+            splitK = sel.splitK;
+            streamK = sel.useStreamK;
+        }
+        std::string modeStr = streamK ? "StreamK" : (splitK > 1 ? ("SplitK(" + std::to_string(splitK) + ")") : "DP");
         std::cout << "[AUTO_SELECT] M=" << m << " N=" << n << " K=" << k
-                  << " -> " << targetKernel << " (source: " << source << ", CUs: " << numCUs << ")\n";
+                  << " -> " << targetKernel << " (mode=" << modeStr
+                  << ", source=" << sel.source << ", CUs=" << numCUs << ")\n";
     }
     std::vector<float> cpuA(m * k, 1);
     std::vector<float> cpuB(k * n, 1);
