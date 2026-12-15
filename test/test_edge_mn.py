@@ -59,6 +59,7 @@ def _run_edge_vm(
     atol: float = 1e-2,
     rtol: float = 1e-2,
     seed: int = 123,
+    inplace: bool = False,
 ):
     np.random.seed(seed)
     if np_dtype == np.int8:
@@ -101,16 +102,20 @@ def _run_edge_vm(
     a_off = 0
     b_off = a_off + len(a_bytes)
     c_off = b_off + len(b_bytes)
-    d_off = c_off + len(c_bytes)
+    d_off = c_off if inplace else c_off + len(c_bytes)
     sentinel_len = 256
     sentinel_byte = 0xA5
 
     vm = GcnVirtualMachine(104, 256, 64)
     vm.vmem.mem[a_off : a_off + len(a_bytes)] = bytearray(a_bytes)
     vm.vmem.mem[b_off : b_off + len(b_bytes)] = bytearray(b_bytes)
-    vm.vmem.mem[c_off : c_off + len(c_bytes)] = bytearray(c_bytes)
-    # Fill D + sentinel region with 0xA5 to verify OOB stores never corrupt memory
-    vm.vmem.mem[d_off : d_off + d_size + sentinel_len] = bytearray([sentinel_byte] * (d_size + sentinel_len))
+    if inplace:
+        vm.vmem.mem[c_off : c_off + len(c_bytes)] = bytearray(c_bytes)
+        vm.vmem.mem[d_off + d_size : d_off + d_size + sentinel_len] = bytearray([sentinel_byte] * sentinel_len)
+    else:
+        vm.vmem.mem[c_off : c_off + len(c_bytes)] = bytearray(c_bytes)
+        # Fill D + sentinel region with 0xA5 to verify OOB stores never corrupt memory
+        vm.vmem.mem[d_off : d_off + d_size + sentinel_len] = bytearray([sentinel_byte] * (d_size + sentinel_len))
 
     vm.smem.mem[:8] = int.to_bytes(a_off, 8, "little")
     vm.smem.mem[8:16] = int.to_bytes(b_off, 8, "little")
@@ -358,3 +363,72 @@ def test_edge_mn_clang_compile_hgemm_and_fp8():
     with tempfile.TemporaryDirectory() as tmpdir:
         assert k_hgemm.compile(tmpdir) == 0
         assert k_fp8.compile(tmpdir) == 0
+
+
+def test_edge_shift_sgemm_nn_beta_nonzero():
+    cfg = GemmSolutionConfig(
+        a_type=DataType.FP32,
+        b_type=DataType.FP32,
+        cd_type=DataType.FP32,
+        scalar_type=DataType.FP32,
+        mfma=(16, 16, 1, 4),
+        wave_group=(1, 1),
+        wave_tiling=(2, 2),
+        depth_k=8,
+        trans_a=False,
+        trans_b=False,
+        vmem_stage=1,
+        single_buffer_lds=False,
+        vector_ds_read=True,
+    )
+    opt = GemmOptimizations(1, scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE)
+    opt.plr = 1
+    opt.gw = 1
+    _run_edge_vm(35, 37, 19, cfg, opt, np.float32, "fp32", beta=0.5)
+
+
+def test_edge_shift_hgemm_tn_fp16_out():
+    cfg = GemmSolutionConfig(
+        a_type=DataType.FP16,
+        b_type=DataType.FP16,
+        cd_type=DataType.FP16,
+        scalar_type=DataType.FP32,
+        mfma=(16, 16, 1, 16),
+        wave_group=(1, 1),
+        wave_tiling=(2, 2),
+        depth_k=64,
+        trans_a=True,
+        trans_b=False,
+        vmem_stage=1,
+        single_buffer_lds=True,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=True,
+        dtva_pgr2=True,
+    )
+    opt = GemmOptimizations(1, scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE)
+    opt.plr = 1
+    opt.gw = 1
+    _run_edge_vm(35, 37, 64, cfg, opt, np.float16, "fp16", beta=0.5, atol=2e-2, rtol=2e-2)
+
+
+def test_edge_shift_inplace_race_safety():
+    cfg = GemmSolutionConfig(
+        a_type=DataType.FP32,
+        b_type=DataType.FP32,
+        cd_type=DataType.FP32,
+        scalar_type=DataType.FP32,
+        mfma=(16, 16, 1, 4),
+        wave_group=(1, 1),
+        wave_tiling=(2, 2),
+        depth_k=8,
+        trans_a=False,
+        trans_b=False,
+        vmem_stage=1,
+        single_buffer_lds=False,
+        vector_ds_read=True,
+    )
+    opt = GemmOptimizations(1, scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE)
+    opt.plr = 1
+    opt.gw = 1
+    _run_edge_vm(35, 37, 19, cfg, opt, np.float32, "fp32", beta=0.5, inplace=True)

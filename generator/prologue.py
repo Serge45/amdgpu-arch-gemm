@@ -550,6 +550,37 @@ def emit_prologue(state: KernelState, gemm_config: GemmSolutionConfig) -> None:
                 stmp,
             )
 
+    # Edge Tile Shifting: clamp boundary WG row_idx/col_idx to [0, M-tile_M] / [0, N-tile_N]
+    # when safe (beta == 0 or out-of-place C != D), so boundary WGs use the full-speed
+    # vectorized mainloop and epilogue instead of _emit_epilogue_edge().
+    context.comment("Edge Tile Shifting (clamp boundary row_idx/col_idx when beta==0 or C!=D)")
+    with alloc_tmp_sgpr(2) as stmp_pair:
+        stmp0, stmp1 = stmp_pair.split(1)
+        context.s_and_b32(stmp0, Sgpr(sgprs.kern_args + 16), 0x7FFFFFFF)
+        context.s_cmp_eq_u32(stmp0, 0)
+        context.s_cbranch_scc1(lbl("edge_shift_do"))
+        context.s_cmp_eq_u32(Sgpr(sgprs.kern_args + 4), Sgpr(sgprs.kern_args + 6))
+        context.s_cbranch_scc0(lbl("edge_shift_do"))
+        context.s_cmp_eq_u32(Sgpr(sgprs.kern_args + 5), Sgpr(sgprs.kern_args + 7))
+        context.s_cbranch_scc1(lbl("edge_shift_skip"))
+
+        context.label(lbl("edge_shift_do"))
+        context.s_cmp_ge_u32(Sgpr(sgprs.m), config.tile_size[0])
+        context.s_cbranch_scc0(lbl("edge_shift_skip_m"))
+        context.s_add_i32(stmp0, Sgpr(sgprs.row_idx), config.tile_size[0])
+        context.s_sub_i32(stmp1, Sgpr(sgprs.m), config.tile_size[0])
+        context.s_cmp_gt_u32(stmp0, Sgpr(sgprs.m))
+        context.s_cselect_b32(Sgpr(sgprs.row_idx), stmp1, Sgpr(sgprs.row_idx))
+        context.label(lbl("edge_shift_skip_m"))
+
+        context.s_cmp_ge_u32(Sgpr(sgprs.n), config.tile_size[1])
+        context.s_cbranch_scc0(lbl("edge_shift_skip"))
+        context.s_add_i32(stmp0, Sgpr(sgprs.col_idx), config.tile_size[1])
+        context.s_sub_i32(stmp1, Sgpr(sgprs.n), config.tile_size[1])
+        context.s_cmp_gt_u32(stmp0, Sgpr(sgprs.n))
+        context.s_cselect_b32(Sgpr(sgprs.col_idx), stmp1, Sgpr(sgprs.col_idx))
+        context.label(lbl("edge_shift_skip"))
+
     bpe_log_a = int(math.log2(datatype_size(gemm_config.a_type)))
     bpe_log_b = int(math.log2(datatype_size(gemm_config.b_type)))
 
