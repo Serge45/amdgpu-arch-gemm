@@ -700,18 +700,10 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
                 loop_tracker = WaitcntTracker()
                 for u in range(config.num_unrolled_iters):
                     context.s_waitcnt(lgkmcnt=0)
+                    loop_tracker.record_waitcnt(lgkmcnt=0)
                     next_plr_buf_idx = (self.plr_buf_idx + 1) % (opt.plr + 1)
                     mfma_buf_idx = ((u // 2) % 2) if config.vector_ds_read else (u % (opt.plr + 1))
-                    mfma_iter = list(self.mfma_gen(mfma_buf_idx, u))
-                    mfma_nodes = [
-                        InstructionNode(
-                            inst_type=InstType.MFMA_COMPUTE,
-                            emit_fn=inst,
-                            latency=16 if config.mfma[0] == 16 else 32,
-                            desc=f"mfma_u{u}",
-                        )
-                        for inst in mfma_iter
-                    ]
+                    mfma_nodes = self.make_mfma_node_list(mfma_buf_idx, u)
                     col_premise_reads_a, col_premise_reads_b = self.make_col_premise_reads() if u == 0 else ([], [])
                     if u + opt.plr < config.num_unrolled_iters:
                         if config.vector_ds_read:

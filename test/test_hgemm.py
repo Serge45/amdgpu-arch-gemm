@@ -1677,7 +1677,7 @@ def test_hgemm_tn_std_sgl_block_pad_ab_disperse():
         vmem_stage=2,
         single_buffer_lds=True,
         barrier_reduction=True,
-        disperse_reads=False,
+        disperse_reads=True,
         vector_ds_read=True,
         ds_read_b128=True,
         direct_to_vgpr_a=False,
@@ -1690,6 +1690,45 @@ def test_hgemm_tn_std_sgl_block_pad_ab_disperse():
     opt.plr = 1
     opt.gw = 1
     _run_edge_vm(32, 32, 192, cfg, opt, np.float16, "fp16", atol=2e-2, rtol=2e-2)
+    _run_edge_vm(35, 37, 199, cfg, opt, np.float16, "fp16", atol=2e-2, rtol=2e-2)
+
+
+def test_hgemm_tn_std_sgl_rowpad8_disperse():
+    import importlib.util
+    from pathlib import Path
+    from generator.scheduler import SchedulingPolicy
+
+    spec = importlib.util.spec_from_file_location("test_edge_mn", Path(__file__).with_name("test_edge_mn.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _run_edge_vm = mod._run_edge_vm
+
+    cfg = GemmSolutionConfig(
+        a_type=DataType.FP16,
+        b_type=DataType.FP16,
+        cd_type=DataType.FP16,
+        scalar_type=DataType.FP32,
+        mfma=(16, 16, 1, 16),
+        wave_group=(1, 1),
+        wave_tiling=(2, 2),
+        depth_k=64,
+        trans_a=True,
+        trans_b=False,
+        vmem_stage=2,
+        single_buffer_lds=True,
+        barrier_reduction=True,
+        disperse_reads=True,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=False,
+        lds_pad_a=8,
+        lds_pad_b=8,
+    )
+    opt = GemmOptimizations(1, scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE)
+    opt.plr = 1
+    opt.gw = 1
+    _run_edge_vm(32, 32, 192, cfg, opt, np.float16, "fp16", atol=2e-2, rtol=2e-2)
+    _run_edge_vm(35, 37, 199, cfg, opt, np.float16, "fp16", atol=2e-2, rtol=2e-2)
 
 
 
