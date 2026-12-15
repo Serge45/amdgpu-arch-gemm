@@ -19,7 +19,7 @@ from generator.scheduler import (
 class StandardPipelineMixin:
     """Standard LDS-buffered DAG-scheduled mainloop."""
 
-    def _emit_iter_dag_standard(self, lw_buf_idx: int, gl_buf_idx: int, vmcnt_wait: Optional[int], iter_k: int) -> None:
+    def _emit_iter_dag_standard(self, lw_buf_idx: int, gl_buf_idx: int, vmcnt_wait: Optional[int], iter_k: int, no_load: bool = False) -> None:
         context, config, opt, sgprs, vgprs, agprs = (
             self.context, self.config, self.opt, self.sgprs, self.vgprs, self.agprs
         )
@@ -74,17 +74,21 @@ class StandardPipelineMixin:
                 else:
                     lr_nodes_a = self.make_lr_nodes_a(self.plr_buf_idx, u, lw_buf_idx)
                     lr_nodes_b = self.make_lr_nodes_b(self.plr_buf_idx, u, lw_buf_idx)
-                gl_nodes = [
-                    InstructionNode(
-                        inst_type=InstType.VMEM_LOAD,
-                        emit_fn=inst,
-                        latency=300,
-                        produced_tokens=[BufferToken(BufferTokenType.VMEM_VGPR, slot_id=gl_buf_idx, version=u)],
-                        desc=f"gl_u{u}",
-                        is_post_mfma=getattr(inst, "is_post_mfma", False),
-                    )
-                    for inst in self.gl_insts_per_iter[gl_buf_idx][u]
-                ]
+                gl_nodes = (
+                    []
+                    if no_load
+                    else [
+                        InstructionNode(
+                            inst_type=InstType.VMEM_LOAD,
+                            emit_fn=inst,
+                            latency=300,
+                            produced_tokens=[BufferToken(BufferTokenType.VMEM_VGPR, slot_id=gl_buf_idx, version=u)],
+                            desc=f"gl_u{u}",
+                            is_post_mfma=getattr(inst, "is_post_mfma", False),
+                        )
+                        for inst in self.gl_insts_per_iter[gl_buf_idx][u]
+                    ]
+                )
                 lw_nodes = []
                 reload_nodes = []
                 vmcnt_wait_val = None

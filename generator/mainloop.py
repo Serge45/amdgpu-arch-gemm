@@ -483,11 +483,11 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
                 self.mem.lr_b(self.plr_buf_idx)
                 self.plr_buf_idx = (self.plr_buf_idx + 1) % (opt.plr + 1)
 
-    def _emit_iter_dag(self, lw_buf_idx: int, gl_buf_idx: int, vmcnt_wait: Optional[int], iter_k: int) -> None:
+    def _emit_iter_dag(self, lw_buf_idx: int, gl_buf_idx: int, vmcnt_wait: Optional[int], iter_k: int, no_load: bool = False) -> None:
         if self.config.direct_to_vgpr_a:
             self._emit_iter_dag_dtva(lw_buf_idx, gl_buf_idx, iter_k)
         else:
-            self._emit_iter_dag_standard(lw_buf_idx, gl_buf_idx, vmcnt_wait, iter_k)
+            self._emit_iter_dag_standard(lw_buf_idx, gl_buf_idx, vmcnt_wait, iter_k, no_load=no_load)
 
     def _emit_iter_plr_only(self) -> None:
         context, config, opt, sgprs, vgprs, agprs = (
@@ -520,7 +520,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
             next_plr_buf_idx = (self.plr_buf_idx + 1) % (opt.plr + 1)
             self.plr_buf_idx = next_plr_buf_idx
 
-    def _emit_k_increment_and_branch(self, jump_target: Optional[str]) -> None:
+    def _emit_k_increment_and_branch(self, jump_target: Optional[str], branch_k_ahead: int = 1, exit_label: Optional[str] = None) -> None:
         context, config, opt, sgprs, vgprs, agprs = (
             self.context, self.config, self.opt, self.sgprs, self.vgprs, self.agprs
         )
@@ -540,7 +540,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
                 self.mem.gl_increments()
 
             context.s_and_b32(s_k_full, Sgpr(sgprs.k), ~(config.depth_k - 1) & 0xFFFFFFFF)
-            context.s_add_i32(stmp, Sgpr(sgprs.k_idx), config.depth_k)
+            context.s_add_i32(stmp, Sgpr(sgprs.k_idx), branch_k_ahead * config.depth_k)
             context.s_cmp_lt_u32(stmp, s_k_full)
             if config.direct_to_vgpr_a:
                 if jump_target:
@@ -551,9 +551,20 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
                 if jump_target:
                     context.s_cbranch_scc1(jump_target)
                 else:
-                    context.s_cbranch_scc0(lbl("prefetch_last_loop"))
+                    context.s_cbranch_scc0(exit_label or lbl("prefetch_last_loop"))
 
-    def generate_loop_iteration(self, lw_buf_idx: int, gl_buf_idx: int, jump_target: str = None, vmcnt_wait: Optional[int] = None, iter_k: int = 0) -> None:
+    def generate_loop_iteration(
+        self,
+        lw_buf_idx: int,
+        gl_buf_idx: int,
+        jump_target: str = None,
+        vmcnt_wait: Optional[int] = None,
+        iter_k: int = 0,
+        no_load: bool = False,
+        emit_branch: bool = True,
+        branch_k_ahead: int = 1,
+        exit_label: Optional[str] = None,
+    ) -> None:
         context, config, opt, sgprs, vgprs, agprs = (
             self.context, self.config, self.opt, self.sgprs, self.vgprs, self.agprs
         )
@@ -573,7 +584,7 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
             if opt.scheduling_policy == SchedulingPolicy.ROUNDROBIN:
                 self._emit_iter_roundrobin(lw_buf_idx, gl_buf_idx, vmcnt_wait)
             else:
-                self._emit_iter_dag(lw_buf_idx, gl_buf_idx, vmcnt_wait, iter_k)
+                self._emit_iter_dag(lw_buf_idx, gl_buf_idx, vmcnt_wait, iter_k, no_load=no_load)
         elif opt.plr:
             self._emit_iter_plr_only()
         else:
@@ -592,13 +603,19 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
             context.s_waitcnt(lgkmcnt=0)
             context.s_barrier()
 
-        self._emit_k_increment_and_branch(jump_target)
+        if emit_branch:
+            self._emit_k_increment_and_branch(jump_target, branch_k_ahead=branch_k_ahead, exit_label=exit_label)
 
     def _emit_outer_loop(self) -> None:
         context, config, opt, sgprs, vgprs, agprs = (
             self.context, self.config, self.opt, self.sgprs, self.vgprs, self.agprs
         )
         mem, lbl = self.mem, self.lbl
+        use_no_load = (
+            not config.direct_to_vgpr_a
+            and opt.level > 0
+            and opt.scheduling_policy != SchedulingPolicy.ROUNDROBIN
+        )
         if config.direct_to_vgpr_a:
             context.label(lbl("outer_loop"))
             lw_idx_1 = 0 if config.single_buffer_lds else 1
@@ -615,16 +632,85 @@ class MainloopEmitter(DtvaPipelineMixin, StandardPipelineMixin):
 
             context.s_branch(lbl("end_last_loop"))
         elif config.single_buffer_lds and config.vmem_stage >= 2:
-            context.label(lbl("outer_loop"))
-            self.generate_loop_iteration(lw_buf_idx=1, gl_buf_idx=0, vmcnt_wait=2 * self.num_gl_insts)
-            self.generate_loop_iteration(lw_buf_idx=2, gl_buf_idx=1, vmcnt_wait=2 * self.num_gl_insts)
-            self.generate_loop_iteration(lw_buf_idx=0, gl_buf_idx=2, vmcnt_wait=2 * self.num_gl_insts, jump_target=lbl("outer_loop"))
+            if use_no_load:
+                with self.alloc_tmp_sgpr(2) as stmp_pair:
+                    stmp, s_k_full = stmp_pair.split()
+                    context.s_and_b32(s_k_full, Sgpr(sgprs.k), ~(config.depth_k - 1) & 0xFFFFFFFF)
+                    context.s_add_i32(stmp, Sgpr(sgprs.k_idx), 3 * config.depth_k)
+                    context.s_cmp_lt_u32(stmp, s_k_full)
+                    context.s_cbranch_scc0(lbl("no_load_3b_1_2"))
+
+                context.label(lbl("outer_loop"))
+                self.generate_loop_iteration(
+                    lw_buf_idx=1, gl_buf_idx=0, vmcnt_wait=2 * self.num_gl_insts,
+                    branch_k_ahead=3, exit_label=lbl("no_load_3b_2_0"),
+                )
+                self.generate_loop_iteration(
+                    lw_buf_idx=2, gl_buf_idx=1, vmcnt_wait=2 * self.num_gl_insts,
+                    branch_k_ahead=3, exit_label=lbl("no_load_3b_0_1"),
+                )
+                self.generate_loop_iteration(
+                    lw_buf_idx=0, gl_buf_idx=2, vmcnt_wait=2 * self.num_gl_insts,
+                    jump_target=lbl("outer_loop"), branch_k_ahead=3,
+                )
+
+                saved_plr = self.plr_buf_idx
+                for label_name, lw0, lw1, jump_to_tail in (
+                    ("no_load_3b_1_2", 1, 2, True),
+                    ("no_load_3b_2_0", 2, 0, True),
+                    ("no_load_3b_0_1", 0, 1, False),
+                ):
+                    self.plr_buf_idx = saved_plr
+                    context.label(lbl(label_name))
+                    self.generate_loop_iteration(
+                        lw_buf_idx=lw0, gl_buf_idx=0, vmcnt_wait=self.num_gl_insts,
+                        no_load=True, emit_branch=False,
+                    )
+                    self.generate_loop_iteration(
+                        lw_buf_idx=lw1, gl_buf_idx=0, vmcnt_wait=0,
+                        no_load=True, emit_branch=False,
+                    )
+                    if jump_to_tail:
+                        context.s_branch(lbl("prefetch_last_loop"))
+            else:
+                context.label(lbl("outer_loop"))
+                self.generate_loop_iteration(lw_buf_idx=1, gl_buf_idx=0, vmcnt_wait=2 * self.num_gl_insts)
+                self.generate_loop_iteration(lw_buf_idx=2, gl_buf_idx=1, vmcnt_wait=2 * self.num_gl_insts)
+                self.generate_loop_iteration(lw_buf_idx=0, gl_buf_idx=2, vmcnt_wait=2 * self.num_gl_insts, jump_target=lbl("outer_loop"))
         else:
             start_buf_idx = config.vmem_stage % 2
             if start_buf_idx == 0:
                 context.label(lbl("outer_loop"))
                 self.generate_loop_iteration(lw_buf_idx=0, gl_buf_idx=1)
                 self.generate_loop_iteration(lw_buf_idx=1, gl_buf_idx=0, jump_target=lbl("outer_loop"))
+            elif use_no_load:
+                with self.alloc_tmp_sgpr(2) as stmp_pair:
+                    stmp, s_k_full = stmp_pair.split()
+                    context.s_and_b32(s_k_full, Sgpr(sgprs.k), ~(config.depth_k - 1) & 0xFFFFFFFF)
+                    context.s_add_i32(stmp, Sgpr(sgprs.k_idx), 2 * config.depth_k)
+                    context.s_cmp_lt_u32(stmp, s_k_full)
+                    context.s_cbranch_scc0(lbl("no_load_b1"))
+
+                context.label(lbl("outer_loop"))
+                self.generate_loop_iteration(
+                    lw_buf_idx=1, gl_buf_idx=0, branch_k_ahead=2, exit_label=lbl("no_load_b0"),
+                )
+                self.generate_loop_iteration(
+                    lw_buf_idx=0, gl_buf_idx=1, jump_target=lbl("outer_loop"), branch_k_ahead=2,
+                )
+
+                saved_plr = self.plr_buf_idx
+                context.label(lbl("no_load_b1"))
+                self.generate_loop_iteration(
+                    lw_buf_idx=1, gl_buf_idx=0, vmcnt_wait=0, no_load=True, emit_branch=False,
+                )
+                context.s_branch(lbl("prefetch_last_loop"))
+
+                self.plr_buf_idx = saved_plr
+                context.label(lbl("no_load_b0"))
+                self.generate_loop_iteration(
+                    lw_buf_idx=0, gl_buf_idx=1, vmcnt_wait=0, no_load=True, emit_branch=False,
+                )
             else:
                 context.label(lbl("outer_loop"))
                 self.generate_loop_iteration(lw_buf_idx=1, gl_buf_idx=0)

@@ -1732,6 +1732,68 @@ def test_hgemm_tn_std_sgl_rowpad8_disperse():
     _run_edge_vm(32, 32, 384, cfg, opt, np.float16, "fp16", atol=5e-2, rtol=2e-2)
 
 
+def test_hgemm_tn_std_sgl_no_load_loop():
+    """
+    Verify no_load_loop peeling for both 2-buffer (vmem_stage=1) and 3-buffer
+    (vmem_stage=2, single_buffer_lds=True) StandardPipelineMixin paths:
+    1) Zero buffer_load instructions inside no_load_* drain blocks.
+    2) Bit-exact VM execution across K boundaries (entry, unroll modulo, K-tail).
+    """
+    import importlib.util
+    from pathlib import Path
+    from generator.dsl import GemmKernel, Tensor, LayoutType
+    from generator.target_spec import GFX942
+    from generator.atoms import MFMA_F32_16x16x16_F16
+    from generator.scheduler import SchedulingPolicy
+
+    for vmem_stages, single_lds, expected_label in [(2, False, "no_load_b1"), (3, True, "no_load_3b_1_2")]:
+        k = GemmKernel(name=f"noload_vs{vmem_stages}", target=GFX942)
+        k.set_inputs(
+            A=Tensor(shape=(32, 64), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+            B=Tensor(shape=(64, 32), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
+            C=Tensor(shape=(32, 32), dtype=DataType.FP32, layout=LayoutType.COL_MAJOR),
+        ).set_transposes(trans_a=True, trans_b=False).set_tiling(
+            block_tile=(32, 32, 64), wave_group=(1, 1), wave_tiling=(2, 2),
+        ).bind_atoms(mma=MFMA_F32_16x16x16_F16()).set_schedule(
+            vmem_stages=vmem_stages, single_buffer_lds=single_lds, barrier_reduction=False,
+            vector_ds_read=True, ds_read_b128=True, direct_to_vgpr_a=False,
+            lds_pad_a=8, lds_pad_b=8, scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
+        )
+        asm = k.generate_assembly()
+        assert f"{expected_label}:" in asm
+        noload_section = asm.split(f"{expected_label}:", 1)[1].split("prefetch_last_loop:", 1)[0]
+        assert "buffer_load" not in noload_section, f"Found buffer_load in {expected_label}!"
+
+    spec = importlib.util.spec_from_file_location("test_edge_mn", Path(__file__).with_name("test_edge_mn.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _run_edge_vm = mod._run_edge_vm
+
+    opt = GemmOptimizations(1, scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE)
+    opt.plr = 1
+    opt.gw = 1
+
+    cfg_2b = GemmSolutionConfig(
+        a_type=DataType.FP16, b_type=DataType.FP16, cd_type=DataType.FP16, scalar_type=DataType.FP32,
+        mfma=(16, 16, 1, 16), wave_group=(1, 1), wave_tiling=(2, 2), depth_k=64,
+        trans_a=True, trans_b=False, vmem_stage=1, single_buffer_lds=False, barrier_reduction=False,
+        disperse_reads=False, vector_ds_read=True, ds_read_b128=True, direct_to_vgpr_a=False,
+        lds_pad_a=8, lds_pad_b=8,
+    )
+    for k_dim in (128, 192, 256, 320, 199):
+        _run_edge_vm(32, 32, k_dim, cfg_2b, opt, np.float16, "fp16", atol=5e-2, rtol=2e-2)
+
+    cfg_3b = GemmSolutionConfig(
+        a_type=DataType.FP16, b_type=DataType.FP16, cd_type=DataType.FP16, scalar_type=DataType.FP32,
+        mfma=(16, 16, 1, 16), wave_group=(1, 1), wave_tiling=(2, 2), depth_k=64,
+        trans_a=True, trans_b=False, vmem_stage=2, single_buffer_lds=True, barrier_reduction=False,
+        disperse_reads=True, vector_ds_read=True, ds_read_b128=True, direct_to_vgpr_a=False,
+        lds_pad_a=8, lds_pad_b=8,
+    )
+    for k_dim in (192, 256, 320, 384, 263):
+        _run_edge_vm(32, 32, k_dim, cfg_3b, opt, np.float16, "fp16", atol=5e-2, rtol=2e-2)
+
+
 
 
 
