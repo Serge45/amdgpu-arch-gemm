@@ -133,7 +133,7 @@ class StandardPipelineMixin:
 
             else:
                 if config.num_unrolled_iters - u == opt.plr:
-                    if config.single_buffer_lds and not config.barrier_reduction:
+                    if config.single_buffer_lds and (not config.barrier_reduction or config.wave_group[0] * config.wave_group[1] > 1):
                         context.s_waitcnt(lgkmcnt=0)
                         context.s_barrier()
                     lw_nodes_a = [
