@@ -244,7 +244,18 @@ def _emit_epilogue_stream_k(state: "KernelState") -> None:
 
     slice_bytes = config.tile_size[0] * config.tile_size[1] * 4
     chunk_stride_bytes = config.num_workitems * 16
-    slots = [vgprs.valu_c[0][0], vgprs.valu_d[0][0], vgprs.valu_acc[0][0]]
+    load_slots = [vgprs.valu_c[0][0], vgprs.valu_d[0][0]]
+    pool_start = (vgprs.valu_acc[0][0] + agprs.num_reg_per_thread + 3) // 4 * 4
+    while len(load_slots) < 6 and pool_start + 4 <= context.vgpr_counter:
+        load_slots.append(pool_start)
+        pool_start += 4
+    prod_slots = (load_slots + [vgprs.valu_acc[0][0]])[:6]
+    chunks = [
+        acc_base + blk
+        for col in agprs.arpgs
+        for acc_base in col
+        for blk in range(0, agprs.num_reg_per_thread, 4)
+    ]
     is_gfx94x = "gfx94" in state.arch or "gfx95" in state.arch
     coh_kw = {"sc0": is_gfx94x, "sc1": is_gfx94x, "glc": not is_gfx94x, "slc": not is_gfx94x}
 
@@ -263,27 +274,23 @@ def _emit_epilogue_stream_k(state: "KernelState") -> None:
         v_off = Vgpr(vgprs.gl_offset_d[0][0])
         context.v_lshlrev_b32(v_off, 4, Vgpr(vgprs.t_id))
         context.s_mov_b32(s_off, 0)
-        store_idx = 0
-        for j, col in enumerate(agprs.arpgs):
-            for i, acc_base in enumerate(col):
-                for blk in range(0, agprs.num_reg_per_thread, 4):
-                    if store_idx >= len(slots):
-                        context.s_waitcnt(vmcnt=len(slots) - 1)
-                    slot_base = slots[store_idx % len(slots)]
-                    for r in range(4):
-                        context.v_accvgpr_read_b32(
-                            Vgpr(slot_base + r), AccVgpr(acc_base + blk + r)
-                        )
-                    context.buffer_store_dwordx4(
-                        VgprRange(slot_base, 4),
-                        v_off,
-                        SgprRange(sgprs.srd_d, 4),
-                        s_off,
-                        0,
-                        **coh_kw,
-                    )
-                    context.s_add_i32(s_off, s_off, chunk_stride_bytes)
-                    store_idx += 1
+        for store_idx, acc_base_blk in enumerate(chunks):
+            if store_idx >= len(prod_slots):
+                context.s_waitcnt(vmcnt=len(prod_slots) - 1)
+            slot_base = prod_slots[store_idx % len(prod_slots)]
+            for r in range(4):
+                context.v_accvgpr_read_b32(
+                    Vgpr(slot_base + r), AccVgpr(acc_base_blk + r)
+                )
+            context.buffer_store_dwordx4(
+                VgprRange(slot_base, 4),
+                v_off,
+                SgprRange(sgprs.srd_d, 4),
+                s_off,
+                0,
+                **coh_kw,
+            )
+            context.s_add_i32(s_off, s_off, chunk_stride_bytes)
 
     context.s_waitcnt(vmcnt=0)
     context.s_barrier()
@@ -360,28 +367,41 @@ def _emit_epilogue_stream_k(state: "KernelState") -> None:
             v_off = Vgpr(vgprs.gl_offset_d[0][0])
             context.v_lshlrev_b32(v_off, 4, Vgpr(vgprs.t_id))
             context.s_mov_b32(s_off, 0)
-            for j, col in enumerate(agprs.arpgs):
-                for i, acc_base in enumerate(col):
-                    for blk in range(0, agprs.num_reg_per_thread, 4):
-                        context.buffer_load_dwordx4(
-                            VgprRange(vgprs.valu_d[0][0], 4),
-                            v_off,
-                            SgprRange(sgprs.srd_d, 4),
-                            s_off,
-                            0,
-                            **coh_kw,
-                        )
-                        context.s_waitcnt(vmcnt=0)
-                        for r in range(4):
-                            v_acc_r = Vgpr(vgprs.valu_acc[0][0] + r)
-                            v_peer_r = Vgpr(vgprs.valu_d[0][0] + r)
-                            context.v_accvgpr_read_b32(v_acc_r, AccVgpr(acc_base + blk + r))
-                            if config.cd_type == DataType.INT32:
-                                context.v_add_u32(v_acc_r, v_acc_r, v_peer_r)
-                            else:
-                                context.v_add_f32(v_acc_r, v_acc_r, v_peer_r)
-                            context.v_accvgpr_write_b32(AccVgpr(acc_base + blk + r), v_acc_r)
-                        context.s_add_i32(s_off, s_off, chunk_stride_bytes)
+            num_chunks = len(chunks)
+            n_slots = min(len(load_slots), num_chunks)
+            for k in range(n_slots):
+                context.buffer_load_dwordx4(
+                    VgprRange(load_slots[k], 4),
+                    v_off,
+                    SgprRange(sgprs.srd_d, 4),
+                    s_off,
+                    0,
+                    **coh_kw,
+                )
+                context.s_add_i32(s_off, s_off, chunk_stride_bytes)
+            for idx, acc_base_blk in enumerate(chunks):
+                in_flight_after = min(n_slots - 1, num_chunks - 1 - idx)
+                context.s_waitcnt(vmcnt=in_flight_after)
+                slot_base = load_slots[idx % n_slots]
+                for r in range(4):
+                    v_acc_r = Vgpr(vgprs.valu_acc[0][0] + r)
+                    v_peer_r = Vgpr(slot_base + r)
+                    context.v_accvgpr_read_b32(v_acc_r, AccVgpr(acc_base_blk + r))
+                    if config.cd_type == DataType.INT32:
+                        context.v_add_u32(v_acc_r, v_acc_r, v_peer_r)
+                    else:
+                        context.v_add_f32(v_acc_r, v_acc_r, v_peer_r)
+                    context.v_accvgpr_write_b32(AccVgpr(acc_base_blk + r), v_acc_r)
+                if idx + n_slots < num_chunks:
+                    context.buffer_load_dwordx4(
+                        VgprRange(slot_base, 4),
+                        v_off,
+                        SgprRange(sgprs.srd_d, 4),
+                        s_off,
+                        0,
+                        **coh_kw,
+                    )
+                    context.s_add_i32(s_off, s_off, chunk_stride_bytes)
 
         context.s_barrier()
         # Reset skFlags[s_peer_pid] = 0 from thread 0

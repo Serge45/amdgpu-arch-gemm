@@ -476,6 +476,53 @@ def emit_prologue(state: KernelState, gemm_config: GemmSolutionConfig) -> None:
             context.s_add_i32(Sgpr(sgprs.sk_iter_end), Sgpr(sgprs.sk_iter), s_q)
             context.s_add_i32(Sgpr(sgprs.sk_dp_idx), Sgpr(sgprs.kern_args + 24), Sgpr(sgprs.sk_pid))
 
+        sk_wgm = opt.wgm if opt.wgm > 1 else config.wgm
+
+        def _emit_sk_tile_to_wg(s_tile_reg: Sgpr, pfx: str) -> None:
+            if sk_wgm > 1 and (sk_wgm & (sk_wgm - 1)) == 0:
+                log_wgm = int(math.log2(sk_wgm))
+                with alloc_tmp_sgpr(4) as wgm_quad:
+                    s_full_cols, s_limit, s_tmp0, s_tmp1 = wgm_quad.split(1)
+                    context.s_lshr_b32(s_full_cols, Sgpr(sgprs.kern_args + 17), log_wgm)
+                    context.s_lshl_b32(s_full_cols, s_full_cols, log_wgm)
+                    context.s_mul_i32(s_limit, s_full_cols, Sgpr(sgprs.kern_args + 18))
+                    context.s_cmp_lt_u32(s_tile_reg, s_limit)
+                    context.s_cbranch_scc0(lbl(f"{pfx}_rem_strip"))
+
+                    context.s_lshr_b32(s_tmp0, s_tile_reg, log_wgm)
+                    context.s_and_b32(s_tmp1, s_tile_reg, sk_wgm - 1)
+                    context.s_div_u32(
+                        s_full_cols,
+                        Sgpr(sgprs.wg_id_y),
+                        s_tmp0,
+                        Sgpr(sgprs.kern_args + 18),
+                        label_prefix=lbl(f"{pfx}_wgm_div_"),
+                    )
+                    context.s_lshl_b32(s_full_cols, s_full_cols, log_wgm)
+                    context.s_add_i32(Sgpr(sgprs.wg_id_x), s_full_cols, s_tmp1)
+                    context.s_branch(lbl(f"{pfx}_wgm_done"))
+
+                    context.label(lbl(f"{pfx}_rem_strip"))
+                    context.s_sub_i32(s_tmp0, s_tile_reg, s_limit)
+                    context.s_sub_i32(s_tmp1, Sgpr(sgprs.kern_args + 17), s_full_cols)
+                    context.s_div_u32(
+                        Sgpr(sgprs.wg_id_y),
+                        s_limit,
+                        s_tmp0,
+                        s_tmp1,
+                        label_prefix=lbl(f"{pfx}_rem_div_"),
+                    )
+                    context.s_add_i32(Sgpr(sgprs.wg_id_x), s_full_cols, s_limit)
+                    context.label(lbl(f"{pfx}_wgm_done"))
+            else:
+                context.s_div_u32(
+                    Sgpr(sgprs.wg_id_y),
+                    Sgpr(sgprs.wg_id_x),
+                    s_tile_reg,
+                    Sgpr(sgprs.kern_args + 17),
+                    label_prefix=lbl(f"{pfx}_div_"),
+                )
+
         context.label(lbl("sk_tile_fetch"))
         context.s_cmp_lt_u32(Sgpr(sgprs.sk_iter), Sgpr(sgprs.sk_iter_end))
         context.s_cbranch_scc0(lbl("sk_dp_fetch"))
@@ -494,13 +541,7 @@ def emit_prologue(state: KernelState, gemm_config: GemmSolutionConfig) -> None:
             context.s_cselect_b32(stmp, s_avail, s_rem_this)
             context.s_add_i32(Sgpr(sgprs.sk_k_tile_end), Sgpr(sgprs.sk_k_tile_start), stmp)
             context.s_add_i32(Sgpr(sgprs.sk_iter), Sgpr(sgprs.sk_iter), stmp)
-            context.s_div_u32(
-                Sgpr(sgprs.wg_id_y),
-                Sgpr(sgprs.wg_id_x),
-                s_tile,
-                Sgpr(sgprs.kern_args + 17),
-                label_prefix=lbl("sk_tile_div_"),
-            )
+            _emit_sk_tile_to_wg(s_tile, "sk_tile")
         context.s_branch(lbl("sk_tile_dispatch"))
 
         context.label(lbl("sk_dp_fetch"))
@@ -511,13 +552,7 @@ def emit_prologue(state: KernelState, gemm_config: GemmSolutionConfig) -> None:
             context.s_add_i32(Sgpr(sgprs.sk_dp_idx), Sgpr(sgprs.sk_dp_idx), Sgpr(sgprs.kern_args + 25))
             context.s_mov_b32(Sgpr(sgprs.sk_k_tile_start), 0)
             context.s_mov_b32(Sgpr(sgprs.sk_k_tile_end), Sgpr(sgprs.sk_k_tiles))
-            context.s_div_u32(
-                Sgpr(sgprs.wg_id_y),
-                Sgpr(sgprs.wg_id_x),
-                s_tile,
-                Sgpr(sgprs.kern_args + 17),
-                label_prefix=lbl("sk_dp_div_"),
-            )
+            _emit_sk_tile_to_wg(s_tile, "sk_dp")
         context.s_branch(lbl("sk_tile_dispatch"))
 
         context.label(lbl("sk_all_done"))

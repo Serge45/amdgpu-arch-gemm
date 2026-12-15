@@ -534,8 +534,9 @@ std::pair<uint32_t, uint32_t> computeStreamKParams(const AsmKernelConfig &cfg, u
     const uint32_t totalTiles = (m / mt0 + !!(m % mt0)) * (n / mt1 + !!(n % mt1));
     const uint32_t kTiles = (k + cfg.depthK - 1) / cfg.depthK;
     if (kTiles == 0) return {0, 0};
-    if (totalTiles <= numCUs) {
-        return {totalTiles, std::min<uint32_t>(numCUs, totalTiles * kTiles)};
+    if (totalTiles < numCUs) {
+        uint32_t maxSkWgs = std::min<uint32_t>(numCUs, totalTiles * std::min<uint32_t>(kTiles, 8u));
+        return {totalTiles, maxSkWgs};
     }
     const uint32_t rem = totalTiles % numCUs;
     if (rem == 0) return {0, 0};

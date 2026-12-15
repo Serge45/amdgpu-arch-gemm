@@ -229,6 +229,33 @@ def test_streamk_hgemm_tn_hybrid_sk_and_dp():
     _run_streamk_vm(70, 64, 192, sk_tiles=2, sk_wgs=2, cfg=cfg, opt=opt, np_dtype=np.float16, cd_kind="fp16", beta=0.25)
 
 
+def test_streamk_hgemm_tn_hybrid_wgm2():
+    cfg = GemmSolutionConfig(
+        a_type=DataType.FP16,
+        b_type=DataType.FP16,
+        cd_type=DataType.FP16,
+        scalar_type=DataType.FP32,
+        mfma=(16, 16, 1, 16),
+        wave_group=(1, 1),
+        wave_tiling=(2, 2),
+        depth_k=64,
+        trans_a=True,
+        trans_b=False,
+        vmem_stage=1,
+        single_buffer_lds=True,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=True,
+        dtva_pgr2=True,
+        wgm=2,
+    )
+    opt = GemmOptimizations(1, scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE, wgm=2)
+    opt.plr = 1
+    opt.gw = 1
+    # 3x2=6 tiles (odd num_wg_x=3 exercises both full WGM strip and remainder strip!)
+    _run_streamk_vm(70, 64, 192, sk_tiles=4, sk_wgs=3, cfg=cfg, opt=opt, np_dtype=np.float16, cd_kind="fp16", beta=0.5)
+
+
 def test_streamk_clang_compile_256x224():
     k = GemmKernel(name="streamk_hgemm_compile", target=GFX942)
     k.set_inputs(
