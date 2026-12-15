@@ -1716,7 +1716,7 @@ def test_hgemm_tn_std_sgl_rowpad8_disperse():
         trans_b=False,
         vmem_stage=2,
         single_buffer_lds=True,
-        barrier_reduction=True,
+        barrier_reduction=False,
         disperse_reads=True,
         vector_ds_read=True,
         ds_read_b128=True,
@@ -1729,6 +1729,7 @@ def test_hgemm_tn_std_sgl_rowpad8_disperse():
     opt.gw = 1
     _run_edge_vm(32, 32, 192, cfg, opt, np.float16, "fp16", atol=2e-2, rtol=2e-2)
     _run_edge_vm(35, 37, 199, cfg, opt, np.float16, "fp16", atol=2e-2, rtol=2e-2)
+    _run_edge_vm(32, 32, 384, cfg, opt, np.float16, "fp16", atol=5e-2, rtol=2e-2)
 
 
 

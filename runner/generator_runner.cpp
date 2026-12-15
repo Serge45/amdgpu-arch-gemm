@@ -353,8 +353,27 @@ AutoSelection selectBestKernel(
 ) {
     const std::string key = std::to_string(m) + "x" + std::to_string(n) + "x" + std::to_string(k);
     auto it = dispatchMap.find(key);
-    if (it != dispatchMap.end() && configs.count(it->second)) {
-        return {it->second, 1, false, "dispatch"};
+    if (it != dispatchMap.end()) {
+        std::string rawVal = it->second;
+        std::string kName = rawVal;
+        uint32_t dispSplitK = 1;
+        bool dispStreamK = false;
+        auto barPos = rawVal.find('|');
+        if (barPos != std::string::npos) {
+            kName = rawVal.substr(0, barPos);
+            std::string mode = rawVal.substr(barPos + 1);
+            if (mode == "sk") {
+                dispStreamK = true;
+            } else if (mode.rfind("gsu=", 0) == 0) {
+                try {
+                    int g = std::stoi(mode.substr(4));
+                    if (g >= 1) dispSplitK = static_cast<uint32_t>(g);
+                } catch (...) {}
+            }
+        }
+        if (configs.count(kName)) {
+            return {kName, dispSplitK, dispStreamK, "dispatch"};
+        }
     }
 
     AutoSelection best{configs.begin()->first, 1, false, "heuristic"};

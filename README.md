@@ -2,7 +2,7 @@
 
 ![Arch](https://img.shields.io/badge/AMD_CDNA-CDNA_2_(gfx90a)_%7C_CDNA_3_(gfx942)-ED1C24?style=flat-square)
 ![Precision](https://img.shields.io/badge/Precision-INT8_%7C_FP8%2FBF8_%7C_BF16_%7C_FP16_%7C_TF32_%7C_FP32-0071C5?style=flat-square)
-![Tests](https://img.shields.io/badge/Unit_Tests-164_Passed-2EA44F?style=flat-square)
+![Tests](https://img.shields.io/badge/Unit_Tests-218_Passed-2EA44F?style=flat-square)
 ![Simulator](https://img.shields.io/badge/Verification-Zero--GPU_Python_VM-8A2BE2?style=flat-square)
 
 An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and HIP runner for high-performance GEMM kernels on **AMD Instinct** GPUs (`gfx90a` and `gfx942`), supporting **INT8**, **FP8 (`E4M3FNUZ`)**, **BF8 (`E5M2FNUZ`)**, **mixed FP8/BF8**, **BF16**, **FP16**, **TF32 (`XF32`)**, **FP32**, **FP16/BF16/INT32 output epilogues**, and **fused activations (`ReLU`, `SiLU`, `GELU`)**.
@@ -30,14 +30,17 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 
 1. **Full CDNA 3 Multi-Precision DSL & Bundling**: Express **INT8**, **FP8 (`E4M3FNUZ`)**, **BF8 (`E5M2FNUZ`)**, **mixed FP8/BF8**, **BF16**, **FP16**, **TF32 (`XF32`)**, and **FP32** GEMM kernels cleanly via `GemmKernel`, and compile multiple macro-tiles into a single Code Object (`.co`) and TOML catalog (`.toml`) in one `clang++` invocation via `GemmKernelBundle`.
 2. **Fused Epilogue (`ReLU`, `SiLU`, `GELU`) & FP16/BF16 Output Packing**: Fuse element-wise activations (with 4-wide transcendental interleaving to eliminate CDNA 3 `VALUTransUseHazard` stalls), per-tensor `alpha` dequantization (`INT8 -> FP32/BF16`, `FP8 -> FP16/BF16`), and in-place `v_cvt_pkrtz_f16_f32` / RNE `v_perm_b32` output packing (`buffer_store_dwordx2`) with **0 extra VGPRs**.
-3. **Two-Tier `Size -> Kernel` Auto-Selection (`KernelSelector` & `--auto`)**: Combines an exact `[dispatch]` lookup table in TOML with an analytical CU-utilization and tile-efficiency heuristic for unseen matrix dimensions.
-4. **Zero-GPU GCN Virtual Machine Simulator**: Emulates AMDGCN instructions, VGPR/SGPR/AccVGPR state, and LDS/VMEM memory models in pure Python—catching register and data-hazard bugs before hardware runs.
-5. **High-Throughput C++ / HIP Runner**: In-process batch benchmarking (`--all`), automatic kernel selection (`--auto`), per-tensor `--alpha` scaling, and hardware validation (`GeneratorRunner`).
+3. **Arbitrary Shape & Parallelism Support (Edge/Tail, Split-K & Stream-K)**:
+   - **Edge Tile Shifting & Vectorized K-Tail**: Boundary workgroups shift their tile coordinates (`m - BM`, `n - BN`) to reuse wide vectorized global loads (`buffer_load_dwordx4`) with epilogue bounds-masking, paired with a hoisted, sub-index batched `tail_k` loop for arbitrary `M, N, K >= 1`.
+   - **Two-Pass Split-K (GSU) & Single-Pass Stream-K**: Supports global K-splitting (`--split-k`) and a Single-Pass **Two-Tile DP+SK Hybrid** Stream-K (`--stream-k`) with a 6-deep ring-buffer fused epilogue reduction.
+4. **Two-Tier Mode-Aware `Size -> Kernel` Auto-Selection (`KernelSelector` & `--auto`)**: Combines a mode-aware `[dispatch]` lookup table (`<kernel>`, `<kernel>|sk`, `<kernel>|gsu=<G>`) in TOML with an analytical CU-utilization and tile-efficiency heuristic for unseen matrix dimensions (see [`tuner/hgemm_mi300x_autotune.py`](tuner/hgemm_mi300x_autotune.py)).
+5. **Zero-GPU GCN Virtual Machine Simulator**: Emulates AMDGCN instructions, VGPR/SGPR/AccVGPR state, and LDS/VMEM memory models in pure Python—catching register and data-hazard bugs before hardware runs.
+6. **High-Throughput C++ / HIP Runner**: In-process batch benchmarking (`--all`), automatic kernel & parallelism selection (`--auto`), per-tensor `--alpha` scaling, and hardware validation (`GeneratorRunner`).
 
 ```mermaid
 graph LR
-    DSL["GemmKernel / GemmKernelBundle (INT8 / FP8 / BF8 / BF16 / FP16 / TF32 / FP32)"] -->|"AST & Scheduler"| GEN["AMDGPU Codegen"]
-    GEN -->|"Instructions"| VM["Python GCN VM Simulator (164 Tests)"]
+    DSL["GemmKernel / GemmKernelBundle (INT8 / FP8 / BF8 / BF16 / FP16 / TF32 / FP32)"] -->|"AST & Scheduler"| GEN["AMDGPU Codegen (DP / Split-K / Stream-K / Edge-Tail)"]
+    GEN -->|"Instructions"| VM["Python GCN VM Simulator (218 Tests)"]
     GEN -->|"Single-Pass clang++"| CO["Bundle .co + .toml ([kernels] + [dispatch])"]
     CO -->|"--auto / KernelSelector"| RUN["GeneratorRunner (HIP)"]
     RUN -->|"Launch"| GPU["AMD Instinct GPU (gfx90a / gfx942)"]
@@ -144,6 +147,22 @@ init-const (0x3c Constant Fill) — Throughput (TFLOPS)
 > | **LDS Issue Stall (`SQ_WAIT_INST_LDS`)** | **1,194,216** | 15,952,293 | **-92.5%** |
 > | **HBM Read Requests (`TCC_EA0_RDREQ`)** | **13,998,744** | 16,151,458 | **-13.3%** |
 > | **Wait Cycles (`SQ_WAIT_ANY`)** | **52,044,734** | 61,243,860 | **-15.0%** |
+
+### Edge / Tail, Split-K & Stream-K Benchmarks (Auto-Tuned 5-Kernel Bundle vs. `hipBLASLt` Best of 5)
+
+Evaluated via [`tuner/hgemm_mi300x_autotune.py`](tuner/hgemm_mi300x_autotune.py) across DP, Two-Pass Split-K (`gsu=2,4,8`), and Single-Pass Stream-K (`--stream-k`) against `hipBLASLt` (best of top 5 heuristic candidates), with `0` validation mismatches across tested shapes.
+
+| Matrix Size (`M x N x K`) | Workload Class | Auto-Tuned Tile & Mode (`init-random`) | `init-random` Ours / `hipBLASLt` (TFLOPS) | `% of hipBLASLt` | `init-const` Ours / `hipBLASLt` (TFLOPS) | `% of hipBLASLt` |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| `8192 x 8192 x 8192` | Aligned Large | `256x224x64` DTVA (`DP`) | 587.0 / 592.5 | **99.1%** | 787.0 / 793.5 | **99.2%** |
+| `4096 x 4096 x 4096` | Aligned Large | `256x224x64` DTVA (`DP` / `Stream-K`) | 556.5 / 597.1 | **93.2%** | 714.0 / 743.0 | **96.1%** |
+| `2048 x 2048 x 2048` | Aligned Medium | `128x128x64` DTVA (`DP`) | 312.7 / 380.1 | 82.3% | 360.2 / 478.8 | 75.2% |
+| `4097 x 4096 x 4096` | Edge M | `256x224x64` DTVA (`Stream-K`) | 429.3 / 459.0 | **93.5%** | 477.7 / 589.9 | 81.0% |
+| `4100 x 4100 x 4096` | Edge M+N | `256x224x64` DTVA (`Stream-K`) | 430.2 / 466.0 | **92.3%** | 503.3 / 561.5 | 89.6% |
+| `4097 x 4097 x 4097` | Edge M+N+K | `128x128x64` `std_sgl` (`DP`) | 264.3 / 399.7 | 66.1% | 320.8 / 497.3 | 64.5% |
+| `2051 x 2053 x 2055` | Prime Edge+Tail | `128x128x64` `std_sgl` (`DP`) | 241.7 / 291.3 | 83.0% | 271.3 / 379.6 | 71.5% |
+| `1024 x 1024 x 8192` | Deep-K Small | `256x128x64` DTVA (`Split-K=8`) | 252.6 / 329.3 | 76.7% | 309.4 / 435.9 | 71.0% |
+| `2048 x 2048 x 8192` | Deep-K Medium | `256x128x64` DTVA (`Split-K=2`) | 390.8 / 477.9 | 81.8% | 432.0 / 603.1 | 71.6% |
 
 ---
 
