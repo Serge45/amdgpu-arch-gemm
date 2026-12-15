@@ -263,3 +263,56 @@ def test_tail_k_clang_compile_hgemm_and_fp8():
     with tempfile.TemporaryDirectory() as tmpdir:
         assert k_hgemm.compile(tmpdir) == 0
         assert k_fp8.compile(tmpdir) == 0
+
+
+def test_tail_k_hgemm_tn_vec_and_partial():
+    # K=101 with depth_k=64 -> K_rem=37 = 2*16 + 5 (exercises both full-k_mfma dwordx2 and partial batched loads)
+    cfg = GemmSolutionConfig(
+        a_type=DataType.FP16,
+        b_type=DataType.FP16,
+        cd_type=DataType.FP32,
+        scalar_type=DataType.FP32,
+        mfma=(16, 16, 1, 16),
+        wave_group=(1, 1),
+        wave_tiling=(2, 2),
+        depth_k=64,
+        trans_a=True,
+        trans_b=False,
+        vmem_stage=1,
+        single_buffer_lds=False,
+        vector_ds_read=True,
+        ds_read_b128=True,
+    )
+    opt = GemmOptimizations(1, scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE)
+    opt.plr = 1
+    opt.gw = 1
+    _run_vm_gemm(32, 32, 101, cfg, opt, np.float16, np.float32)
+
+
+def test_tail_k_assembly_batched_and_vec():
+    k = GemmKernel(name="tail_k_asm_check", target=GFX942)
+    k.set_inputs(
+        A=Tensor((256, 64), DataType.FP16, LayoutType.ROW_MAJOR),
+        B=Tensor((64, 224), DataType.FP16, LayoutType.COL_MAJOR),
+        C=Tensor((256, 224), DataType.FP16, LayoutType.COL_MAJOR),
+    ).set_transposes(True, False).set_tiling((256, 224, 64), (4, 1), (4, 14)).bind_atoms(
+        mma=MFMA_F32_16x16x16_F16()
+    ).set_schedule(
+        vmem_stages=1,
+        single_buffer_lds=False,
+        barrier_reduction=True,
+        vector_ds_read=True,
+        ds_read_b128=True,
+        direct_to_vgpr_a=True,
+        lds_pad_b=16,
+        lds_block_size_per_pad_b=256,
+        vwb=2,
+        dtva_pgr2=True,
+        scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
+    )
+    asm = k.generate_assembly()
+    start = asm.index(".L_tail_k_asm_check_tail_k_loop:")
+    end = asm.index(".L_tail_k_asm_check_tail_k_done:")
+    tail_section = asm[start:end]
+    assert "buffer_load_dwordx2" in tail_section
+    assert tail_section.count("s_waitcnt vmcnt(0)") <= 4
