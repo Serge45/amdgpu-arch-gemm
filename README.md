@@ -2,7 +2,7 @@
 
 ![Arch](https://img.shields.io/badge/AMD_CDNA-CDNA_2_(gfx90a)_%7C_CDNA_3_(gfx942)-ED1C24?style=flat-square)
 ![Precision](https://img.shields.io/badge/Precision-INT8_%7C_FP8%2FBF8_%7C_BF16_%7C_FP16_%7C_TF32_%7C_FP32-0071C5?style=flat-square)
-![Tests](https://img.shields.io/badge/Unit_Tests-218_Passed-2EA44F?style=flat-square)
+![Tests](https://img.shields.io/badge/Unit_Tests-219_Passed-2EA44F?style=flat-square)
 ![Simulator](https://img.shields.io/badge/Verification-Zero--GPU_Python_VM-8A2BE2?style=flat-square)
 
 An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and HIP runner for high-performance GEMM kernels on **AMD Instinct** GPUs (`gfx90a` and `gfx942`), supporting **INT8**, **FP8 (`E4M3FNUZ`)**, **BF8 (`E5M2FNUZ`)**, **mixed FP8/BF8**, **BF16**, **FP16**, **TF32 (`XF32`)**, **FP32**, **FP16/BF16/INT32 output epilogues**, and **fused activations (`ReLU`, `SiLU`, `GELU`)**.
@@ -40,7 +40,7 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 ```mermaid
 graph LR
     DSL["GemmKernel / GemmKernelBundle (INT8 / FP8 / BF8 / BF16 / FP16 / TF32 / FP32)"] -->|"AST & Scheduler"| GEN["AMDGPU Codegen (DP / Split-K / Stream-K / Edge-Tail)"]
-    GEN -->|"Instructions"| VM["Python GCN VM Simulator (218 Tests)"]
+    GEN -->|"Instructions"| VM["Python GCN VM Simulator (219 Tests)"]
     GEN -->|"Single-Pass clang++"| CO["Bundle .co + .toml ([kernels] + [dispatch])"]
     CO -->|"--auto / KernelSelector"| RUN["GeneratorRunner (HIP)"]
     RUN -->|"Launch"| GPU["AMD Instinct GPU (gfx90a / gfx942)"]
@@ -148,7 +148,7 @@ init-const (0x3c Constant Fill) — Throughput (TFLOPS)
 > | **HBM Read Requests (`TCC_EA0_RDREQ`)** | **13,998,744** | 16,151,458 | **-13.3%** |
 > | **Wait Cycles (`SQ_WAIT_ANY`)** | **52,044,734** | 61,243,860 | **-15.0%** |
 
-### Edge / Tail, Split-K & Stream-K Benchmarks (Auto-Tuned 5-Kernel Bundle vs. `hipBLASLt` Best of 5)
+### Edge / Tail, Split-K & Stream-K Benchmarks (Auto-Tuned 6-Kernel Bundle vs. `hipBLASLt` Best of 5)
 
 Evaluated via [`tuner/hgemm_mi300x_autotune.py`](tuner/hgemm_mi300x_autotune.py) across DP, Two-Pass Split-K (`gsu=2,4,8`), and Single-Pass Stream-K (`--stream-k`) against `hipBLASLt` (best of top 5 heuristic candidates), with `0` validation mismatches across tested shapes.
 
@@ -159,7 +159,7 @@ Evaluated via [`tuner/hgemm_mi300x_autotune.py`](tuner/hgemm_mi300x_autotune.py)
 | `2048 x 2048 x 2048` | Aligned Medium | `128x128x64` DTVA (`DP`) | 312.7 / 380.1 | 82.3% | 360.2 / 478.8 | 75.2% |
 | `4097 x 4096 x 4096` | Edge M | `256x224x64` DTVA (`Stream-K`) | 429.3 / 459.0 | **93.5%** | 477.7 / 589.9 | 81.0% |
 | `4100 x 4100 x 4096` | Edge M+N | `256x224x64` DTVA (`Stream-K`) | 430.2 / 466.0 | **92.3%** | 503.3 / 561.5 | 89.6% |
-| `4097 x 4097 x 4097` | Edge M+N+K | `128x128x64` `std_sgl` (`DP`) | 264.3 / 399.7 | 66.1% | 320.8 / 497.3 | 64.5% |
+| `4097 x 4097 x 4097` | Edge M+N+K | `256x128x64` `std_sgl` (`DP`) | 324.4 / 399.7 | **81.2%** | 390.5 / 497.3 | **78.5%** |
 | `2051 x 2053 x 2055` | Prime Edge+Tail | `128x128x64` `std_sgl` (`DP`) | 241.7 / 291.3 | 83.0% | 271.3 / 379.6 | 71.5% |
 | `1024 x 1024 x 8192` | Deep-K Small | `256x128x64` DTVA (`Split-K=8`) | 252.6 / 329.3 | 76.7% | 309.4 / 435.9 | 71.0% |
 | `2048 x 2048 x 8192` | Deep-K Medium | `256x128x64` DTVA (`Split-K=2`) | 390.8 / 477.9 | 81.8% | 432.0 / 603.1 | 71.6% |

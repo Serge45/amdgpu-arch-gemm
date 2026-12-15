@@ -79,7 +79,7 @@ def build_bundle(output_dir: str, bundle_name: str = "mi300x_hgemm_tn_bundle") -
         )
         return k
 
-    def make_std_sgl_kernel(name: str, m: int, n: int, wg: Tuple[int, int], wt: Tuple[int, int], wgm: int, wgm_xcc: int) -> GemmKernel:
+    def make_std_sgl_kernel(name: str, m: int, n: int, wg: Tuple[int, int], wt: Tuple[int, int], wgm: int, wgm_xcc: int, disperse_reads: bool = False) -> GemmKernel:
         k = GemmKernel(name=name, target=GFX942)
         k.set_inputs(
             A=Tensor(shape=(m, 64), dtype=DataType.FP16, layout=LayoutType.COL_MAJOR),
@@ -98,7 +98,7 @@ def build_bundle(output_dir: str, bundle_name: str = "mi300x_hgemm_tn_bundle") -
             vector_ds_read=True,
             ds_read_b128=True,
             direct_to_vgpr_a=False,
-            disperse_reads=False,
+            disperse_reads=disperse_reads,
             lds_pad_a=8,
             lds_pad_b=8,
             scheduling_policy=SchedulingPolicy.COLUMN_PIPELINE,
@@ -111,7 +111,8 @@ def build_bundle(output_dir: str, bundle_name: str = "mi300x_hgemm_tn_bundle") -
     bundle.add(make_dtva_kernel("hgemm_tn_256x224x64_dtva_wgm1_xcc1", 256, 224, (4, 1), (4, 14), wgm=1, wgm_xcc=1))
     bundle.add(make_dtva_kernel("hgemm_tn_256x128x64_dtva_wgm1_xcc1", 256, 128, (4, 1), (4, 8), wgm=1, wgm_xcc=1))
     bundle.add(make_dtva_kernel("hgemm_tn_128x128x64_dtva_wgm8_xcc1", 128, 128, (4, 1), (2, 8), wgm=8, wgm_xcc=1))
-    bundle.add(make_std_sgl_kernel("hgemm_tn_128x128x64_std_sgl_nodisp", 128, 128, (2, 2), (4, 4), wgm=8, wgm_xcc=1))
+    bundle.add(make_std_sgl_kernel("hgemm_tn_256x128x64_std_sgl_disp", 256, 128, (2, 2), (8, 4), wgm=8, wgm_xcc=1, disperse_reads=True))
+    bundle.add(make_std_sgl_kernel("hgemm_tn_128x128x64_std_sgl_nodisp", 128, 128, (2, 2), (4, 4), wgm=8, wgm_xcc=1, disperse_reads=False))
 
     ret = bundle.compile(output_dir)
     if ret != 0:
