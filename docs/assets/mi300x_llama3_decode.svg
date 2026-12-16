@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="490" viewBox="0 0 1100 490" role="img" aria-label="MI300X Meta-Llama-3-8B End-to-End Decode Performance">
+  <defs>
+    <linearGradient id="gradRed" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ed1c24"/>
+      <stop offset="100%" stop-color="#ff4d54"/>
+    </linearGradient>
+    <linearGradient id="gradOrange" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <linearGradient id="gradBlue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="gradRedV" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#b91c1c"/>
+      <stop offset="100%" stop-color="#ff4d54"/>
+    </linearGradient>
+    <linearGradient id="gradOrangeV" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#c2410c"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+  </defs>
+  <rect width="1100" height="490" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+  <text x="28" y="38" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="700">Real Meta-Llama-3-8B-Instruct (32 Layers, BF16) — End-to-End Decode on AMD MI300X</text>
+  <text x="28" y="60" fill="#8b949e" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5">Comparing PyTorch Default SDPA (AOTriton) vs. amdgpu_arch (Split-KV BF16 &amp; FP8 E4M3FNUZ KV-Cache)</text>
+  <rect x="24" y="80" width="520" height="386" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="42" y="108" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700">A. HIP Graph Decode Throughput (tok/s, higher is better)</text>
+  <rect x="42" y="118" width="12" height="12" rx="2" fill="#484f58"/>
+  <text x="59" y="128" fill="#8b949e" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">PyTorch SDPA</text>
+  <rect x="160" y="118" width="12" height="12" rx="2" fill="#ed1c24"/>
+  <text x="177" y="128" fill="#8b949e" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Ours BF16 KV</text>
+  <rect x="278" y="118" width="12" height="12" rx="2" fill="#f97316"/>
+  <text x="295" y="128" fill="#8b949e" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Ours FP8 KV (50% VRAM)</text>
+  <text x="42" y="156" fill="#3b82f6" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">Batch = 1 (Latency-Critical)</text>
+  <text x="42" y="192" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">B=1, S_kv=4096</text>
+  <rect x="156" y="172" width="109.8" height="15" rx="3" fill="#484f58"/>
+  <text x="273.8" y="184" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="500">58.0 tok/s</text>
+  <rect x="156" y="192" width="242.7" height="15" rx="3" fill="url(#gradRed)"/>
+  <text x="406.7" y="204" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">128.2 tok/s  (2.21x)</text>
+  <text x="42" y="252" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">B=1, S_kv=8192</text>
+  <rect x="156" y="222" width="71.7" height="15" rx="3" fill="#484f58"/>
+  <text x="235.7" y="234" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="500">37.9 tok/s</text>
+  <rect x="156" y="242" width="221.5" height="15" rx="3" fill="url(#gradRed)"/>
+  <text x="385.5" y="254" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">117.0 tok/s  (3.09x)</text>
+  <rect x="156" y="262" width="193.1" height="15" rx="3" fill="url(#gradOrange)"/>
+  <text x="357.1" y="274" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">102.0 tok/s  (2.71x)</text>
+  <line x1="42" y1="294" x2="526" y2="294" stroke="#21262d" stroke-width="1"/>
+  <text x="42" y="314" fill="#3b82f6" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">Batch = 8 (Throughput)</text>
+  <text x="42" y="350" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">B=8, S_kv=4096</text>
+  <rect x="156" y="330" width="171.6" height="15" rx="3" fill="#484f58"/>
+  <text x="335.6" y="342" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="500">453.2 tok/s</text>
+  <rect x="156" y="350" width="243.3" height="15" rx="3" fill="url(#gradRed)"/>
+  <text x="407.3" y="362" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">642.7 tok/s  (1.42x)</text>
+  <text x="42" y="410" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">B=8, S_kv=8192</text>
+  <rect x="156" y="380" width="113.4" height="15" rx="3" fill="#484f58"/>
+  <text x="277.4" y="392" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="500">299.6 tok/s</text>
+  <rect x="156" y="400" width="179.1" height="15" rx="3" fill="url(#gradRed)"/>
+  <text x="343.1" y="412" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">473.0 tok/s  (1.58x)</text>
+  <rect x="156" y="420" width="179.6" height="15" rx="3" fill="url(#gradOrange)"/>
+  <text x="343.6" y="432" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">474.5 tok/s  (1.57x)</text>
+  <rect x="562" y="80" width="514" height="386" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="580" y="108" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700">B. Why HIP Graph Unlocks 3.09x (B=1, S_kv=8192 Timeline)</text>
+  <text x="580" y="128" fill="#8b949e" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Eager total time = max(CPU Python dispatch, GPU compute)</text>
+  <line x1="584.0" y1="150" x2="584.0" y2="412" stroke="#21262d" stroke-dasharray="3,3"/>
+  <text x="584.0" y="428" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">0ms</text>
+  <line x1="664.4" y1="150" x2="664.4" y2="412" stroke="#21262d" stroke-dasharray="3,3"/>
+  <text x="664.4" y="428" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">5ms</text>
+  <line x1="744.7" y1="150" x2="744.7" y2="412" stroke="#21262d" stroke-dasharray="3,3"/>
+  <text x="744.7" y="428" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">10ms</text>
+  <line x1="825.1" y1="150" x2="825.1" y2="412" stroke="#21262d" stroke-dasharray="3,3"/>
+  <text x="825.1" y="428" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">15ms</text>
+  <line x1="905.4" y1="150" x2="905.4" y2="412" stroke="#21262d" stroke-dasharray="3,3"/>
+  <text x="905.4" y="428" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">20ms</text>
+  <line x1="985.8" y1="150" x2="985.8" y2="412" stroke="#21262d" stroke-dasharray="3,3"/>
+  <text x="985.8" y="428" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">25ms</text>
+  <text x="584" y="162" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700">1. Eager Mode — PyTorch SDPA</text>
+  <text x="1034" y="162" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">20.8 ms (48.1 tok/s)</text>
+  <rect x="584" y="170" width="311.8" height="14" rx="3" fill="#a855f7" opacity="0.85"/>
+  <text x="901.8" y="181" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">CPU Dispatch: 19.4 ms</text>
+  <rect x="584" y="188" width="143.0" height="14" rx="3" fill="#3b82f6"/>
+  <rect x="727.0" y="188" width="191.2" height="14" rx="3" fill="#484f58"/>
+  <text x="924.3" y="199" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">GPU: 8.9ms GEMM + 11.9ms Attn</text>
+  <text x="584" y="226" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700">2. Eager Mode — Ours (C++ TORCH_LIBRARY)</text>
+  <text x="1034" y="226" text-anchor="end" fill="#2ea043" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">19.4 ms (51.6 tok/s | 1.07x)</text>
+  <rect x="584" y="234" width="311.8" height="14" rx="3" fill="#a855f7" opacity="0.85"/>
+  <text x="901.8" y="245" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">CPU Dispatch: 19.4 ms</text>
+  <rect x="584" y="252" width="122.1" height="14" rx="3" fill="#3b82f6"/>
+  <rect x="706.1" y="252" width="22.5" height="14" rx="3" fill="#ed1c24"/>
+  <text x="734.6" y="263" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">GPU: 7.6ms GEMM + 1.4ms Attn</text>
+  <text x="584" y="290" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700">3. HIP Graph — PyTorch SDPA</text>
+  <text x="1034" y="290" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">26.4 ms (37.9 tok/s)</text>
+  <rect x="584" y="298" width="3.0" height="14" rx="3" fill="#a855f7" opacity="0.85"/>
+  <text x="593.0" y="309" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">CPU &lt;0.1ms</text>
+  <rect x="584" y="316" width="223.4" height="14" rx="3" fill="#3b82f6"/>
+  <rect x="807.4" y="316" width="200.9" height="14" rx="3" fill="#484f58"/>
+  <text x="1014.3" y="327" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">GPU: 13.9ms GEMM + 12.5ms Attn</text>
+  <text x="584" y="354" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700">4. HIP Graph — Ours (Split-KV)</text>
+  <text x="1034" y="354" text-anchor="end" fill="#2ea043" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">8.5 ms (117.0 tok/s | 3.09x)</text>
+  <rect x="584" y="362" width="3.0" height="14" rx="3" fill="#a855f7" opacity="0.85"/>
+  <text x="593.0" y="373" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">CPU &lt;0.1ms</text>
+  <rect x="584" y="380" width="115.7" height="14" rx="3" fill="#3b82f6"/>
+  <rect x="699.7" y="380" width="20.9" height="14" rx="3" fill="#ed1c24"/>
+  <text x="726.6" y="391" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">GPU: 7.2ms GEMM + 1.3ms Attn</text>
+  <text x="580" y="452" fill="#8b949e" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">C++ TORCH_LIBRARY beats SDPA in Eager (1.07x); HIP Graph removes CPU wall for 3.09x.</text>
+</svg>

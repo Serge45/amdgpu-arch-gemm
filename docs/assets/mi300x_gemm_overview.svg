@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="420" viewBox="0 0 1100 420" role="img" aria-label="MI300X Multi-Precision GEMM Peak Throughput">
+  <defs>
+    <linearGradient id="gradRed" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ed1c24"/>
+      <stop offset="100%" stop-color="#ff4d54"/>
+    </linearGradient>
+    <linearGradient id="gradOrange" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <linearGradient id="gradBlue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="gradRedV" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#b91c1c"/>
+      <stop offset="100%" stop-color="#ff4d54"/>
+    </linearGradient>
+    <linearGradient id="gradOrangeV" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#c2410c"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+  </defs>
+  <rect width="1100" height="420" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+  <text x="28" y="38" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="700">AMD Instinct MI300X (gfx942) Multi-Precision GEMM Peak Throughput</text>
+  <text x="28" y="60" fill="#8b949e" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5">Hand-scheduled AMDGPU assembly matching/exceeding hipBLASLt (Best of 256) with zero-overhead fused epilogues</text>
+  <rect x="24" y="80" width="1052" height="316" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="44" y="124" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">FP8 (E4M3FNUZ, const / rand)</text>
+  <rect x="289" y="108" width="406.8" height="22" rx="4" fill="url(#gradRed)" opacity="0.35"/>
+  <rect x="289" y="108" width="303.7" height="22" rx="4" fill="url(#gradRed)"/>
+  <text x="707.8" y="124" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">1,513.8 / 1,130.0 TFLOPS (97.4%–104.9% vs hipBLASLt)</text>
+  <text x="44" y="164" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">INT8 (I8 -> FP32 / I32 / BF16)</text>
+  <rect x="289" y="148" width="395.7" height="22" rx="4" fill="url(#gradOrange)" opacity="0.35"/>
+  <rect x="289" y="148" width="395.7" height="22" rx="4" fill="url(#gradOrange)"/>
+  <text x="696.7" y="164" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">1,472.2 TOPS (0 / 16.7M mismatches)</text>
+  <text x="44" y="204" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">BF8 (E5M2FNUZ) &amp; Mixed FP8/BF8</text>
+  <rect x="289" y="188" width="391.6" height="22" rx="4" fill="url(#gradOrange)" opacity="0.35"/>
+  <rect x="289" y="188" width="307.1" height="22" rx="4" fill="url(#gradOrange)"/>
+  <text x="692.6" y="204" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">1,457.2 / 1,142.7 TFLOPS</text>
+  <text x="44" y="244" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">HGEMM FP16 (const / rand)</text>
+  <rect x="289" y="228" width="214.6" height="22" rx="4" fill="url(#gradBlue)" opacity="0.35"/>
+  <rect x="289" y="228" width="162.6" height="22" rx="4" fill="url(#gradBlue)"/>
+  <text x="515.6" y="244" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">798.4 / 605.1 TFLOPS (101.0%–102.9% vs hipBLASLt)</text>
+  <text x="44" y="284" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Fused Epilogue (ReLU/GELU/SiLU)</text>
+  <rect x="289" y="268" width="213.7" height="22" rx="4" fill="url(#gradBlue)" opacity="0.35"/>
+  <rect x="289" y="268" width="213.7" height="22" rx="4" fill="url(#gradBlue)"/>
+  <text x="514.7" y="284" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">795.2 TFLOPS (+0.35%–1.14% fusion overhead)</text>
+  <text x="44" y="324" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">BF16 GEMM (const / rand)</text>
+  <rect x="289" y="308" width="213.0" height="22" rx="4" fill="url(#gradBlue)" opacity="0.35"/>
+  <rect x="289" y="308" width="153.7" height="22" rx="4" fill="url(#gradBlue)"/>
+  <text x="514.0" y="324" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">792.7 / 571.8 TFLOPS</text>
+  <text x="44" y="364" fill="#f0f6fc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">TF32 (XF32) GEMM</text>
+  <rect x="289" y="348" width="92.2" height="22" rx="4" fill="#484f58" opacity="0.35"/>
+  <rect x="289" y="348" width="92.2" height="22" rx="4" fill="#484f58"/>
+  <text x="393.2" y="364" fill="#f0f6fc" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">342.9 TFLOPS</text>
+</svg>
