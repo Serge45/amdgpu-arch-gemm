@@ -1,0 +1,206 @@
+"""End-to-end Llama-3-8B comparison: pytorch_ext vs PyTorch default SDPA (AOTriton)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import torch
+import torch.nn.functional as F
+from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+import pytorch_ext
+
+
+def amdgpu_arch_attention_forward(
+    module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    dropout: float = 0.0,
+    scaling: float | None = None,
+    is_causal: bool | None = None,
+    **kwargs,
+):
+    """HuggingFace attention hook calling pytorch_ext.attention ([B, H, S, D] -> [B, S, H, D])."""
+    seq_q = query.shape[2]
+    causal = (seq_q > 1) if is_causal is None else bool(is_causal)
+    attn_output = pytorch_ext.attention(query, key, value, causal=causal)
+    return attn_output.transpose(1, 2).contiguous(), None
+
+
+def set_attn_impl(model: torch.nn.Module, impl: str) -> None:
+    model.config._attn_implementation = impl
+    for mod in model.modules():
+        cfg = getattr(mod, "config", None)
+        if cfg is not None and hasattr(cfg, "_attn_implementation"):
+            cfg._attn_implementation = impl
+
+
+def bench_cuda_ms(fn, warmup: int, iters: int) -> float:
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(iters):
+        fn()
+    end.record()
+    torch.cuda.synchronize()
+    return start.elapsed_time(end) / iters
+
+
+def build_kv_cache(
+    model: torch.nn.Module, batch: int, seq_kv: int, device: torch.device, dtype: torch.dtype
+) -> DynamicCache:
+    num_layers = model.config.num_hidden_layers
+    num_kv_heads = model.config.num_key_value_heads
+    head_dim = getattr(
+        model.config, "head_dim", model.config.hidden_size // model.config.num_attention_heads
+    )
+    cache = DynamicCache()
+    for layer_idx in range(num_layers):
+        k = torch.randn(batch, num_kv_heads, seq_kv, head_dim, device=device, dtype=dtype) * 0.1
+        v = torch.randn(batch, num_kv_heads, seq_kv, head_dim, device=device, dtype=dtype) * 0.1
+        cache.update(k, v, layer_idx)
+    return cache
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--model",
+        default="NousResearch/Meta-Llama-3-8B-Instruct",
+        help="HuggingFace model ID",
+    )
+    args = parser.parse_args()
+
+    ALL_ATTENTION_FUNCTIONS["amdgpu_arch"] = amdgpu_arch_attention_forward
+
+    print(f"PyTorch: {torch.__version__}, Device: {torch.cuda.get_device_name(0)}")
+    print(f"HF_HOME: {os.environ.get('HF_HOME')}")
+    print(f"AMDGPU_ARCH_CACHE_DIR: {os.environ.get('AMDGPU_ARCH_CACHE_DIR')}")
+    print(f"Loading model: {args.model} ...")
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model,
+        dtype=torch.bfloat16,
+        device_map="cuda",
+        attn_implementation="sdpa",
+    )
+    model.eval()
+    device = next(model.parameters()).device
+
+    # ------------------------------------------------------------------
+    # Test 1: Real Prompt Greedy Generation & Prefill Logits Equivalence
+    # ------------------------------------------------------------------
+    print("\n=== Test 1: Real Prompt Greedy Generation & Logits Equivalence ===")
+    prompt = "Explain how FlashAttention reduces HBM memory bandwidth in modern GPUs in three concise sentences."
+    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+
+    with torch.inference_mode():
+        set_attn_impl(model, "sdpa")
+        logits_sdpa = model(**inputs, use_cache=False).logits
+        gen_sdpa = model.generate(
+            **inputs, max_new_tokens=64, do_sample=False, pad_token_id=tokenizer.eos_token_id
+        )
+
+        set_attn_impl(model, "amdgpu_arch")
+        logits_ours = model(**inputs, use_cache=False).logits
+        gen_ours = model.generate(
+            **inputs, max_new_tokens=64, do_sample=False, pad_token_id=tokenizer.eos_token_id
+        )
+
+    diff = (logits_ours.float() - logits_sdpa.float()).abs()
+    print(f"Prefill Logits max_diff={diff.max().item():.6f}, mean_diff={diff.mean().item():.6f}")
+    tok_match = (gen_ours == gen_sdpa).sum().item()
+    tok_total = gen_sdpa.numel()
+    print(f"Generated Token ID Exact Match: {tok_match}/{tok_total} ({100.0 * tok_match / tok_total:.1f}%)")
+    print(f"[SDPA]       {tokenizer.decode(gen_sdpa[0], skip_special_tokens=True)!r}")
+    print(f"[amdgpu_arch]{tokenizer.decode(gen_ours[0], skip_special_tokens=True)!r}")
+
+    # ------------------------------------------------------------------
+    # Test 2: End-to-End Llama-3-8B Prefill (TTFT)
+    # ------------------------------------------------------------------
+    print("\n=== Test 2: End-to-End Llama-3-8B Prefill (TTFT) ===")
+    with torch.inference_mode():
+        for B, S in ((1, 2048), (1, 4096)):
+            input_ids = torch.randint(100, 10000, (B, S), device=device, dtype=torch.long)
+            set_attn_impl(model, "sdpa")
+            ms_sdpa = bench_cuda_ms(lambda: model(input_ids=input_ids, use_cache=False), warmup=3, iters=10)
+            set_attn_impl(model, "amdgpu_arch")
+            ms_ours = bench_cuda_ms(lambda: model(input_ids=input_ids, use_cache=False), warmup=3, iters=10)
+            print(
+                f"Prefill B={B} S={S}: "
+                f"SDPA={ms_sdpa:.2f} ms ({B*S/(ms_sdpa/1e3):.0f} tok/s) | "
+                f"Ours={ms_ours:.2f} ms ({B*S/(ms_ours/1e3):.0f} tok/s) | "
+                f"Speedup={ms_sdpa/ms_ours:.2f}x"
+            )
+
+    # ------------------------------------------------------------------
+    # Test 3: End-to-End Llama-3-8B Decode (TPOT / tok/s)
+    # ------------------------------------------------------------------
+    print("\n=== Test 3: End-to-End Llama-3-8B Decode (TPOT / tok/s) ===")
+    with torch.inference_mode():
+        for B, S_kv in ((1, 4096), (1, 8192), (8, 4096), (8, 8192)):
+            cache = build_kv_cache(model, B, S_kv, device, torch.bfloat16)
+            dec_ids = torch.randint(100, 10000, (B, 1), device=device, dtype=torch.long)
+            cache_pos = torch.tensor([S_kv], device=device, dtype=torch.long)
+
+            def run_decode_step():
+                model(
+                    input_ids=dec_ids,
+                    past_key_values=cache,
+                    cache_position=cache_pos,
+                    use_cache=True,
+                )
+                cache.crop(-1)
+
+            set_attn_impl(model, "sdpa")
+            ms_sdpa = bench_cuda_ms(run_decode_step, warmup=5, iters=30)
+            set_attn_impl(model, "amdgpu_arch")
+            ms_ours = bench_cuda_ms(run_decode_step, warmup=5, iters=30)
+            print(
+                f"Decode B={B} S_kv={S_kv}: "
+                f"SDPA={ms_sdpa:.2f} ms/tok ({B/(ms_sdpa/1e3):.1f} tok/s) | "
+                f"Ours={ms_ours:.2f} ms/tok ({B/(ms_ours/1e3):.1f} tok/s) | "
+                f"Speedup={ms_sdpa/ms_ours:.2f}x"
+            )
+            del cache
+            torch.cuda.empty_cache()
+
+    # ------------------------------------------------------------------
+    # Test 4: Isolated 32-Layer Attention Portion Breakdown
+    # ------------------------------------------------------------------
+    print("\n=== Test 4: Isolated 32-Layer Attention Breakdown (S_kv=8192) ===")
+    num_layers = model.config.num_hidden_layers
+    H_q = model.config.num_attention_heads
+    H_kv = model.config.num_key_value_heads
+    D = getattr(model.config, "head_dim", model.config.hidden_size // H_q)
+    with torch.inference_mode():
+        for B in (1, 8):
+            q = torch.randn(B, H_q, 1, D, device=device, dtype=torch.bfloat16)
+            k = torch.randn(B, H_kv, 8192, D, device=device, dtype=torch.bfloat16)
+            v = torch.randn(B, H_kv, 8192, D, device=device, dtype=torch.bfloat16)
+            ms_attn_sdpa = bench_cuda_ms(
+                lambda: [F.scaled_dot_product_attention(q, k, v, enable_gqa=True) for _ in range(num_layers)],
+                warmup=5,
+                iters=20,
+            )
+            ms_attn_ours = bench_cuda_ms(
+                lambda: [pytorch_ext.attention(q, k, v) for _ in range(num_layers)],
+                warmup=5,
+                iters=20,
+            )
+            print(
+                f"32x Attention Decode B={B} S_kv=8192: "
+                f"SDPA={ms_attn_sdpa:.2f} ms | Ours={ms_attn_ours:.2f} ms | "
+                f"Attn Speedup={ms_attn_sdpa/ms_attn_ours:.2f}x"
+            )
+
+
+if __name__ == "__main__":
+    main()
