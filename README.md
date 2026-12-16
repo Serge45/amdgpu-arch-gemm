@@ -2,7 +2,7 @@
 
 ![Arch](https://img.shields.io/badge/AMD_CDNA-CDNA_2_(gfx90a)_%7C_CDNA_3_(gfx942)-ED1C24?style=flat-square)
 ![Precision](https://img.shields.io/badge/Precision-INT8_%7C_FP8%2FBF8_%7C_BF16_%7C_FP16_%7C_TF32_%7C_FP32-0071C5?style=flat-square)
-![Tests](https://img.shields.io/badge/Unit_Tests-219_Passed-2EA44F?style=flat-square)
+![Tests](https://img.shields.io/badge/Unit_Tests-242_Passed-2EA44F?style=flat-square)
 ![Simulator](https://img.shields.io/badge/Verification-Zero--GPU_Python_VM-8A2BE2?style=flat-square)
 
 An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and HIP runner for high-performance GEMM kernels on **AMD Instinct** GPUs (`gfx90a` and `gfx942`), supporting **INT8**, **FP8 (`E4M3FNUZ`)**, **BF8 (`E5M2FNUZ`)**, **mixed FP8/BF8**, **BF16**, **FP16**, **TF32 (`XF32`)**, **FP32**, **FP16/BF16/INT32 output epilogues**, and **fused activations (`ReLU`, `SiLU`, `GELU`)**.
@@ -305,6 +305,10 @@ amdgpu-arch-gemm/
 │   └── generator.py           # Core AST instruction generation & bundle assembly logic
 ├── vm/
 │   └── gcn_virtual_machine.py # Python-based GCN instruction emulator & simulator
+├── pytorch_ext/
+│   ├── __init__.py            # Public PyTorch attention API exports
+│   ├── hip_driver.py          # Zero-build ctypes libamdhip64.so module/launch wrapper
+│   └── ops.py                 # torch.library custom ops, FakeTensor & .co disk cache
 ├── runner/
 │   ├── Utils/                 # TOML and buffer helper headers for HIP
 │   ├── generator_runner.cpp   # C++ driver supporting --auto, --all, --alpha, and validation
@@ -329,6 +333,7 @@ amdgpu-arch-gemm/
     ├── test_wgm_bundle.py     # Workgroup mapping & XCC swizzling tests
     ├── test_flash_attention.py # FlashAttention-2 Forward VM & gfx942 compile tests
     ├── test_flash_decoding.py  # FlashDecoding Split-KV VM & gfx942 compile tests
+    ├── test_pytorch_ops.py    # PyTorch custom op, .co cache & FakeTensor tests
     ├── test_vm.py             # Instruction-level & full GEMM VM emulation tests
     └── ...                    # Atoms, layouts, multi-arch, reg allocator, scheduler, SGEMM
 ```
@@ -345,7 +350,7 @@ amdgpu-arch-gemm/
 - **Hardware Compilation & Execution**: ROCm (`/opt/rocm/llvm/bin/clang++`, `hipcc`) and CMake 3.16+.
 
 ### 2. Running the Test Suite (No GPU Required)
-Run all **239 unit tests** covering instruction-level VM emulation, INT8/FP8/BF8/BF16/HGEMM/TF32/SGEMM/FlashAttention-2 (FP16/BF16/FP8)/FlashDecoding codegen, fused epilogues, FP16/BF16 outputs, schedulers, WGM/XCC, and `KernelSelector`:
+Run all **242+ unit tests** covering instruction-level VM emulation, INT8/FP8/BF8/BF16/HGEMM/TF32/SGEMM/FlashAttention-2 (FP16/BF16/FP8)/FlashDecoding codegen, PyTorch custom op caching, fused epilogues, FP16/BF16 outputs, schedulers, WGM/XCC, and `KernelSelector`:
 ```bash
 PYTHONPATH=. pytest
 ```
@@ -400,3 +405,32 @@ Run single-kernel validation, batch benchmarking, or automatic size-to-kernel se
 # Numerical validation against CPU reference
 ./GeneratorRunner out_bundle/mi300_bundle.co out_bundle/mi300_bundle.toml 8192 8192 8192 1 1 1 <kernel_name> 0.0
 ```
+
+### 5. PyTorch Custom Op (`pytorch_ext`)
+Use our `gfx942` FlashAttention-2 (FP16 / BF16 / FP8 `E4M3FNUZ`) and Two-Pass Split-KV FlashDecoding (FP16 / BF16) kernels directly from PyTorch (`[B, H, S, D]` layout, zero C++ extension build, JIT `.co` disk cache, and `torch.compile(fullgraph=True)` support):
+
+```python
+import torch
+import pytorch_ext
+
+# Unified attention() auto-routes S_q == 1 (FP16/BF16) -> FlashDecoding, else -> FlashAttention-2
+q = torch.randn(2, 32, 4096, 128, device="cuda", dtype=torch.bfloat16)
+k = torch.randn(2, 8, 4096, 128, device="cuda", dtype=torch.bfloat16)
+v = torch.randn(2, 8, 4096, 128, device="cuda", dtype=torch.bfloat16)
+out = pytorch_ext.attention(q, k, v, causal=True)
+
+# FP8 E4M3FNUZ FlashAttention-2 (outputs FP16)
+out_fp8 = pytorch_ext.flash_attention(
+    q.to(torch.float8_e4m3fnuz), k.to(torch.float8_e4m3fnuz), v.to(torch.float8_e4m3fnuz), causal=True
+)
+
+# Decode (S_q == 1) & torch.compile(fullgraph=True)
+compiled_attn = torch.compile(pytorch_ext.attention, fullgraph=True)
+q_dec = torch.randn(1, 32, 1, 128, device="cuda", dtype=torch.bfloat16)
+out_dec = compiled_attn(q_dec, k, v)
+```
+
+End-to-end PyTorch MI300X (`torch.cuda.Event`) vs. `F.scaled_dot_product_attention`:
+- **Prefill BF16** (`B=2, H_q=32, H_kv=8, S=4096, D=128, causal`): `1.090 ms` (**252.1 TFLOPS**, `0.98x` vs. native C++ SDPA)
+- **Prefill FP8** (`B=2, H_q=32, H_kv=8, S=4096, D=128, causal`): `0.688 ms` (**399.6 TFLOPS**, **1.56x** faster than BF16 SDPA)
+- **Decode BF16** (`B=1, H_q=32, H_kv=8, S_kv=8192, D=128`): `0.056 ms` (**602.4 GB/s**, **6.65x** faster than SDPA)
