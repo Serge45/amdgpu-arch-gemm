@@ -163,3 +163,27 @@ def test_flash_attention_compile_mi300x(dtype):
     with tempfile.TemporaryDirectory() as tmpdir:
         ret = compile_fa2_kernel(f"fa2_fwd_d128_{dtype.name.lower()}", cfg, tmpdir)
         assert ret == 0
+
+
+@pytest.mark.parametrize(
+    "block_r,block_c,dtype",
+    [
+        (128, 64, DataType.BF16),
+        (64, 64, DataType.FP8),
+    ],
+)
+def test_flash_attention_large_tile_compile_mi300x(block_r, block_c, dtype):
+    from generator.flash_attention import generate_fa2_assembly
+    cfg = FlashAttentionConfig(
+        head_dim=128, block_r=block_r, block_c=block_c, dtype=dtype, arch="gfx942"
+    )
+    _, meta = generate_fa2_assembly(
+        f"fa2_fwd_d128_r{block_r}_c{block_c}_{dtype.name.lower()}", cfg
+    )
+    accum_off = max((meta.vgpr_count + 3) // 4 * 4, 4)
+    assert accum_off + meta.agpr_count <= 128
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ret = compile_fa2_kernel(
+            f"fa2_fwd_d128_r{block_r}_c{block_c}_{dtype.name.lower()}", cfg, tmpdir
+        )
+        assert ret == 0

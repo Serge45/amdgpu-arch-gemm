@@ -98,6 +98,38 @@ def _float_bits(val: float) -> int:
     return int.from_bytes(struct.pack("f", val), "little")
 
 
+def _emit_lds_ring_mfma(
+    context: GpuContext,
+    alloc_tmp_vgpr,
+    mfma_fn,
+    steps: List[Tuple[int, int]],
+    lds_base_vgpr: int,
+    acc_bases: List[int],
+    b_regs: List[int],
+    lds_offset_fn,
+) -> None:
+    """Execute MFMA sequence with a 4-deep ds_read_b64 LDS prefetch ring buffer."""
+    ring_depth = min(4, len(steps))
+    with alloc_tmp_vgpr(ring_depth * 2) as v_ring_pool:
+        v_frags = [VgprRange(v_ring_pool.index + i * 2, 2) for i in range(ring_depth)]
+        for i in range(ring_depth):
+            a_i, b_i = steps[i]
+            context.ds_read_b64(v_frags[i], Vgpr(lds_base_vgpr), lds_offset_fn(a_i, b_i))
+        for s_idx, (a_idx, b_idx) in enumerate(steps):
+            in_flight_after_this = min(ring_depth - 1, len(steps) - 1 - s_idx)
+            context.s_waitcnt(lgkmcnt=in_flight_after_this)
+            slot = s_idx & 3
+            mfma_fn(
+                AccVgprRange(acc_bases[b_idx], 4),
+                v_frags[slot],
+                VgprRange(b_regs[a_idx], 2),
+                AccVgprRange(acc_bases[b_idx], 4),
+            )
+            if s_idx + ring_depth < len(steps):
+                na, nb = steps[s_idx + ring_depth]
+                context.ds_read_b64(v_frags[slot], Vgpr(lds_base_vgpr), lds_offset_fn(na, nb))
+
+
 @gpu_function
 def flash_attention_fwd(
     context: GpuContext,
@@ -510,8 +542,8 @@ def flash_attention_fwd(
         emit_lds_write_k()
         emit_global_load_kv(s_srd_v, s_kv_start)
 
-        # MFMA1: S^T = K @ Q^T (double-buffered ds_read_b64 + interleaved c_blk)
-        context.comment("MFMA1: S^T = K @ Q^T (double-buffered)")
+        # MFMA1: S^T = K @ Q^T (4-deep LDS prefetch ring buffer)
+        context.comment("MFMA1: S^T = K @ Q^T (4-deep LDS ring)")
         for c_blk in range(num_c_blks):
             for r in range(4):
                 context.v_accvgpr_write_b32(AccVgpr(a_s_acc[c_blk] + r), 0)
@@ -520,31 +552,16 @@ def flash_attention_fwd(
             for d_blk in range(num_d_blks)
             for c_blk in range(num_c_blks)
         ]
-        with alloc_tmp_vgpr(4) as v_k_pool:
-            v_k_frags = [
-                VgprRange(v_k_pool.index, 2),
-                VgprRange(v_k_pool.index + 2, 2),
-            ]
-            d0, c0 = mfma1_steps[0]
-            off0 = c0 * 16 * cfg.lds_stride_bytes + d0 * 16 * 2
-            context.ds_read_b64(v_k_frags[0], Vgpr(v_lds_k_read), off0)
-            for s_idx, (d_blk, c_blk) in enumerate(mfma1_steps):
-                cur_buf = s_idx & 1
-                if s_idx + 1 < len(mfma1_steps):
-                    nd, nc = mfma1_steps[s_idx + 1]
-                    noff = nc * 16 * cfg.lds_stride_bytes + nd * 16 * 2
-                    context.ds_read_b64(
-                        v_k_frags[cur_buf ^ 1], Vgpr(v_lds_k_read), noff
-                    )
-                    context.s_waitcnt(lgkmcnt=1)
-                else:
-                    context.s_waitcnt(lgkmcnt=0)
-                mfma_fn(
-                    AccVgprRange(a_s_acc[c_blk], 4),
-                    v_k_frags[cur_buf],
-                    VgprRange(v_q_reg[d_blk], 2),
-                    AccVgprRange(a_s_acc[c_blk], 4),
-                )
+        _emit_lds_ring_mfma(
+            context,
+            alloc_tmp_vgpr,
+            mfma_fn,
+            mfma1_steps,
+            v_lds_k_read,
+            a_s_acc,
+            v_q_reg,
+            lambda d_blk, c_blk: c_blk * 16 * cfg.lds_stride_bytes + d_blk * 16 * 2,
+        )
         context.s_nop(6)
 
         # Online Softmax
@@ -706,38 +723,23 @@ def flash_attention_fwd(
         emit_global_load_kv(s_srd_k, s_kv_next)
         context.label(lbl("skip_next_k"))
 
-        # MFMA2: O^T += V^T @ P^T (double-buffered ds_read_b64)
-        context.comment("MFMA2: O^T += V^T @ P^T (double-buffered ds_read_b64)")
+        # MFMA2: O^T += V^T @ P^T (4-deep LDS prefetch ring buffer)
+        context.comment("MFMA2: O^T += V^T @ P^T (4-deep LDS ring)")
         mfma2_steps = [
             (c_blk, d_blk)
             for c_blk in range(num_c_blks)
             for d_blk in range(num_d_blks)
         ]
-        with alloc_tmp_vgpr(4) as v_v_pool:
-            v_v_frags = [
-                VgprRange(v_v_pool.index, 2),
-                VgprRange(v_v_pool.index + 2, 2),
-            ]
-            c0, d0 = mfma2_steps[0]
-            off0 = d0 * 16 * cfg.vt_lds_stride_bytes + c0 * 16 * 2
-            context.ds_read_b64(v_v_frags[0], Vgpr(v_lds_v_base), off0)
-            for s_idx, (c_blk, d_blk) in enumerate(mfma2_steps):
-                cur_buf = s_idx & 1
-                if s_idx + 1 < len(mfma2_steps):
-                    nc, nd = mfma2_steps[s_idx + 1]
-                    noff = nd * 16 * cfg.vt_lds_stride_bytes + nc * 16 * 2
-                    context.ds_read_b64(
-                        v_v_frags[cur_buf ^ 1], Vgpr(v_lds_v_base), noff
-                    )
-                    context.s_waitcnt(lgkmcnt=1)
-                else:
-                    context.s_waitcnt(lgkmcnt=0)
-                mfma_fn(
-                    AccVgprRange(a_o_acc[d_blk], 4),
-                    v_v_frags[cur_buf],
-                    VgprRange(v_p_pack[c_blk], 2),
-                    AccVgprRange(a_o_acc[d_blk], 4),
-                )
+        _emit_lds_ring_mfma(
+            context,
+            alloc_tmp_vgpr,
+            mfma_fn,
+            mfma2_steps,
+            v_lds_v_base,
+            a_o_acc,
+            v_p_pack,
+            lambda c_blk, d_blk: d_blk * 16 * cfg.vt_lds_stride_bytes + c_blk * 16 * 2,
+        )
 
         context.s_barrier()
         context.s_mov_b32(Sgpr(s_kv_start), Sgpr(s_kv_next))
@@ -1196,8 +1198,8 @@ def flash_attention_fwd(
         emit_lds_write_k()
         emit_global_load_kv(s_srd_v, s_kv_start)
 
-        # MFMA1: S^T = K @ Q^T (FP8 16x16x32)
-        context.comment("MFMA1 FP8: S^T = K @ Q^T")
+        # MFMA1: S^T = K @ Q^T (FP8 16x16x32, 4-deep LDS ring)
+        context.comment("MFMA1 FP8: S^T = K @ Q^T (4-deep LDS ring)")
         for c_blk in range(num_c_blks):
             for r in range(4):
                 context.v_accvgpr_write_b32(AccVgpr(a_s_acc[c_blk] + r), 0)
@@ -1206,29 +1208,16 @@ def flash_attention_fwd(
             for d_blk in range(num_d_blks_q)
             for c_blk in range(num_c_blks)
         ]
-        with alloc_tmp_vgpr(4) as v_k_pool:
-            v_k_frags = [
-                VgprRange(v_k_pool.index, 2),
-                VgprRange(v_k_pool.index + 2, 2),
-            ]
-            d0, c0 = mfma1_steps[0]
-            off0 = c0 * 16 * cfg.lds_stride_bytes + d0 * 32
-            context.ds_read_b64(v_k_frags[0], Vgpr(v_lds_k_read), off0)
-            for s_idx, (d_blk, c_blk) in enumerate(mfma1_steps):
-                cur_buf = s_idx & 1
-                if s_idx + 1 < len(mfma1_steps):
-                    nd, nc = mfma1_steps[s_idx + 1]
-                    noff = nc * 16 * cfg.lds_stride_bytes + nd * 32
-                    context.ds_read_b64(v_k_frags[cur_buf ^ 1], Vgpr(v_lds_k_read), noff)
-                    context.s_waitcnt(lgkmcnt=1)
-                else:
-                    context.s_waitcnt(lgkmcnt=0)
-                mfma_fn(
-                    AccVgprRange(a_s_acc[c_blk], 4),
-                    v_k_frags[cur_buf],
-                    VgprRange(v_q_reg[d_blk], 2),
-                    AccVgprRange(a_s_acc[c_blk], 4),
-                )
+        _emit_lds_ring_mfma(
+            context,
+            alloc_tmp_vgpr,
+            mfma_fn,
+            mfma1_steps,
+            v_lds_k_read,
+            a_s_acc,
+            v_q_reg,
+            lambda d_blk, c_blk: c_blk * 16 * cfg.lds_stride_bytes + d_blk * 32,
+        )
         context.s_nop(6)
 
         # Online Softmax + P_SCALE=128.0 (+7.0 shift)
@@ -1365,36 +1354,23 @@ def flash_attention_fwd(
         emit_global_load_kv(s_srd_k, s_kv_next)
         context.label(lbl("skip_next_k"))
 
-        # MFMA2: O^T += V^T @ P^T (FP8 16x16x32, double-buffered ds_read_b64)
-        context.comment("MFMA2 FP8: O^T += V^T @ P^T")
+        # MFMA2: O^T += V^T @ P^T (FP8 16x16x32, 4-deep LDS ring)
+        context.comment("MFMA2 FP8: O^T += V^T @ P^T (4-deep LDS ring)")
         mfma2_steps = [
             (c_pair, d_blk)
             for c_pair in range(num_c_pairs)
             for d_blk in range(num_d_blks_o)
         ]
-        with alloc_tmp_vgpr(4) as v_v_pool:
-            v_v_frags = [
-                VgprRange(v_v_pool.index, 2),
-                VgprRange(v_v_pool.index + 2, 2),
-            ]
-            c0, d0 = mfma2_steps[0]
-            off0 = d0 * 16 * cfg.vt_lds_stride_bytes + c0 * 32
-            context.ds_read_b64(v_v_frags[0], Vgpr(v_lds_v_base), off0)
-            for s_idx, (c_pair, d_blk) in enumerate(mfma2_steps):
-                cur_buf = s_idx & 1
-                if s_idx + 1 < len(mfma2_steps):
-                    nc, nd = mfma2_steps[s_idx + 1]
-                    noff = nd * 16 * cfg.vt_lds_stride_bytes + nc * 32
-                    context.ds_read_b64(v_v_frags[cur_buf ^ 1], Vgpr(v_lds_v_base), noff)
-                    context.s_waitcnt(lgkmcnt=1)
-                else:
-                    context.s_waitcnt(lgkmcnt=0)
-                mfma_fn(
-                    AccVgprRange(a_o_acc[d_blk], 4),
-                    v_v_frags[cur_buf],
-                    VgprRange(v_p_pack[c_pair], 2),
-                    AccVgprRange(a_o_acc[d_blk], 4),
-                )
+        _emit_lds_ring_mfma(
+            context,
+            alloc_tmp_vgpr,
+            mfma_fn,
+            mfma2_steps,
+            v_lds_v_base,
+            a_o_acc,
+            v_p_pack,
+            lambda c_pair, d_blk: d_blk * 16 * cfg.vt_lds_stride_bytes + c_pair * 32,
+        )
 
         context.s_barrier()
         context.s_mov_b32(Sgpr(s_kv_start), Sgpr(s_kv_next))

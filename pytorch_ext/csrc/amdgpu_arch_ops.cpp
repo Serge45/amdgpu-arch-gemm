@@ -91,6 +91,8 @@ struct FdWorkspace {
 
 std::unordered_map<std::string, hipModule_t> g_modules;
 hipFunction_t g_fa2_funcs[kMaxDevices][2][3] = {};
+int g_fa2_block_r[kMaxDevices][2][3] = {};
+int g_fa2_block_x[kMaxDevices][2][3] = {};
 hipFunction_t g_fd_split_funcs[kMaxDevices][2][2][3][2] = {};
 hipFunction_t g_fd_reduce_funcs[kMaxDevices][2][2][3][2] = {};
 hipFunction_t g_fd_paged_split_funcs[kMaxDevices][2][2][3][2] = {};
@@ -164,6 +166,8 @@ void register_fa2_kernel(
     int64_t dev_idx,
     int64_t head_dim,
     int64_t dtype_idx,
+    int64_t block_r,
+    int64_t block_x,
     const std::string& co_path,
     const std::string& kernel_name
 ) {
@@ -174,6 +178,8 @@ void register_fa2_kernel(
     hipFunction_t fn = nullptr;
     HIP_DRV_CHECK(hipModuleGetFunction(&fn, mod, kernel_name.c_str()));
     g_fa2_funcs[dev_idx][d_idx][dtype_idx] = fn;
+    g_fa2_block_r[dev_idx][d_idx][dtype_idx] = static_cast<int>(block_r);
+    g_fa2_block_x[dev_idx][d_idx][dtype_idx] = static_cast<int>(block_x);
 }
 
 inline int gqa_group_to_idx(int64_t gqa_group_size) {
@@ -281,11 +287,13 @@ at::Tensor flash_attention_cuda(
     };
 
     hipStream_t stream = at::hip::getCurrentHIPStream(dev_idx).stream();
-    const uint32_t grid_x = static_cast<uint32_t>((seq_q + 63) / 64);
+    const int64_t block_r = g_fa2_block_r[dev_idx][d_idx][dt_idx] > 0 ? g_fa2_block_r[dev_idx][d_idx][dt_idx] : 64;
+    const int64_t block_x = g_fa2_block_x[dev_idx][d_idx][dt_idx] > 0 ? g_fa2_block_x[dev_idx][d_idx][dt_idx] : 256;
+    const uint32_t grid_x = static_cast<uint32_t>((seq_q + block_r - 1) / block_r);
     launch_hip_func(
         fn,
         grid_x, static_cast<uint32_t>(num_heads_q), static_cast<uint32_t>(batch),
-        256, 1, 1,
+        static_cast<uint32_t>(block_x), 1, 1,
         &args, sizeof(args), stream
     );
     return o;

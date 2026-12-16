@@ -157,6 +157,13 @@ _FD_CO_CACHE: dict[
 ] = {}
 
 
+def choose_fa2_tile(head_dim: int, dtype: DataType) -> Tuple[int, int]:
+    """Select (block_r, block_c) tile size for FlashAttention-2 Prefill."""
+    if head_dim == 128 and dtype in (DataType.FP16, DataType.BF16):
+        return (128, 64)
+    return (64, 64)
+
+
 def choose_gqa_group_size(num_heads_q: int, num_heads_kv: int, batch: int = 2) -> int:
     """Return GQA packing factor (4 when batch >= 2 and GQA ratio is divisible by 4, else 1)."""
     if (
@@ -486,8 +493,7 @@ if torch is not None:
                 (batch, num_heads_q, seq_q, head_dim), device=q.device, dtype=out_dtype
             )
 
-            block_r = 64
-            block_c = 64
+            block_r, block_c = choose_fa2_tile(head_dim, data_type)
             co_path, kernel_name = get_or_compile_fa2_co(
                 head_dim=head_dim, dtype=data_type, block_r=block_r, block_c=block_c
             )
@@ -720,9 +726,13 @@ if torch is not None:
         key = (dev_idx, head_dim, q.dtype)
         if key not in _CPP_REGISTERED_FA2:
             data_type, _ = _FA2_DTYPE_MAP[q.dtype]
-            co_path, kernel_name = get_or_compile_fa2_co(head_dim=head_dim, dtype=data_type)
+            block_r, block_c = choose_fa2_tile(head_dim, data_type)
+            block_x = (block_r // 16) * 64
+            co_path, kernel_name = get_or_compile_fa2_co(
+                head_dim=head_dim, dtype=data_type, block_r=block_r, block_c=block_c
+            )
             _CPP_EXT.register_fa2_kernel(
-                dev_idx, head_dim, _CPP_DTYPE_IDX[q.dtype], co_path, kernel_name
+                dev_idx, head_dim, _CPP_DTYPE_IDX[q.dtype], block_r, block_x, co_path, kernel_name
             )
             _CPP_REGISTERED_FA2.add(key)
 
