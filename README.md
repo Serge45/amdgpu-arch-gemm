@@ -456,8 +456,30 @@ Run single-kernel validation, batch benchmarking, or automatic size-to-kernel se
 ./GeneratorRunner out_bundle/mi300_bundle.co out_bundle/mi300_bundle.toml 8192 8192 8192 1 1 1 <kernel_name> 0.0
 ```
 
-### 5. PyTorch Custom Op & FusedLlamaModel (`pytorch_ext`)
-Use our `gfx942` FlashAttention-2 (FP16 / BF16 / FP8 `E4M3FNUZ`), Two-Pass Split-KV FlashDecoding (contiguous & PagedAttention `block_table` + `varlen seq_lens`), and fused Llama-3 kernels directly from PyTorch via a thin C++ `TORCH_LIBRARY` dispatch + JIT `hipcc` fused kernels ([fused_llama_kernels.hip](pytorch_ext/csrc/fused_llama_kernels.hip)) with pure-Python `ctypes` fallback, JIT `.co` disk cache, and `torch.compile(fullgraph=True)` support:
+### 5. Drop-In Release Package (`amdgpu_arch`) & PyTorch Custom Op (`pytorch_ext`)
+Install as a standard package (`pip install -e . --no-build-isolation`) and drop into HuggingFace `transformers` or any PyTorch model with **1 line of code** (automatically falls back to native PyTorch SDPA on unsupported shapes/masks/devices or during training):
+
+```python
+import torch
+import amdgpu_arch
+from transformers import AutoModelForCausalLM
+
+# Option A: Full-stack Llama-3 optimization (3.45x BF16 / 4.07x FP8 end-to-end .generate())
+model = AutoModelForCausalLM.from_pretrained("NousResearch/Meta-Llama-3-8B-Instruct", dtype=torch.bfloat16, device_map="cuda")
+model = amdgpu_arch.optimize(model, fp8=True, fp8_kv=True)  # 198.1 tok/s on MI300X!
+out = model.generate(**inputs, max_new_tokens=64, do_sample=False)
+
+# Option B: HuggingFace Attention-only drop-in (any Llama / Qwen / Mistral / Gemma model)
+model = AutoModelForCausalLM.from_pretrained("...", dtype=torch.bfloat16, attn_implementation="amdgpu_arch")
+
+# Option C: Generic PyTorch SDPA context manager
+with amdgpu_arch.sdpa_kernel():
+    out = any_pytorch_model(x)
+```
+
+Verify your MI300X environment & kernel accuracy in 5 seconds via `amdgpu-arch-doctor` (or `python3 -m amdgpu_arch.doctor`).
+
+Low-level custom op API (`pytorch_ext`):
 
 ```python
 import torch

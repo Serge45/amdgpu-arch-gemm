@@ -1,0 +1,254 @@
+"""HuggingFace-compatible Llama wrapper and one-line `optimize()` entrypoint."""
+
+from __future__ import annotations
+
+from typing import Any, List, Optional, Tuple
+
+try:
+    import torch
+    import torch.nn as nn
+except ImportError:
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+
+from amdgpu_arch.integrations import is_gfx942_device, register_transformers_attention
+
+
+class _FusedCache:
+    """Lightweight static KV cache compatible with OptimizedLlamaForCausalLM."""
+
+    def __init__(
+        self,
+        k_caches: List[Any],
+        v_caches: List[Any],
+        max_len: int,
+        fp8_kv: bool = False,
+        k_scales: Optional[List[float]] = None,
+        v_scales: Optional[List[float]] = None,
+    ) -> None:
+        self.k_caches = k_caches
+        self.v_caches = v_caches
+        self.max_len = max_len
+        self.seq_len = 0
+        self.fp8_kv = fp8_kv
+        self.k_scales = k_scales
+        self.v_scales = v_scales
+
+    def get_seq_length(self, layer_idx: Optional[int] = 0) -> int:
+        return self.seq_len
+
+    def get_max_cache_shape(self) -> int:
+        return self.max_len
+
+    def crop(self, max_length: int) -> None:
+        if max_length < 0:
+            self.seq_len = max(0, self.seq_len + max_length)
+        else:
+            self.seq_len = min(self.seq_len, max_length)
+
+    def __len__(self) -> int:
+        return len(self.k_caches)
+
+
+if torch is not None and nn is not None:
+
+    class OptimizedLlamaForCausalLM(nn.Module):
+        """Drop-in HuggingFace-compatible wrapper backed by FusedLlamaModel."""
+
+        def __init__(
+            self,
+            hf_model: nn.Module,
+            fp8: bool = False,
+            fp8_kv: bool = False,
+            max_seq_len: int = 16384,
+        ) -> None:
+            super().__init__()
+            from pytorch_ext.llama_fused import FusedLlamaModel
+
+            self.config = hf_model.config
+            self.generation_config = getattr(hf_model, "generation_config", None)
+            first_param = next(hf_model.parameters())
+            self._device = first_param.device
+            self._dtype = first_param.dtype
+            self.fp8 = fp8
+            self.fp8_kv = fp8_kv
+            self.max_seq_len = max_seq_len
+            self._fused = FusedLlamaModel.from_hf(
+                hf_model, max_seq_len=max_seq_len, fp8_weights=fp8
+            )
+
+        @property
+        def device(self) -> torch.device:
+            return self._device
+
+        @property
+        def dtype(self) -> torch.dtype:
+            return self._dtype
+
+        def alloc_cache(self, batch: int, max_len: Optional[int] = None) -> _FusedCache:
+            cap = int(max_len if max_len is not None else self.max_seq_len)
+            kv_dt = (
+                getattr(torch, "float8_e4m3fnuz")
+                if self.fp8_kv
+                else torch.bfloat16
+            )
+            k_caches, v_caches = self._fused.alloc_kv_caches(
+                batch, cap, dtype=kv_dt, device=self._device
+            )
+            return _FusedCache(k_caches, v_caches, cap, fp8_kv=self.fp8_kv)
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            past_key_values: Optional[_FusedCache] = None,
+            use_cache: bool = True,
+            **kwargs: Any,
+        ):
+            batch, seq_q = input_ids.shape
+            cache = past_key_values
+            if cache is None:
+                cache = self.alloc_cache(batch, max_len=max(self.max_seq_len, seq_q + 256))
+            pos_offset = cache.seq_len
+            seq_kv_len = pos_offset + seq_q
+            logits = self._fused.forward_step(
+                input_ids,
+                cache.k_caches,
+                cache.v_caches,
+                pos_offset=pos_offset,
+                seq_kv_len=seq_kv_len,
+                k_scales=cache.k_scales,
+                v_scales=cache.v_scales,
+            )
+            cache.seq_len = seq_kv_len
+            try:
+                from transformers.modeling_outputs import CausalLMOutputWithPast
+
+                return CausalLMOutputWithPast(
+                    logits=logits,
+                    past_key_values=cache if use_cache else None,
+                )
+            except ImportError:
+                return logits, cache
+
+        @torch.inference_mode()
+        def generate(
+            self,
+            input_ids: Optional[torch.Tensor] = None,
+            max_new_tokens: int = 64,
+            do_sample: bool = False,
+            temperature: float = 1.0,
+            top_p: float = 1.0,
+            eos_token_id: Optional[int | List[int] | Tuple[int, ...]] = None,
+            **kwargs: Any,
+        ) -> torch.Tensor:
+            if input_ids is None:
+                raise ValueError("input_ids is required for OptimizedLlamaForCausalLM.generate()")
+            batch, prompt_len = input_ids.shape
+            if eos_token_id is None and self.config is not None:
+                eos_token_id = getattr(self.config, "eos_token_id", None)
+            eos_ids: set[int] = set()
+            if isinstance(eos_token_id, int):
+                eos_ids.add(eos_token_id)
+            elif isinstance(eos_token_id, (list, tuple)):
+                eos_ids.update(int(x) for x in eos_token_id)
+
+            cache = self.alloc_cache(batch, max_len=prompt_len + max_new_tokens + 16)
+            logits = self._fused.forward_step(
+                input_ids,
+                cache.k_caches,
+                cache.v_caches,
+                pos_offset=0,
+                seq_kv_len=prompt_len,
+            )
+            cache.seq_len = prompt_len
+
+            def _sample_next(step_logits: torch.Tensor) -> torch.Tensor:
+                last = step_logits[:, -1, :]
+                if not do_sample or temperature <= 0.0:
+                    return last.argmax(dim=-1, keepdim=True)
+                probs = torch.softmax(last.float() / float(temperature), dim=-1)
+                if 0.0 < top_p < 1.0:
+                    sorted_probs, sorted_idx = torch.sort(probs, descending=True, dim=-1)
+                    cum_probs = torch.cumsum(sorted_probs, dim=-1)
+                    remove = cum_probs - sorted_probs > top_p
+                    sorted_probs[remove] = 0.0
+                    sorted_probs.div_(sorted_probs.sum(dim=-1, keepdim=True))
+                    picked = torch.multinomial(sorted_probs, num_samples=1)
+                    return sorted_idx.gather(-1, picked)
+                return torch.multinomial(probs, num_samples=1)
+
+            tokens = [input_ids]
+            next_tok = _sample_next(logits)
+            tokens.append(next_tok)
+
+            if max_new_tokens > 1:
+                finished = torch.zeros(batch, dtype=torch.bool, device=input_ids.device)
+                if eos_ids:
+                    for eid in eos_ids:
+                        finished |= next_tok.squeeze(-1) == eid
+                for _ in range(max_new_tokens - 1):
+                    if eos_ids and bool(finished.all().item()):
+                        break
+                    cur_pos = cache.seq_len
+                    logits = self._fused.forward_step(
+                        next_tok,
+                        cache.k_caches,
+                        cache.v_caches,
+                        pos_offset=cur_pos,
+                        seq_kv_len=cur_pos + 1,
+                    )
+                    cache.seq_len = cur_pos + 1
+                    next_tok = _sample_next(logits)
+                    tokens.append(next_tok)
+                    if eos_ids:
+                        for eid in eos_ids:
+                            finished |= next_tok.squeeze(-1) == eid
+            return torch.cat(tokens, dim=-1)
+
+
+def _is_supported_llama_hf(model: Any) -> bool:
+    if torch is None or not hasattr(model, "model") or not hasattr(model, "lm_head"):
+        return False
+    inner = model.model
+    if not (hasattr(inner, "layers") and hasattr(inner, "embed_tokens") and hasattr(inner, "norm")):
+        return False
+    if len(inner.layers) == 0:
+        return False
+    layer0 = inner.layers[0]
+    if not (hasattr(layer0, "self_attn") and hasattr(layer0, "mlp")):
+        return False
+    attn0 = layer0.self_attn
+    if getattr(attn0.q_proj, "bias", None) is not None:
+        return False
+    try:
+        param = next(model.parameters())
+    except StopIteration:
+        return False
+    return param.is_cuda and param.dtype == torch.bfloat16 and is_gfx942_device(param.device)
+
+
+def optimize(
+    model: Any,
+    fp8: bool = False,
+    fp8_kv: bool = False,
+    max_seq_len: int = 16384,
+) -> Any:
+    """
+    One-line inference optimizer for HuggingFace LLMs on MI300X (gfx942).
+
+    For BF16 Llama-family CausalLMs on gfx942, replaces the model with
+    `OptimizedLlamaForCausalLM` (full RMSNorm/QKV/RoPE+KV/SwiGLU/Skinny-MFMA fusion).
+    For all other models or devices, safely registers and enables `attn_implementation="amdgpu_arch"`
+    with automatic fallback to PyTorch SDPA.
+    """
+    if _is_supported_llama_hf(model):
+        return OptimizedLlamaForCausalLM(
+            model, fp8=fp8, fp8_kv=fp8_kv, max_seq_len=max_seq_len
+        )
+    register_transformers_attention("amdgpu_arch")
+    if hasattr(model, "config"):
+        try:
+            model.config._attn_implementation = "amdgpu_arch"
+        except Exception:
+            pass
+    return model

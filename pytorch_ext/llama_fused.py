@@ -269,7 +269,9 @@ class FusedLlamaModel:
                     attn_out = pytorch_ext.flash_decoding(q, k_in, v_in)
                 attn_flat = attn_out.view(batch, 1, self.num_heads_q * self.head_dim)
             else:
-                attn_out = pytorch_ext.flash_attention(q, k_in, v_in, causal=True)
+                k_fa = (k_in.float() * k_sc).bfloat16() if is_fp8_kv else k_in
+                v_fa = (v_in.float() * v_sc).bfloat16() if is_fp8_kv else v_in
+                attn_out = pytorch_ext.flash_attention(q, k_fa, v_fa, causal=True)
                 attn_flat = attn_out.transpose(1, 2).contiguous().view(
                     batch, seq_q, self.num_heads_q * self.head_dim
                 )
