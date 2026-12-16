@@ -166,6 +166,33 @@ Evaluated via [`tuner/hgemm_mi300x_autotune.py`](tuner/hgemm_mi300x_autotune.py)
 
 ---
 
+## Performance Benchmarks — AMD Instinct MI300X (`gfx942`) FlashAttention-2 Forward
+
+Zero-transpose, register-resident FlashAttention-2 Forward kernel ([`generator/flash_attention.py`](generator/flash_attention.py)) evaluated via [`runner/fa2_runner.cpp`](runner/fa2_runner.cpp) on **AMD Instinct MI300X** (`D=128, B_r=64, B_c=64`, `next_free_vgpr=128` for 4 waves/SIMD) against **PyTorch `F.scaled_dot_product_attention` (`SDPBackend.FLASH_ATTENTION`)**, with `0` validation mismatches across FP16, BF16, MHA, GQA, and unaligned sequence lengths.
+
+* **Key Design Highlights**:
+  * **Zero-Transpose Register-Resident Online Softmax**: Computes $S^T = K Q^T$ via `v_mfma_f32_16x16x16`, reduces row-wise $\max$ and $\sum \exp$ purely in registers using two `ds_bpermute_b32` exchanges (`0` LDS round-trips), packs $P^T$ directly into `v_p_pack`, and accumulates $O^T \mathrel{+}= V^T P^T$.
+  * **Overlapped Global Prefetch & Double-Buffered LDS**: Overlaps asynchronous `V` global loads with `MFMA1 + Softmax`, overlaps next-`K` global loads with `MFMA2`, and double-buffers `ds_read_b64` / `ds_read_u16` with zero-bank-conflict `+4`-element LDS padding (`264`-byte stride).
+  * **Causal Interior-Tile Fast-Path**: Skips per-element `seq_kv` / causal masking on fully interior KV tiles.
+
+| Workload (`B=4, D=128`) | Dtype | SeqLen (`S`) | Causal | Ours (ms / TFLOPS) | PyTorch SDPA (ms / TFLOPS) | `% of SDPA` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| MHA (`H_q=32, H_kv=32`) | **FP16** | `2048` | No | 1.012 / **271.5** | 0.889 / 309.3 | 87.8% |
+| MHA (`H_q=32, H_kv=32`) | **FP16** | `4096` | No | 3.824 / **287.6** | 3.321 / 331.1 | 86.9% |
+| MHA (`H_q=32, H_kv=32`) | **FP16** | `8192` | No | 15.010 / **293.0** | 13.746 / 319.9 | **91.6%** |
+| MHA (`H_q=32, H_kv=32`) | **FP16** | `4096` | Yes | 2.606 / **211.0** | 4.021 / 136.8 | **154.3%** |
+| MHA (`H_q=32, H_kv=32`) | **FP16** | `8192` | Yes | 9.517 / **231.1** | 7.936 / 277.1 | 83.4% |
+| GQA (`H_q=32, H_kv=8`) | **FP16** | `2048` | Yes | 0.680 / **202.3** | 0.626 / 219.6 | **92.1%** |
+| GQA (`H_q=32, H_kv=8`) | **FP16** | `4096` | Yes | 2.258 / **243.5** | 3.977 / 138.3 | **176.1%** |
+| MHA (`H_q=32, H_kv=32`) | **BF16** | `2048` | No | 1.017 / **270.3** | 0.939 / 292.6 | **92.4%** |
+| MHA (`H_q=32, H_kv=32`) | **BF16** | `4096` | No | 3.831 / **287.0** | 3.372 / 326.1 | 88.0% |
+| MHA (`H_q=32, H_kv=32`) | **BF16** | `8192` | No | 15.043 / **292.4** | 14.116 / 311.6 | **93.8%** |
+| MHA (`H_q=32, H_kv=32`) | **BF16** | `4096` | Yes | 2.612 / **210.5** | 2.214 / 248.3 | 84.8% |
+| GQA (`H_q=32, H_kv=8`) | **BF16** | `2048` | Yes | 0.690 / **199.4** | 0.677 / 203.0 | **98.2%** |
+| GQA (`H_q=32, H_kv=8`) | **BF16** | `4096` | Yes | 2.295 / **239.6** | 2.154 / 255.3 | **93.9%** |
+
+---
+
 ## Performance Benchmarks — AMD Instinct MI210 (`gfx90a`) SGEMM
 
 Benchmarked on **AMD Instinct MI210** (CDNA 2 `gfx90a`, 104 Compute Units, 64 GB HBM2e, FP32 MFMA Peak ~45.3 TFLOPS) against **AMD `rocBLAS`**.
@@ -235,13 +262,15 @@ amdgpu-arch-gemm/
 │   ├── target_spec.py         # Target GPU architectures (gfx90a, gfx942)
 │   ├── scheduler.py           # Instruction schedulers (COLUMN_PIPELINE, waitcnt tracking)
 │   ├── reg_allocator.py       # Register allocation & liveness tracking
+│   ├── flash_attention.py     # Zero-transpose FlashAttention-2 Forward (gfx942)
 │   └── generator.py           # Core AST instruction generation & bundle assembly logic
 ├── vm/
 │   └── gcn_virtual_machine.py # Python-based GCN instruction emulator & simulator
 ├── runner/
 │   ├── Utils/                 # TOML and buffer helper headers for HIP
 │   ├── generator_runner.cpp   # C++ driver supporting --auto, --all, --alpha, and validation
-│   └── CMakeLists.txt         # Build definition for the runner
+│   ├── fa2_runner.cpp         # HIP FlashAttention-2 Forward benchmark & validation runner
+│   └── CMakeLists.txt         # Build definition for the runners
 ├── tuner/
 │   └── sgemm_tuner.py         # High-throughput bundled auto-tuner over GEMM configurations
 └── test/
@@ -258,6 +287,7 @@ amdgpu-arch-gemm/
     ├── test_dsl_kernel.py     # GEMM DSL interface unit tests
     ├── test_gfx942.py         # CDNA 3 (gfx942) codegen & VM tests
     ├── test_wgm_bundle.py     # Workgroup mapping & XCC swizzling tests
+    ├── test_flash_attention.py # FlashAttention-2 Forward VM & gfx942 compile tests
     ├── test_vm.py             # Instruction-level & full GEMM VM emulation tests
     └── ...                    # Atoms, layouts, multi-arch, reg allocator, scheduler, SGEMM
 ```
@@ -274,7 +304,7 @@ amdgpu-arch-gemm/
 - **Hardware Compilation & Execution**: ROCm (`/opt/rocm/llvm/bin/clang++`, `hipcc`) and CMake 3.16+.
 
 ### 2. Running the Test Suite (No GPU Required)
-Run all **164 unit tests** covering instruction-level VM emulation, INT8/FP8/BF8/BF16/HGEMM/TF32/SGEMM codegen, fused epilogues, FP16/BF16 outputs, schedulers, WGM/XCC, and `KernelSelector`:
+Run all **228 unit tests** covering instruction-level VM emulation, INT8/FP8/BF8/BF16/HGEMM/TF32/SGEMM/FlashAttention-2 codegen, fused epilogues, FP16/BF16 outputs, schedulers, WGM/XCC, and `KernelSelector`:
 ```bash
 PYTHONPATH=. pytest
 ```
