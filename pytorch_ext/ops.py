@@ -114,6 +114,10 @@ def get_cache_dir() -> str:
     )
 
 
+_FA2_CO_CACHE: dict[tuple[str, int, DataType, int, int, str], Tuple[str, str]] = {}
+_FD_CO_CACHE: dict[tuple[str, int, DataType, int, str], Tuple[str, str, str]] = {}
+
+
 def get_or_compile_fa2_co(
     head_dim: int,
     dtype: DataType,
@@ -124,6 +128,10 @@ def get_or_compile_fa2_co(
 ) -> Tuple[str, str]:
     """Compile (or reuse cached) FlashAttention-2 .co and return (co_path, kernel_name)."""
     out_dir = cache_dir if cache_dir is not None else get_cache_dir()
+    key = (out_dir, head_dim, dtype, block_r, block_c, arch)
+    cached = _FA2_CO_CACHE.get(key)
+    if cached is not None:
+        return cached
     kernel_name = f"fa2_fwd_{dtype.name.lower()}_d{head_dim}_r{block_r}_c{block_c}_{arch}"
     co_path = os.path.join(out_dir, f"{kernel_name}.co")
     if not os.path.isfile(co_path):
@@ -135,7 +143,9 @@ def get_or_compile_fa2_co(
             arch=arch,
         )
         compile_fa2_kernel(kernel_name, cfg, out_dir)
-    return co_path, kernel_name
+    res = (co_path, kernel_name)
+    _FA2_CO_CACHE[key] = res
+    return res
 
 
 def get_or_compile_fd_co(
@@ -147,6 +157,10 @@ def get_or_compile_fd_co(
 ) -> Tuple[str, str, str]:
     """Compile (or reuse cached) FlashDecoding .co and return (co_path, split_name, reduce_name)."""
     out_dir = cache_dir if cache_dir is not None else get_cache_dir()
+    key = (out_dir, head_dim, dtype, num_waves, arch)
+    cached = _FD_CO_CACHE.get(key)
+    if cached is not None:
+        return cached
     prefix = f"fd_{dtype.name.lower()}_d{head_dim}_w{num_waves}_{arch}"
     co_path = os.path.join(out_dir, f"{prefix}.co")
     split_name = "fd_split_kv"
@@ -165,7 +179,9 @@ def get_or_compile_fd_co(
             split_name=split_name,
             reduce_name=reduce_name,
         )
-    return co_path, split_name, reduce_name
+    res = (co_path, split_name, reduce_name)
+    _FD_CO_CACHE[key] = res
+    return res
 
 
 try:
@@ -186,6 +202,10 @@ if torch is not None:
         torch.float16: DataType.FP16,
         torch.bfloat16: DataType.BF16,
     }
+    _FD_WORKSPACE_CACHE: dict[
+        tuple[int, int, int, int, int],
+        Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ] = {}
 
     def _validate_attention_tensors(
         q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, require_decode: bool = False
@@ -298,22 +318,29 @@ if torch is not None:
         k_c = k.contiguous()
         v_c = v.contiguous()
 
-        partial_o = torch.empty(
-            (batch, num_heads_q, splits, head_dim), device=q.device, dtype=torch.float32
-        )
-        partial_m = torch.empty(
-            (batch, num_heads_q, splits), device=q.device, dtype=torch.float32
-        )
-        partial_l = torch.empty(
-            (batch, num_heads_q, splits), device=q.device, dtype=torch.float32
-        )
+        dev_idx = q.device.index if q.device.index is not None else 0
+        ws_key = (dev_idx, batch, num_heads_q, splits, head_dim)
+        ws = _FD_WORKSPACE_CACHE.get(ws_key)
+        if ws is None:
+            partial_o = torch.empty(
+                (batch, num_heads_q, splits, head_dim), device=q.device, dtype=torch.float32
+            )
+            partial_m = torch.empty(
+                (batch, num_heads_q, splits), device=q.device, dtype=torch.float32
+            )
+            partial_l = torch.empty(
+                (batch, num_heads_q, splits), device=q.device, dtype=torch.float32
+            )
+            ws = (partial_o, partial_m, partial_l)
+            _FD_WORKSPACE_CACHE[ws_key] = ws
+        else:
+            partial_o, partial_m, partial_l = ws
         o = torch.empty((batch, num_heads_q, 1, head_dim), device=q.device, dtype=q.dtype)
 
         num_waves = 4
         co_path, split_name, reduce_name = get_or_compile_fd_co(
             head_dim=head_dim, dtype=data_type, num_waves=num_waves
         )
-        dev_idx = q.device.index if q.device.index is not None else 0
         fn_split = get_kernel_function(co_path, split_name, device_idx=dev_idx)
         fn_reduce = get_kernel_function(co_path, reduce_name, device_idx=dev_idx)
 

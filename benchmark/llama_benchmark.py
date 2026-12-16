@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import types
 import torch
 import torch.nn.functional as F
-from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
+from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache, StaticCache
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 import pytorch_ext
@@ -200,6 +201,77 @@ def main() -> None:
                 f"SDPA={ms_attn_sdpa:.2f} ms | Ours={ms_attn_ours:.2f} ms | "
                 f"Attn Speedup={ms_attn_sdpa/ms_attn_ours:.2f}x"
             )
+
+    # ------------------------------------------------------------------
+    # Test 5: HIP Graph (torch.cuda.CUDAGraph) + StaticCache Decode
+    # ------------------------------------------------------------------
+    print("\n=== Test 5: HIP Graph (CUDAGraph) + StaticCache Llama-3-8B Decode ===")
+    with torch.inference_mode():
+        for B, S_kv in ((1, 4096), (1, 8192), (8, 4096), (8, 8192)):
+            torch.manual_seed(42)
+            cache = StaticCache(config=model.config, max_cache_len=S_kv + 1)
+            init_pos = torch.arange(S_kv, device=device, dtype=torch.long)
+            for layer_idx in range(num_layers):
+                k_init = torch.randn(B, H_kv, S_kv, D, device=device, dtype=torch.bfloat16) * 0.1
+                v_init = torch.randn(B, H_kv, S_kv, D, device=device, dtype=torch.bfloat16) * 0.1
+                cache.update(k_init, v_init, layer_idx, cache_kwargs={"cache_position": init_pos})
+
+            def _fixed_slot_update(self, key_states, value_states, *args, **kwargs):
+                self.keys[:, :, -1:, :].copy_(key_states)
+                self.values[:, :, -1:, :].copy_(value_states)
+                return self.keys, self.values
+
+            for layer in cache.layers:
+                layer.update = types.MethodType(_fixed_slot_update, layer)
+
+            dec_ids = torch.randint(100, 10000, (B, 1), device=device, dtype=torch.long)
+            cache_pos = torch.tensor([S_kv], device=device, dtype=torch.long)
+            pos_ids = torch.full((B, 1), S_kv, device=device, dtype=torch.long)
+
+            graph_results = {}
+            for impl in ("sdpa", "amdgpu_arch"):
+                set_attn_impl(model, impl)
+                s = torch.cuda.Stream()
+                s.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(s):
+                    for _ in range(3):
+                        model(
+                            input_ids=dec_ids,
+                            position_ids=pos_ids,
+                            past_key_values=cache,
+                            cache_position=cache_pos,
+                            use_cache=True,
+                        )
+                torch.cuda.current_stream().wait_stream(s)
+
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    out_logits = model(
+                        input_ids=dec_ids,
+                        position_ids=pos_ids,
+                        past_key_values=cache,
+                        cache_position=cache_pos,
+                        use_cache=True,
+                    ).logits
+
+                ms_graph = bench_cuda_ms(lambda: g.replay(), warmup=10, iters=50)
+                graph_results[impl] = (ms_graph, out_logits.detach().clone())
+                del g
+                torch.cuda.synchronize()
+
+            ms_sdpa_g, logits_sdpa_g = graph_results["sdpa"]
+            ms_ours_g, logits_ours_g = graph_results["amdgpu_arch"]
+            max_diff = (logits_ours_g.float() - logits_sdpa_g.float()).abs().max().item()
+            top1_match = (logits_ours_g.argmax(dim=-1) == logits_sdpa_g.argmax(dim=-1)).sum().item()
+            print(
+                f"HIP Graph Decode B={B} S_kv={S_kv}: "
+                f"SDPA={ms_sdpa_g:.2f} ms/tok ({B/(ms_sdpa_g/1e3):.1f} tok/s) | "
+                f"Ours={ms_ours_g:.2f} ms/tok ({B/(ms_ours_g/1e3):.1f} tok/s) | "
+                f"Speedup={ms_sdpa_g/ms_ours_g:.2f}x | "
+                f"max_diff={max_diff:.4f} | top1={top1_match}/{B}"
+            )
+            del cache
+            torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":
