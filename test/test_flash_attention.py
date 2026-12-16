@@ -169,7 +169,7 @@ def test_flash_attention_compile_mi300x(dtype):
     "block_r,block_c,dtype",
     [
         (128, 64, DataType.BF16),
-        (64, 64, DataType.FP8),
+        (128, 64, DataType.FP8),
     ],
 )
 def test_flash_attention_large_tile_compile_mi300x(block_r, block_c, dtype):
