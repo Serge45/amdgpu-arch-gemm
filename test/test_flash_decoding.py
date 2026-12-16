@@ -1,0 +1,180 @@
+import math
+import struct
+
+import numpy as np
+import pytest
+
+from generator.config import DataType
+from generator.flash_decoding import (
+    FlashDecodingConfig,
+    compile_flash_decoding_bundle,
+    default_fd_reduce_arguments,
+    default_fd_split_arguments,
+    flash_decoding_reduce,
+    flash_decoding_split_kv,
+)
+from generator.isa import GpuContext
+from vm.gcn_virtual_machine import GcnVirtualMachine
+
+
+def _fp32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    u32 = arr.astype(np.float32).view(np.uint32)
+    lsb = (u32 >> 16) & 1
+    u32_rounded = u32 + 0x7FFF + lsb
+    return (u32_rounded >> 16).astype(np.uint16)
+
+
+def _bf16_u16_to_fp32(arr: np.ndarray) -> np.ndarray:
+    return (arr.astype(np.uint32) << 16).view(np.float32)
+
+
+def _run_fd_vm(seq_kv: int, head_dim: int, num_splits: int, dtype: DataType) -> None:
+    np.random.seed(123)
+    q_f32 = np.random.uniform(-0.8, 0.8, size=(head_dim,)).astype(np.float32)
+    k_f32 = np.random.uniform(-0.8, 0.8, size=(seq_kv, head_dim)).astype(np.float32)
+    v_f32 = np.random.uniform(-0.8, 0.8, size=(seq_kv, head_dim)).astype(np.float32)
+
+    if dtype == DataType.FP16:
+        q_raw = q_f32.astype(np.float16)
+        k_raw = k_f32.astype(np.float16)
+        v_raw = v_f32.astype(np.float16)
+        q_ref, k_ref, v_ref = (
+            q_raw.astype(np.float32),
+            k_raw.astype(np.float32),
+            v_raw.astype(np.float32),
+        )
+        q_bytes, k_bytes, v_bytes = q_raw.tobytes(), k_raw.tobytes(), v_raw.tobytes()
+    else:
+        q_u16 = _fp32_to_bf16_u16(q_f32)
+        k_u16 = _fp32_to_bf16_u16(k_f32)
+        v_u16 = _fp32_to_bf16_u16(v_f32)
+        q_ref, k_ref, v_ref = (
+            _bf16_u16_to_fp32(q_u16),
+            _bf16_u16_to_fp32(k_u16),
+            _bf16_u16_to_fp32(v_u16),
+        )
+        q_bytes, k_bytes, v_bytes = q_u16.tobytes(), k_u16.tobytes(), v_u16.tobytes()
+
+    scale = 1.0 / math.sqrt(head_dim)
+    scores = (k_ref @ q_ref) * scale
+    scores_max = np.max(scores)
+    probs = np.exp(scores - scores_max)
+    probs = probs / np.sum(probs)
+    ref_o = probs @ v_ref
+
+    q_off = 0
+    k_off = q_off + len(q_bytes)
+    v_off = k_off + len(k_bytes)
+    po_off = v_off + len(v_bytes)
+    po_size = num_splits * head_dim * 4
+    pm_off = po_off + po_size
+    pm_size = num_splits * 4
+    pl_off = pm_off + pm_size
+    pl_size = num_splits * 4
+    o_off = pl_off + pl_size
+    o_size = head_dim * 2
+
+    vmem_bytes = bytearray(o_off + o_size)
+    vmem_bytes[q_off:k_off] = q_bytes
+    vmem_bytes[k_off:v_off] = k_bytes
+    vmem_bytes[v_off:po_off] = v_bytes
+
+    cfg = FlashDecodingConfig(head_dim=head_dim, num_waves=1, dtype=dtype)
+    scale_log2e = scale * math.log2(math.e)
+
+    # Pass 1 across each split_id
+    for split_id in range(num_splits):
+        vm = GcnVirtualMachine(104, 128, 64)
+        for i in range(64):
+            vm.v[0][i] = i
+        vm.s[0] = 0
+        vm.s[1] = 0
+        vm.s[2] = split_id
+        vm.s[3] = 0
+        vm.s[4] = 0
+        kernargs = struct.pack(
+            "<QQQQQQIIIIfI",
+            q_off,
+            k_off,
+            v_off,
+            po_off,
+            pm_off,
+            pl_off,
+            seq_kv,
+            1,
+            1,
+            num_splits,
+            scale_log2e,
+            0,
+        )
+        vm.smem.mem[0 : len(kernargs)] = kernargs
+        vm.vmem.mem = vmem_bytes
+
+        ctx = GpuContext()
+        flash_decoding_split_kv(
+            ctx, "fd_split_kv_vm", "gfx942", cfg, default_fd_split_arguments()
+        )
+        vm.run(ctx)
+        vmem_bytes = vm.vmem.mem
+
+    # Pass 2 (reduce)
+    vm2 = GcnVirtualMachine(104, 128, 64)
+    for i in range(64):
+        vm2.v[0][i] = i
+    vm2.s[0] = 0
+    vm2.s[1] = 0
+    vm2.s[2] = 0
+    vm2.s[3] = 0
+    vm2.s[4] = 0
+    kernargs2 = struct.pack(
+        "<QQQQIIII",
+        po_off,
+        pm_off,
+        pl_off,
+        o_off,
+        1,
+        num_splits,
+        head_dim,
+        0,
+    )
+    vm2.smem.mem[0 : len(kernargs2)] = kernargs2
+    vm2.vmem.mem = vmem_bytes
+
+    ctx2 = GpuContext()
+    flash_decoding_reduce(
+        ctx2, "fd_reduce_vm", "gfx942", cfg, default_fd_reduce_arguments()
+    )
+    vm2.run(ctx2)
+
+    raw_o = bytes(vm2.vmem.mem[o_off : o_off + o_size])
+    if dtype == DataType.FP16:
+        vm_o = np.frombuffer(raw_o, dtype=np.float16).astype(np.float32)
+        atol, rtol = 5e-3, 5e-3
+    else:
+        vm_o = _bf16_u16_to_fp32(np.frombuffer(raw_o, dtype=np.uint16))
+        atol, rtol = 2e-2, 2e-2
+
+    np.testing.assert_allclose(vm_o, ref_o, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize(
+    "seq_kv,head_dim,num_splits,dtype",
+    [
+        (32, 64, 2, DataType.FP16),
+        (27, 128, 3, DataType.FP16),
+        (32, 64, 2, DataType.BF16),
+        (32, 128, 2, DataType.BF16),
+    ],
+)
+def test_flash_decoding_vm(
+    seq_kv: int, head_dim: int, num_splits: int, dtype: DataType
+) -> None:
+    _run_fd_vm(seq_kv, head_dim, num_splits, dtype)
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP16, DataType.BF16])
+def test_flash_decoding_compile_co(tmp_path, dtype: DataType) -> None:
+    cfg = FlashDecodingConfig(head_dim=128, num_waves=4, dtype=dtype)
+    co_path = compile_flash_decoding_bundle(str(tmp_path), cfg, prefix=f"fd_{dtype.name}")
+    with open(co_path, "rb") as f:
+        assert f.read(4) == b"\x7fELF"

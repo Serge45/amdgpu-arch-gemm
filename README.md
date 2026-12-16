@@ -199,6 +199,29 @@ Zero-transpose, register-resident FlashAttention-2 Forward kernel ([`generator/f
 
 ---
 
+## Performance Benchmarks — AMD Instinct MI300X (`gfx942`) FlashDecoding (Split-KV Decode, $S_q = 1$)
+
+Two-pass Split-KV FlashDecoding kernel ([`generator/flash_decoding.py`](generator/flash_decoding.py)) evaluated via [`runner/flash_decoding_runner.cpp`](runner/flash_decoding_runner.cpp) on **AMD Instinct MI300X** (`D=128`, `num_waves=4`, sub-group 16-lane reduction via `ds_bpermute_b32` + cross-subgroup LDS merge + Pass 2 LSE reduction) against **PyTorch `F.scaled_dot_product_attention`**, with `0` validation mismatches across FP16, BF16, GQA, and unaligned `S_kv`.
+
+| Workload (`D=128, S_q=1`) | Dtype | Shape (`B, H_q:H_kv, S_kv`) | Splits | Ours (ms / GB/s) | PyTorch SDPA (ms / GB/s) | Speedup |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: |
+| Llama-3-8B (`B=1`) | **FP16** | `1, 32:8, 4096` | 16 | **0.031** / 537.9 | 0.184 / 91.3 | **5.89x** |
+| Llama-3-8B (`B=1`) | **FP16** | `1, 32:8, 16384` | 16 | **0.074** / 907.1 | 0.720 / 93.2 | **9.74x** |
+| Llama-3-70B (`B=1`) | **FP16** | `1, 64:8, 8192` | 16 | **0.063** / 531.9 | 0.550 / 61.1 | **8.71x** |
+| Qwen2.5-7B (`B=1`) | **FP16** | `1, 28:4, 8192` | 16 | **0.041** / 407.3 | 0.364 / 46.2 | **8.82x** |
+| Llama-3-8B (`B=8`) | **FP16** | `8, 32:8, 4096` | 4 | **0.122** / 1,104.4 | 0.201 / 669.8 | **1.65x** |
+| Llama-3-8B (`B=8`) | **FP16** | `8, 32:8, 8192` | 4 | **0.219** / 1,228.3 | 0.383 / 700.9 | **1.75x** |
+| Llama-3-70B (`B=8`) | **FP16** | `8, 64:8, 8192` | 4 | **0.301** / 891.5 | 0.589 / 455.9 | **1.96x** |
+| Llama-3-8B (`B=1`) | **BF16** | `1, 32:8, 4096` | 16 | **0.031** / 548.8 | 0.188 / 89.6 | **6.13x** |
+| Llama-3-8B (`B=1`) | **BF16** | `1, 32:8, 16384` | 16 | **0.073** / 918.8 | 0.735 / 91.3 | **10.06x** |
+| Llama-3-70B (`B=1`) | **BF16** | `1, 64:8, 8192` | 16 | **0.058** / 578.1 | 0.371 / 90.4 | **6.39x** |
+| Qwen2.5-7B (`B=1`) | **BF16** | `1, 28:4, 8192` | 16 | **0.042** / 399.9 | 0.559 / 30.0 | **13.31x** |
+| Llama-3-8B (`B=8`) | **BF16** | `8, 32:8, 4096` | 4 | **0.106** / 1,272.1 | 0.207 / 647.7 | **1.96x** |
+| Llama-3-8B (`B=8`) | **BF16** | `8, 32:8, 8192` | 4 | **0.203** / **1,323.9** | 0.390 / 688.2 | **1.92x** |
+| Llama-3-70B (`B=8`) | **BF16** | `8, 64:8, 8192` | 4 | **0.289** / 928.5 | 0.619 / 434.0 | **2.14x** |
+
+---
+
 ## Performance Benchmarks — AMD Instinct MI210 (`gfx90a`) SGEMM
 
 Benchmarked on **AMD Instinct MI210** (CDNA 2 `gfx90a`, 104 Compute Units, 64 GB HBM2e, FP32 MFMA Peak ~45.3 TFLOPS) against **AMD `rocBLAS`**.
@@ -269,6 +292,7 @@ amdgpu-arch-gemm/
 │   ├── scheduler.py           # Instruction schedulers (COLUMN_PIPELINE, waitcnt tracking)
 │   ├── reg_allocator.py       # Register allocation & liveness tracking
 │   ├── flash_attention.py     # Zero-transpose FlashAttention-2 Forward (gfx942)
+│   ├── flash_decoding.py      # Two-pass Split-KV FlashDecoding for LLM decode (gfx942)
 │   └── generator.py           # Core AST instruction generation & bundle assembly logic
 ├── vm/
 │   └── gcn_virtual_machine.py # Python-based GCN instruction emulator & simulator
@@ -276,6 +300,7 @@ amdgpu-arch-gemm/
 │   ├── Utils/                 # TOML and buffer helper headers for HIP
 │   ├── generator_runner.cpp   # C++ driver supporting --auto, --all, --alpha, and validation
 │   ├── fa2_runner.cpp         # HIP FlashAttention-2 Forward benchmark & validation runner
+│   ├── flash_decoding_runner.cpp # HIP FlashDecoding Split-KV benchmark & validation runner
 │   └── CMakeLists.txt         # Build definition for the runners
 ├── tuner/
 │   └── sgemm_tuner.py         # High-throughput bundled auto-tuner over GEMM configurations
@@ -294,6 +319,7 @@ amdgpu-arch-gemm/
     ├── test_gfx942.py         # CDNA 3 (gfx942) codegen & VM tests
     ├── test_wgm_bundle.py     # Workgroup mapping & XCC swizzling tests
     ├── test_flash_attention.py # FlashAttention-2 Forward VM & gfx942 compile tests
+    ├── test_flash_decoding.py  # FlashDecoding Split-KV VM & gfx942 compile tests
     ├── test_vm.py             # Instruction-level & full GEMM VM emulation tests
     └── ...                    # Atoms, layouts, multi-arch, reg allocator, scheduler, SGEMM
 ```
@@ -310,7 +336,7 @@ amdgpu-arch-gemm/
 - **Hardware Compilation & Execution**: ROCm (`/opt/rocm/llvm/bin/clang++`, `hipcc`) and CMake 3.16+.
 
 ### 2. Running the Test Suite (No GPU Required)
-Run all **228 unit tests** covering instruction-level VM emulation, INT8/FP8/BF8/BF16/HGEMM/TF32/SGEMM/FlashAttention-2 codegen, fused epilogues, FP16/BF16 outputs, schedulers, WGM/XCC, and `KernelSelector`:
+Run all **234 unit tests** covering instruction-level VM emulation, INT8/FP8/BF8/BF16/HGEMM/TF32/SGEMM/FlashAttention-2/FlashDecoding codegen, fused epilogues, FP16/BF16 outputs, schedulers, WGM/XCC, and `KernelSelector`:
 ```bash
 PYTHONPATH=. pytest
 ```

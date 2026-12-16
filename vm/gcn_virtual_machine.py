@@ -299,7 +299,7 @@ class GcnVirtualMachine:
     ):
         shift_val, val = self._get_v_inst_src_val(shift), self._get_v_inst_src_val(src)
         for i in range(self.wavefront_size):
-            self.v[dst.index][i] = val[i] << shift_val[i]
+            self.v[dst.index][i] = (val[i] << (shift_val[i] & 0x1F)) & 0xFFFFFFFF
 
     def v_lshrrev_b32(
         self, dst: Vgpr, shift: Vgpr | int | float, src: Sgpr | Vgpr | int | float
