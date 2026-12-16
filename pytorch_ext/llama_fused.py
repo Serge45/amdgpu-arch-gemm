@@ -12,10 +12,21 @@ import pytorch_ext
 from pytorch_ext.fused_ops import (
     _ensure_fused_loaded,
     fused_add_rmsnorm,
+    fused_fp8_linear,
     fused_rmsnorm,
     fused_rope_kv_write,
     fused_swiglu,
 )
+
+
+def _quantize_weight_fp8_per_channel(
+    w: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    w_f32 = w.float()
+    scale_1d = (w_f32.abs().amax(dim=-1) / 240.0).clamp(min=1e-6).contiguous()
+    w_fp8 = (w_f32 / scale_1d.unsqueeze(-1)).clamp(-240.0, 240.0).to(torch.float8_e4m3fnuz).contiguous()
+    scale_1xN = scale_1d.view(1, -1).contiguous()
+    return w_fp8, scale_1d, scale_1xN
 
 
 @dataclass
@@ -26,6 +37,14 @@ class FusedLlamaLayerWeights:
     w_o: torch.Tensor
     w_gate_up: torch.Tensor
     w_down: torch.Tensor
+    s_qkv_1d: Optional[torch.Tensor] = None
+    s_qkv_1xN: Optional[torch.Tensor] = None
+    s_o_1d: Optional[torch.Tensor] = None
+    s_o_1xN: Optional[torch.Tensor] = None
+    s_gu_1d: Optional[torch.Tensor] = None
+    s_gu_1xN: Optional[torch.Tensor] = None
+    s_down_1d: Optional[torch.Tensor] = None
+    s_down_1xN: Optional[torch.Tensor] = None
 
 
 class FusedLlamaModel:
@@ -43,6 +62,7 @@ class FusedLlamaModel:
         num_heads_kv: int,
         head_dim: int,
         rms_eps: float,
+        fp8_weights: bool = False,
     ) -> None:
         _ensure_fused_loaded()
         self.embed_tokens = embed_tokens
@@ -56,9 +76,15 @@ class FusedLlamaModel:
         self.num_heads_kv = num_heads_kv
         self.head_dim = head_dim
         self.rms_eps = rms_eps
+        self.fp8_weights = fp8_weights
 
     @classmethod
-    def from_hf(cls, hf_model: torch.nn.Module, max_seq_len: int = 16384) -> "FusedLlamaModel":
+    def from_hf(
+        cls,
+        hf_model: torch.nn.Module,
+        max_seq_len: int = 16384,
+        fp8_weights: bool = False,
+    ) -> "FusedLlamaModel":
         cfg = hf_model.config
         device = next(hf_model.parameters()).device
         num_heads_q = cfg.num_attention_heads
@@ -78,16 +104,42 @@ class FusedLlamaModel:
                 [mlp.gate_proj.weight.data, mlp.up_proj.weight.data],
                 dim=0,
             ).contiguous()
-            layers.append(
-                FusedLlamaLayerWeights(
-                    input_norm_w=layer.input_layernorm.weight.data.contiguous(),
-                    post_attn_norm_w=layer.post_attention_layernorm.weight.data.contiguous(),
-                    w_qkv=w_qkv,
-                    w_o=attn.o_proj.weight.data.contiguous(),
-                    w_gate_up=w_gate_up,
-                    w_down=mlp.down_proj.weight.data.contiguous(),
+            if fp8_weights:
+                qkv_w, s_qkv_1d, s_qkv_1xN = _quantize_weight_fp8_per_channel(w_qkv)
+                o_w, s_o_1d, s_o_1xN = _quantize_weight_fp8_per_channel(attn.o_proj.weight.data)
+                gu_w, s_gu_1d, s_gu_1xN = _quantize_weight_fp8_per_channel(w_gate_up)
+                down_w, s_down_1d, s_down_1xN = _quantize_weight_fp8_per_channel(
+                    mlp.down_proj.weight.data
                 )
-            )
+                layers.append(
+                    FusedLlamaLayerWeights(
+                        input_norm_w=layer.input_layernorm.weight.data.contiguous(),
+                        post_attn_norm_w=layer.post_attention_layernorm.weight.data.contiguous(),
+                        w_qkv=qkv_w,
+                        w_o=o_w,
+                        w_gate_up=gu_w,
+                        w_down=down_w,
+                        s_qkv_1d=s_qkv_1d,
+                        s_qkv_1xN=s_qkv_1xN,
+                        s_o_1d=s_o_1d,
+                        s_o_1xN=s_o_1xN,
+                        s_gu_1d=s_gu_1d,
+                        s_gu_1xN=s_gu_1xN,
+                        s_down_1d=s_down_1d,
+                        s_down_1xN=s_down_1xN,
+                    )
+                )
+            else:
+                layers.append(
+                    FusedLlamaLayerWeights(
+                        input_norm_w=layer.input_layernorm.weight.data.contiguous(),
+                        post_attn_norm_w=layer.post_attention_layernorm.weight.data.contiguous(),
+                        w_qkv=w_qkv,
+                        w_o=attn.o_proj.weight.data.contiguous(),
+                        w_gate_up=w_gate_up,
+                        w_down=mlp.down_proj.weight.data.contiguous(),
+                    )
+                )
 
         with torch.no_grad():
             dummy = torch.empty((1, max_seq_len, head_dim), device=device, dtype=torch.float32)
@@ -107,6 +159,7 @@ class FusedLlamaModel:
             num_heads_kv=num_heads_kv,
             head_dim=head_dim,
             rms_eps=rms_eps,
+            fp8_weights=fp8_weights,
         )
 
     def alloc_kv_caches(
@@ -152,7 +205,11 @@ class FusedLlamaModel:
             k_sc = k_scales[idx] if k_scales is not None else 1.0
             v_sc = v_scales[idx] if v_scales is not None else 1.0
 
-            qkv = F.linear(normed, lw.w_qkv)
+            qkv = (
+                fused_fp8_linear(normed, lw.w_qkv, lw.s_qkv_1d, lw.s_qkv_1xN)
+                if self.fp8_weights
+                else F.linear(normed, lw.w_qkv)
+            )
             q = fused_rope_kv_write(
                 qkv,
                 self.cos_tab,
@@ -192,11 +249,23 @@ class FusedLlamaModel:
                     batch, seq_q, self.num_heads_q * self.head_dim
                 )
 
-            o_proj = F.linear(attn_flat, lw.w_o)
+            o_proj = (
+                fused_fp8_linear(attn_flat, lw.w_o, lw.s_o_1d, lw.s_o_1xN)
+                if self.fp8_weights
+                else F.linear(attn_flat, lw.w_o)
+            )
             normed_mlp = fused_add_rmsnorm(o_proj, residual, lw.post_attn_norm_w, self.rms_eps)
-            gate_up = F.linear(normed_mlp, lw.w_gate_up)
+            gate_up = (
+                fused_fp8_linear(normed_mlp, lw.w_gate_up, lw.s_gu_1d, lw.s_gu_1xN)
+                if self.fp8_weights
+                else F.linear(normed_mlp, lw.w_gate_up)
+            )
             act = fused_swiglu(gate_up)
-            down = F.linear(act, lw.w_down)
+            down = (
+                fused_fp8_linear(act, lw.w_down, lw.s_down_1d, lw.s_down_1xN)
+                if self.fp8_weights
+                else F.linear(act, lw.w_down)
+            )
 
             next_norm_w = (
                 self.layers[idx + 1].input_norm_w

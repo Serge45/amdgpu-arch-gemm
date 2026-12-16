@@ -10,6 +10,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, StaticCache
 
 from pytorch_ext.fused_ops import (
     fused_add_rmsnorm,
+    fused_dynamic_fp8_quant,
+    fused_fp8_linear_gemv,
     fused_rmsnorm,
     fused_rope_kv_write,
     fused_swiglu,
@@ -89,6 +91,29 @@ def verify_fused_kernels(device: torch.device) -> None:
     assert diff_q < 2e-2 and diff_k < 2e-2 and diff_v < 2e-2
     print(f"[PASS] fused_rope_kv_write (BF16): q_diff={diff_q:.6f}, k_diff={diff_k:.6f}, v_diff={diff_v:.6f}")
 
+    # 5. fused_fp8_linear_gemv (M=1 & M=8) and dynamic_fp8_quant + _scaled_mm
+    for M_t, N_t, K_t in ((1, 6144, 4096), (8, 4096, 14336)):
+        xt = torch.randn(M_t, K_t, device=device, dtype=torch.bfloat16) * 0.5
+        wt = torch.randn(N_t, K_t, device=device, dtype=torch.bfloat16) * 0.1
+        sc = (wt.float().abs().amax(dim=-1) / 240.0).clamp(min=1e-6).contiguous()
+        w8 = (wt.float() / sc.unsqueeze(-1)).clamp(-240.0, 240.0).to(torch.float8_e4m3fnuz).contiguous()
+        out_g = fused_fp8_linear_gemv(xt, w8, sc)
+        ref_g = (xt.float() @ (w8.float() * sc.unsqueeze(-1)).t()).bfloat16()
+        diff_g = (out_g.float() - ref_g.float()).abs().max().item()
+        assert torch.allclose(out_g.float(), ref_g.float(), atol=5e-2, rtol=5e-2), f"gemv diff={diff_g}"
+        print(f"[PASS] fused_fp8_linear_gemv M={M_t} N={N_t} K={K_t}: max_diff={diff_g:.6f}")
+
+    xm = torch.randn(64, 4096, device=device, dtype=torch.bfloat16) * 0.5
+    wm = torch.randn(6144, 4096, device=device, dtype=torch.bfloat16) * 0.1
+    scm = (wm.float().abs().amax(dim=-1) / 240.0).clamp(min=1e-6).contiguous()
+    w8m = (wm.float() / scm.unsqueeze(-1)).clamp(-240.0, 240.0).to(torch.float8_e4m3fnuz).contiguous()
+    x8m, sxm = fused_dynamic_fp8_quant(xm)
+    out_mm = torch._scaled_mm(x8m, w8m.t(), scale_a=sxm, scale_b=scm.view(1, -1), out_dtype=torch.bfloat16)
+    ref_mm = ((x8m.float() * sxm) @ (w8m.float() * scm.unsqueeze(-1)).t()).bfloat16()
+    diff_mm = (out_mm.float() - ref_mm.float()).abs().max().item()
+    assert torch.allclose(out_mm.float(), ref_mm.float(), atol=5e-2, rtol=5e-2), f"scaled_mm diff={diff_mm}"
+    print(f"[PASS] fused_dynamic_fp8_quant + _scaled_mm (64x6144x4096): max_diff={diff_mm:.6f}")
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -109,8 +134,9 @@ def main() -> None:
 
     verify_fused_kernels(device)
 
-    fused_model = FusedLlamaModel.from_hf(hf_model, max_seq_len=16384)
-    print("\nLoaded FusedLlamaModel (32 layers, packed W_qkv & W_gate_up).")
+    fused_model = FusedLlamaModel.from_hf(hf_model, max_seq_len=16384, fp8_weights=False)
+    fused_fp8_model = FusedLlamaModel.from_hf(hf_model, max_seq_len=16384, fp8_weights=True)
+    print("\nLoaded FusedLlamaModel (BF16) & FusedLlamaModel (FP8 W8A16/W8A8).")
 
     # ------------------------------------------------------------------
     # Test 2: Real Prompt Greedy Generation & Prefill Logits Match
@@ -131,13 +157,17 @@ def main() -> None:
             inputs["input_ids"], kc_pre, vc_pre, pos_offset=0, seq_kv_len=prompt_len
         )
         gen_fused = fused_model.generate_greedy(inputs["input_ids"], max_new_tokens=64)
+        gen_fp8 = fused_fp8_model.generate_greedy(inputs["input_ids"], max_new_tokens=64)
 
     diff = (fused_logits.float() - hf_logits.float()).abs()
     tok_match = (gen_fused == gen_hf).sum().item()
+    fp8_match = (gen_fp8 == gen_hf).sum().item()
     print(f"Prefill Logits max_diff={diff.max().item():.6f}, mean_diff={diff.mean().item():.6f}")
-    print(f"Generated Token ID Exact Match: {tok_match}/{gen_hf.numel()} ({100.0*tok_match/gen_hf.numel():.1f}%)")
+    print(f"Generated Token ID Exact Match (BF16): {tok_match}/{gen_hf.numel()} ({100.0*tok_match/gen_hf.numel():.1f}%)")
+    print(f"Generated Token ID Exact Match (FP8):  {fp8_match}/{gen_hf.numel()} ({100.0*fp8_match/gen_hf.numel():.1f}%)")
     print(f"[HF SDPA]    {tokenizer.decode(gen_hf[0], skip_special_tokens=True)!r}")
-    print(f"[FusedLlama] {tokenizer.decode(gen_fused[0], skip_special_tokens=True)!r}")
+    print(f"[FusedBF16]  {tokenizer.decode(gen_fused[0], skip_special_tokens=True)!r}")
+    print(f"[FusedFP8]   {tokenizer.decode(gen_fp8[0], skip_special_tokens=True)!r}")
 
     # ------------------------------------------------------------------
     # Test 3: End-to-End Prefill (TTFT)
@@ -153,11 +183,16 @@ def main() -> None:
                 warmup=3,
                 iters=10,
             )
+            ms_fp8_pre = bench_cuda_ms(
+                lambda: fused_fp8_model.forward_step(input_ids, kc, vc, pos_offset=0, seq_kv_len=S),
+                warmup=3,
+                iters=10,
+            )
             print(
                 f"Prefill B={B} S={S}: "
                 f"HF SDPA={ms_sdpa:.2f} ms ({B*S/(ms_sdpa/1e3):.0f} tok/s) | "
-                f"FusedLlama={ms_fused:.2f} ms ({B*S/(ms_fused/1e3):.0f} tok/s) | "
-                f"Speedup={ms_sdpa/ms_fused:.2f}x"
+                f"FusedBF16={ms_fused:.2f} ms ({B*S/(ms_fused/1e3):.0f} tok/s, {ms_sdpa/ms_fused:.2f}x) | "
+                f"FusedFP8={ms_fp8_pre:.2f} ms ({B*S/(ms_fp8_pre/1e3):.0f} tok/s, {ms_sdpa/ms_fp8_pre:.2f}x)"
             )
             del kc, vc
             torch.cuda.empty_cache()
@@ -226,6 +261,13 @@ def main() -> None:
                 warmup=5,
                 iters=30,
             )
+            ms_fp8_eager = bench_cuda_ms(
+                lambda: fused_fp8_model.forward_step(
+                    dec_ids, kc_fp8, vc_fp8, S_kv, S_kv + 1, k_scales=k_scales, v_scales=v_scales
+                ),
+                warmup=5,
+                iters=30,
+            )
 
             # HIP Graph benchmarks
             def _capture_graph(fn):
@@ -261,23 +303,34 @@ def main() -> None:
                     dec_ids, kc_fp8, vc_fp8, S_kv, S_kv + 1, k_scales=k_scales, v_scales=v_scales
                 )
             )
+            ms_w8_bfkv_g, logits_w8_bfkv_g = _capture_graph(
+                lambda: fused_fp8_model.forward_step(dec_ids, kc_bf, vc_bf, S_kv, S_kv + 1)
+            )
+            ms_w8_fp8kv_g, logits_w8_fp8kv_g = _capture_graph(
+                lambda: fused_fp8_model.forward_step(
+                    dec_ids, kc_fp8, vc_fp8, S_kv, S_kv + 1, k_scales=k_scales, v_scales=v_scales
+                )
+            )
 
             diff_bf = (logits_bf_g.float() - logits_hf_g.float()).abs().max().item()
             top1_bf = (logits_bf_g.argmax(-1) == logits_hf_g.argmax(-1)).sum().item()
             diff_fp8 = (logits_fp8_g.float() - logits_hf_g.float()).abs().max().item()
             top1_fp8 = (logits_fp8_g.argmax(-1) == logits_hf_g.argmax(-1)).sum().item()
+            top1_w8_bf = (logits_w8_bfkv_g.argmax(-1) == logits_hf_g.argmax(-1)).sum().item()
+            top1_w8_fp8 = (logits_w8_fp8kv_g.argmax(-1) == logits_hf_g.argmax(-1)).sum().item()
 
             print(
                 f"Eager     B={B} S_kv={S_kv}: "
                 f"HF SDPA={ms_hf_eager:.2f} ms ({B/(ms_hf_eager/1e3):.1f} tok/s) | "
-                f"FusedBF16={ms_fused_eager:.2f} ms ({B/(ms_fused_eager/1e3):.1f} tok/s) | "
-                f"Speedup={ms_hf_eager/ms_fused_eager:.2f}x"
+                f"FusedBF16={ms_fused_eager:.2f} ms ({B/(ms_fused_eager/1e3):.1f} tok/s, {ms_hf_eager/ms_fused_eager:.2f}x) | "
+                f"FusedFP8={ms_fp8_eager:.2f} ms ({B/(ms_fp8_eager/1e3):.1f} tok/s, {ms_hf_eager/ms_fp8_eager:.2f}x)"
             )
             print(
                 f"HIP Graph B={B} S_kv={S_kv}: "
                 f"HF SDPA={ms_hf_g:.2f} ms ({B/(ms_hf_g/1e3):.1f} tok/s) | "
                 f"FusedBF16={ms_fused_bf_g:.2f} ms ({B/(ms_fused_bf_g/1e3):.1f} tok/s, {ms_hf_g/ms_fused_bf_g:.2f}x, top1={top1_bf}/{B}, diff={diff_bf:.3f}) | "
-                f"FusedFP8KV={ms_fused_fp8_g:.2f} ms ({B/(ms_fused_fp8_g/1e3):.1f} tok/s, {ms_hf_g/ms_fused_fp8_g:.2f}x, top1={top1_fp8}/{B}, diff={diff_fp8:.3f})"
+                f"W8+BF16KV={ms_w8_bfkv_g:.2f} ms ({B/(ms_w8_bfkv_g/1e3):.1f} tok/s, {ms_hf_g/ms_w8_bfkv_g:.2f}x, top1={top1_w8_bf}/{B}) | "
+                f"W8+FP8KV={ms_w8_fp8kv_g:.2f} ms ({B/(ms_w8_fp8kv_g/1e3):.1f} tok/s, {ms_hf_g/ms_w8_fp8kv_g:.2f}x, top1={top1_w8_fp8}/{B})"
             )
             del hf_cache, kc_bf, vc_bf, kc_fp8, vc_fp8
             torch.cuda.empty_cache()

@@ -114,3 +114,36 @@ def fused_rope_kv_write(
         k_scale,
         v_scale,
     )
+
+
+def fused_fp8_linear_gemv(
+    x: "torch.Tensor", w_fp8: "torch.Tensor", w_scale: "torch.Tensor"
+) -> "torch.Tensor":
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.fp8_linear_gemv(x, w_fp8, w_scale)
+
+
+def fused_dynamic_fp8_quant(x: "torch.Tensor") -> tuple["torch.Tensor", "torch.Tensor"]:
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.dynamic_fp8_quant(x)
+
+
+def fused_fp8_linear(
+    x: "torch.Tensor",
+    w_fp8: "torch.Tensor",
+    w_scale_1d: "torch.Tensor",
+    w_scale_1xN: "torch.Tensor",
+) -> "torch.Tensor":
+    """FP8 linear layer: fused dynamic row-wise FP8 quant + torch._scaled_mm for all M."""
+    K = x.shape[-1]
+    M = x.numel() // K
+    x_2d = x.view(M, K)
+    x_fp8, x_scale = fused_dynamic_fp8_quant(x_2d)
+    out = torch._scaled_mm(
+        x_fp8,
+        w_fp8.t(),
+        scale_a=x_scale,
+        scale_b=w_scale_1xN,
+        out_dtype=torch.bfloat16,
+    )
+    return out.view(*x.shape[:-1], w_fp8.shape[0])

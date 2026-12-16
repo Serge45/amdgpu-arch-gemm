@@ -13,7 +13,9 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 
 | Architecture & Workload | Peak Throughput / Speedup | vs. Vendor Baseline | Numerical Verification |
 | :--- | :---: | :---: | :---: |
-| **MI300X (`gfx942`) Llama-3-8B `FusedLlamaModel`** (`BF16 / FP8-KV`) | **158.3 / 792.3 tok/s** (`B=1 / B=8`) | **3.22x – 4.05x** (Eager) / **4.37x** (Graph) vs. SDPA | Exact (`83/83` greedy tokens) |
+| **MI300X (`gfx942`) Llama-3-8B `FusedLlamaModel` (BF16)** | **157.7 / 754.9 tok/s** (`B=1 / B=8`) | **3.29x – 4.31x** (Eager) / **4.37x** (Graph) vs. SDPA | Exact (`83/83` greedy tokens) |
+| **MI300X (`gfx942`) Llama-3-8B `FusedLlamaModel` (Full FP8 W8A8+FP8KV)** | **188.1 / 902.1 tok/s** (`B=1 / B=8`) | **3.74x – 5.15x** (Eager) / **5.33x** (Graph) vs. SDPA | Verified (`max_diff <= 0.031` per-layer) |
+| **MI300X (`gfx942`) Llama-3-8B Prefill (TTFT)** (`BF16 / FP8`) | **27,693 / 36,459 tok/s** (`S=4096`) | **1.20x** (BF16) / **1.58x–2.06x** (FP8) vs. SDPA | Verified |
 | **MI300X (`gfx942`) Llama-3-8B Eager Decode** (`C++ TORCH_LIBRARY`) | **51.6 / 416.3 tok/s** (`B=1 / B=8`) | **1.01x – 1.19x** vs. PyTorch SDPA | Exact (`top1` match) |
 | **MI300X (`gfx942`) 32-Layer Attention Decode** (`S_kv=8192`) | **1.30 ms** (`B=1`) / **7.42 ms** (`B=8, FP8 KV`) | **9.57x** (`B=1`) / **1.72x** (`B=8`) vs. SDPA | Exact (`max_diff <= 1.2e-4`) |
 | **MI300X (`gfx942`) FlashAttention-2 Forward** (`FP8 / FP16 / BF16`) | **519.4 / 325.6 / 325.1 TFLOPS** | **1.48x – 3.07x** (FP8) / **96% – 198%** (FP16) vs. SDPA | Exact (`0` mismatches) |
@@ -479,7 +481,6 @@ End-to-end PyTorch MI300X (`torch.cuda.Event`) vs. `F.scaled_dot_product_attenti
 - **Prefill BF16** (`B=2, H_q=32, H_kv=8, S=4096, D=128, causal`): `1.090 ms` (**252.1 TFLOPS**, `0.98x` vs. native C++ SDPA)
 - **Prefill FP8** (`B=2, H_q=32, H_kv=8, S=4096, D=128, causal`): `0.688 ms` (**399.6 TFLOPS**, **1.56x** faster than BF16 SDPA)
 - **Decode BF16** (`B=1, H_q=32, H_kv=8, S_kv=8192, D=128`): `0.056 ms` (**602.4 GB/s**, **6.65x** faster than SDPA)
-- **End-to-End Llama-3-8B Decode (`S_kv=4096 / 8192`)**:
-  - **Eager Mode (C++ `TORCH_LIBRARY`)**: **1.01x – 1.07x** (`B=1`, `50.6 – 51.6 tok/s`) / **1.05x – 1.19x** (`B=8`, `416.3 – 279.9 tok/s`) vs. PyTorch SDPA
-  - **HIP Graph BF16 KV (`B=1 / B=8`, `S_kv=8192`)**: **2.97x–3.09x** (`110–117 tok/s` vs `37–38 tok/s`) / **1.53x–1.58x** (`464–473 tok/s` vs `300–302 tok/s`)
-  - **HIP Graph FP8 `E4M3FNUZ` KV (`B=1 / B=8`, `S_kv=8192`, 50% KV-Cache VRAM)**: **2.69x–2.71x** (`102 tok/s`) / **1.57x** (`474.5 tok/s`, **1.26x–1.34x** faster isolated attention vs BF16 KV)
+- **End-to-End Llama-3-8B Full-Fusion (`FusedLlamaModel`, `S_kv=4096 / 8192`)**:
+  - **BF16 (`W16A16`)**: Eager **157.7 / 753.4 tok/s** (`3.29x–4.31x`), HIP Graph **158.3 / 754.9 tok/s** (`4.37x` at `B=1, 8K`), **83/83 (`100%`)** greedy token match
+  - **Full FP8 (`W8A8` + `FP8 KV`, 50% Weight & KV VRAM)**: Eager **171.9 / 902.1 tok/s** (`3.74x–5.15x`), HIP Graph **188.1 / 856.8 tok/s** (`5.33x` at `B=1, 8K`), Prefill **36,459 tok/s** (`1.58x–2.06x`)
