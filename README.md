@@ -13,7 +13,7 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 
 | Architecture & Workload | Peak Throughput / Speedup | vs. Vendor Baseline | Numerical Verification |
 | :--- | :---: | :---: | :---: |
-| **MI300X (`gfx942`) Llama-3-8B HIP Graph Decode** (`BF16 KV / FP8 KV`) | **128.2 / 642.7 tok/s** (`B=1 / B=8`) | **2.21x – 3.09x** vs. PyTorch SDPA *(50% KV VRAM w/ FP8)* | Exact (`83/83` greedy tokens, `top1=1/1 & 8/8`) |
+| **MI300X (`gfx942`) Llama-3-8B `FusedLlamaModel`** (`BF16 / FP8-KV`) | **158.3 / 792.3 tok/s** (`B=1 / B=8`) | **3.22x – 4.05x** (Eager) / **4.37x** (Graph) vs. SDPA | Exact (`83/83` greedy tokens) |
 | **MI300X (`gfx942`) Llama-3-8B Eager Decode** (`C++ TORCH_LIBRARY`) | **51.6 / 416.3 tok/s** (`B=1 / B=8`) | **1.01x – 1.19x** vs. PyTorch SDPA | Exact (`top1` match) |
 | **MI300X (`gfx942`) 32-Layer Attention Decode** (`S_kv=8192`) | **1.30 ms** (`B=1`) / **7.42 ms** (`B=8, FP8 KV`) | **9.57x** (`B=1`) / **1.72x** (`B=8`) vs. SDPA | Exact (`max_diff <= 1.2e-4`) |
 | **MI300X (`gfx942`) FlashAttention-2 Forward** (`FP8 / FP16 / BF16`) | **519.4 / 325.6 / 325.1 TFLOPS** | **1.48x – 3.07x** (FP8) / **96% – 198%** (FP16) vs. SDPA | Exact (`0` mismatches) |
@@ -341,13 +341,17 @@ amdgpu-arch-gemm/
 ├── vm/
 │   └── gcn_virtual_machine.py # Python-based GCN instruction emulator & simulator
 ├── pytorch_ext/
-│   ├── __init__.py            # Public PyTorch attention API exports
+│   ├── __init__.py            # Public PyTorch attention & FusedLlamaModel exports
 │   ├── csrc/
-│   │   └── amdgpu_arch_ops.cpp # Thin C++ TORCH_LIBRARY dispatch & workspace cache
+│   │   ├── amdgpu_arch_ops.cpp # Thin C++ TORCH_LIBRARY dispatch & workspace cache
+│   │   └── fused_llama_kernels.hip # Fused RMSNorm+Res, SwiGLU & RoPE+KV-Write (BF16/FP8)
+│   ├── fused_ops.py           # JIT hipcc loader for fused Llama HIP kernels
+│   ├── llama_fused.py         # Full-fusion FusedLlamaModel runner (Prefill + Decode)
 │   ├── hip_driver.py          # Zero-build ctypes libamdhip64.so fallback wrapper
 │   └── ops.py                 # torch.library custom ops, FakeTensor & .co disk cache
 ├── benchmark/
-│   └── llama_benchmark.py     # Real Meta-Llama-3-8B Eager & HIP Graph benchmark
+│   ├── llama_benchmark.py     # Real Meta-Llama-3-8B attention-hook benchmark
+│   └── llama_fused_benchmark.py # Phase 1 FusedLlamaModel Eager & HIP Graph benchmark
 ├── docs/
 │   └── assets/                # SVG performance charts for MI300X GEMM & Llama-3-8B
 ├── runner/

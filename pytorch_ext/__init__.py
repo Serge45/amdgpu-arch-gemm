@@ -1,5 +1,9 @@
 """PyTorch custom op bindings for amdgpu-arch-gemm gfx942 attention kernels."""
 
+try:
+    from pytorch_ext.llama_fused import FusedLlamaModel
+except ImportError:
+    FusedLlamaModel = None  # type: ignore[assignment,misc]
 from pytorch_ext.ops import (
     attention,
     choose_num_splits,
@@ -11,6 +15,7 @@ from pytorch_ext.ops import (
 )
 
 __all__ = [
+    "FusedLlamaModel",
     "attention",
     "choose_num_splits",
     "flash_attention",

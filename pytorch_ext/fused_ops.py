@@ -1,0 +1,116 @@
+"""JIT hipcc loader and Python wrappers for fused Llama HIP kernels."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from typing import Optional
+
+from pytorch_ext.ops import get_cache_dir
+
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
+
+_FUSED_LOADED = False
+
+
+def _ensure_fused_loaded() -> None:
+    global _FUSED_LOADED
+    if _FUSED_LOADED:
+        return
+    if torch is None:
+        raise RuntimeError("PyTorch is required for amdgpu_arch_fused ops")
+
+    hip_src = os.path.join(os.path.dirname(__file__), "csrc", "fused_llama_kernels.hip")
+    out_dir = os.path.join(get_cache_dir(), "cpp_ext")
+    os.makedirs(out_dir, exist_ok=True)
+    so_path = os.path.join(out_dir, "amdgpu_arch_fused_ops.so")
+
+    need_build = (not os.path.isfile(so_path)) or (
+        os.path.getmtime(hip_src) > os.path.getmtime(so_path)
+    )
+    if need_build:
+        import sysconfig
+        from torch.utils.cpp_extension import include_paths
+
+        torch_lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
+        cmd = [
+            "/opt/rocm/bin/hipcc",
+            "-shared",
+            "-fPIC",
+            "-O3",
+            "--offload-arch=gfx942",
+            "-DTORCH_API_INCLUDE_EXTENSION_H",
+            "-I",
+            sysconfig.get_path("include"),
+        ]
+        for inc in include_paths():
+            cmd.extend(["-I", inc])
+        cmd.extend(
+            [
+                hip_src,
+                "-o",
+                so_path,
+                f"-L{torch_lib_dir}",
+                "-lc10",
+                "-lc10_hip",
+                "-ltorch",
+                "-ltorch_cpu",
+                "-ltorch_hip",
+                f"-Wl,-rpath,{torch_lib_dir}",
+            ]
+        )
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"hipcc failed compiling fused_llama_kernels.hip:\n{res.stderr}")
+
+    torch.ops.load_library(so_path)
+    _FUSED_LOADED = True
+
+
+def fused_rmsnorm(x: "torch.Tensor", weight: "torch.Tensor", eps: float = 1e-5) -> "torch.Tensor":
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.rmsnorm(x, weight, eps)
+
+
+def fused_add_rmsnorm(
+    x: "torch.Tensor", residual: "torch.Tensor", weight: "torch.Tensor", eps: float = 1e-5
+) -> "torch.Tensor":
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.add_rmsnorm(x, residual, weight, eps)
+
+
+def fused_swiglu(gate_up: "torch.Tensor") -> "torch.Tensor":
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.swiglu(gate_up)
+
+
+def fused_rope_kv_write(
+    qkv: "torch.Tensor",
+    cos: "torch.Tensor",
+    sin: "torch.Tensor",
+    k_cache: "torch.Tensor",
+    v_cache: "torch.Tensor",
+    pos_offset: int,
+    num_heads_q: int,
+    num_heads_kv: int,
+    head_dim: int,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> "torch.Tensor":
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.rope_kv_write(
+        qkv,
+        cos,
+        sin,
+        k_cache,
+        v_cache,
+        pos_offset,
+        num_heads_q,
+        num_heads_kv,
+        head_dim,
+        k_scale,
+        v_scale,
+    )

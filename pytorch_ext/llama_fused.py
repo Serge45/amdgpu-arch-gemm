@@ -1,0 +1,228 @@
+"""Full-fusion BF16 Llama model runner backed by amdgpu_arch FlashAttention/FlashDecoding."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn.functional as F
+
+import pytorch_ext
+from pytorch_ext.fused_ops import (
+    _ensure_fused_loaded,
+    fused_add_rmsnorm,
+    fused_rmsnorm,
+    fused_rope_kv_write,
+    fused_swiglu,
+)
+
+
+@dataclass
+class FusedLlamaLayerWeights:
+    input_norm_w: torch.Tensor
+    post_attn_norm_w: torch.Tensor
+    w_qkv: torch.Tensor
+    w_o: torch.Tensor
+    w_gate_up: torch.Tensor
+    w_down: torch.Tensor
+
+
+class FusedLlamaModel:
+    """Lossless BF16 Llama runner with fused RMSNorm, QKV, RoPE+KV-Write, SwiGLU & FlashDecoding."""
+
+    def __init__(
+        self,
+        embed_tokens: torch.Tensor,
+        lm_head: torch.Tensor,
+        final_norm_w: torch.Tensor,
+        layers: List[FusedLlamaLayerWeights],
+        cos_tab: torch.Tensor,
+        sin_tab: torch.Tensor,
+        num_heads_q: int,
+        num_heads_kv: int,
+        head_dim: int,
+        rms_eps: float,
+    ) -> None:
+        _ensure_fused_loaded()
+        self.embed_tokens = embed_tokens
+        self.lm_head = lm_head
+        self.final_norm_w = final_norm_w
+        self.layers = layers
+        self.cos_tab = cos_tab
+        self.sin_tab = sin_tab
+        self.num_layers = len(layers)
+        self.num_heads_q = num_heads_q
+        self.num_heads_kv = num_heads_kv
+        self.head_dim = head_dim
+        self.rms_eps = rms_eps
+
+    @classmethod
+    def from_hf(cls, hf_model: torch.nn.Module, max_seq_len: int = 16384) -> "FusedLlamaModel":
+        cfg = hf_model.config
+        device = next(hf_model.parameters()).device
+        num_heads_q = cfg.num_attention_heads
+        num_heads_kv = cfg.num_key_value_heads
+        head_dim = getattr(cfg, "head_dim", cfg.hidden_size // num_heads_q)
+        rms_eps = float(getattr(cfg, "rms_norm_eps", 1e-5))
+
+        layers: List[FusedLlamaLayerWeights] = []
+        for layer in hf_model.model.layers:
+            attn = layer.self_attn
+            mlp = layer.mlp
+            w_qkv = torch.cat(
+                [attn.q_proj.weight.data, attn.k_proj.weight.data, attn.v_proj.weight.data],
+                dim=0,
+            ).contiguous()
+            w_gate_up = torch.cat(
+                [mlp.gate_proj.weight.data, mlp.up_proj.weight.data],
+                dim=0,
+            ).contiguous()
+            layers.append(
+                FusedLlamaLayerWeights(
+                    input_norm_w=layer.input_layernorm.weight.data.contiguous(),
+                    post_attn_norm_w=layer.post_attention_layernorm.weight.data.contiguous(),
+                    w_qkv=w_qkv,
+                    w_o=attn.o_proj.weight.data.contiguous(),
+                    w_gate_up=w_gate_up,
+                    w_down=mlp.down_proj.weight.data.contiguous(),
+                )
+            )
+
+        with torch.no_grad():
+            dummy = torch.empty((1, max_seq_len, head_dim), device=device, dtype=torch.float32)
+            pos_ids = torch.arange(max_seq_len, device=device, dtype=torch.long).unsqueeze(0)
+            cos, sin = hf_model.model.rotary_emb(dummy, pos_ids)
+            cos_tab = cos.squeeze(0).float().contiguous()
+            sin_tab = sin.squeeze(0).float().contiguous()
+
+        return cls(
+            embed_tokens=hf_model.model.embed_tokens.weight.data.contiguous(),
+            lm_head=hf_model.lm_head.weight.data.contiguous(),
+            final_norm_w=hf_model.model.norm.weight.data.contiguous(),
+            layers=layers,
+            cos_tab=cos_tab,
+            sin_tab=sin_tab,
+            num_heads_q=num_heads_q,
+            num_heads_kv=num_heads_kv,
+            head_dim=head_dim,
+            rms_eps=rms_eps,
+        )
+
+    def alloc_kv_caches(
+        self,
+        batch: int,
+        max_len: int,
+        dtype: torch.dtype = torch.bfloat16,
+        device: Optional[torch.device] = None,
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        dev = device if device is not None else self.embed_tokens.device
+        k_caches = [
+            torch.empty(
+                (batch, self.num_heads_kv, max_len, self.head_dim), device=dev, dtype=dtype
+            )
+            for _ in range(self.num_layers)
+        ]
+        v_caches = [
+            torch.empty(
+                (batch, self.num_heads_kv, max_len, self.head_dim), device=dev, dtype=dtype
+            )
+            for _ in range(self.num_layers)
+        ]
+        return k_caches, v_caches
+
+    def forward_step(
+        self,
+        input_ids: torch.Tensor,
+        k_caches: Sequence[torch.Tensor],
+        v_caches: Sequence[torch.Tensor],
+        pos_offset: int,
+        seq_kv_len: int,
+        k_scales: Optional[Sequence[float]] = None,
+        v_scales: Optional[Sequence[float]] = None,
+    ) -> torch.Tensor:
+        batch, seq_q = input_ids.shape
+        residual = F.embedding(input_ids, self.embed_tokens)
+        normed = fused_rmsnorm(residual, self.layers[0].input_norm_w, self.rms_eps)
+
+        is_fp8_kv = k_caches[0].dtype == getattr(torch, "float8_e4m3fnuz", None)
+        max_cache_len = k_caches[0].shape[2]
+
+        for idx, lw in enumerate(self.layers):
+            k_sc = k_scales[idx] if k_scales is not None else 1.0
+            v_sc = v_scales[idx] if v_scales is not None else 1.0
+
+            qkv = F.linear(normed, lw.w_qkv)
+            q = fused_rope_kv_write(
+                qkv,
+                self.cos_tab,
+                self.sin_tab,
+                k_caches[idx],
+                v_caches[idx],
+                pos_offset,
+                self.num_heads_q,
+                self.num_heads_kv,
+                self.head_dim,
+                k_sc,
+                v_sc,
+            )
+
+            k_in = (
+                k_caches[idx]
+                if seq_kv_len == max_cache_len
+                else k_caches[idx][:, :, :seq_kv_len, :].contiguous()
+            )
+            v_in = (
+                v_caches[idx]
+                if seq_kv_len == max_cache_len
+                else v_caches[idx][:, :, :seq_kv_len, :].contiguous()
+            )
+
+            if seq_q == 1:
+                if is_fp8_kv:
+                    attn_out = pytorch_ext.flash_decoding_fp8_kv(
+                        q, k_in, v_in, k_scale=k_sc, v_scale=v_sc
+                    )
+                else:
+                    attn_out = pytorch_ext.flash_decoding(q, k_in, v_in)
+                attn_flat = attn_out.view(batch, 1, self.num_heads_q * self.head_dim)
+            else:
+                attn_out = pytorch_ext.flash_attention(q, k_in, v_in, causal=True)
+                attn_flat = attn_out.transpose(1, 2).contiguous().view(
+                    batch, seq_q, self.num_heads_q * self.head_dim
+                )
+
+            o_proj = F.linear(attn_flat, lw.w_o)
+            normed_mlp = fused_add_rmsnorm(o_proj, residual, lw.post_attn_norm_w, self.rms_eps)
+            gate_up = F.linear(normed_mlp, lw.w_gate_up)
+            act = fused_swiglu(gate_up)
+            down = F.linear(act, lw.w_down)
+
+            next_norm_w = (
+                self.layers[idx + 1].input_norm_w
+                if idx + 1 < self.num_layers
+                else self.final_norm_w
+            )
+            normed = fused_add_rmsnorm(down, residual, next_norm_w, self.rms_eps)
+
+        return F.linear(normed, self.lm_head)
+
+    def generate_greedy(self, input_ids: torch.Tensor, max_new_tokens: int) -> torch.Tensor:
+        batch, prompt_len = input_ids.shape
+        k_caches, v_caches = self.alloc_kv_caches(
+            batch, prompt_len + max_new_tokens, dtype=torch.bfloat16, device=input_ids.device
+        )
+        tokens = input_ids.clone()
+        logits = self.forward_step(tokens, k_caches, v_caches, pos_offset=0, seq_kv_len=prompt_len)
+        next_tok = logits[:, -1:, :].argmax(dim=-1)
+        tokens = torch.cat([tokens, next_tok], dim=-1)
+
+        cur_len = prompt_len
+        for _ in range(max_new_tokens - 1):
+            logits = self.forward_step(
+                next_tok, k_caches, v_caches, pos_offset=cur_len, seq_kv_len=cur_len + 1
+            )
+            cur_len += 1
+            next_tok = logits[:, -1:, :].argmax(dim=-1)
+            tokens = torch.cat([tokens, next_tok], dim=-1)
+        return tokens
