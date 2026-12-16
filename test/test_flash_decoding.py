@@ -418,3 +418,146 @@ def test_flash_decoding_paged_compile_co(tmp_path, kv_dtype: DataType) -> None:
     co_path = compile_flash_decoding_bundle(str(tmp_path), cfg, prefix=f"fd_paged_{kv_dtype.name}")
     with open(co_path, "rb") as f:
         assert f.read(4) == b"\x7fELF"
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("kv_dtype", [DataType.BF16, DataType.FP8])
+def test_flash_decoding_gqa4_vm(head_dim: int, kv_dtype: DataType) -> None:
+    rng = np.random.default_rng(77 + head_dim)
+    num_heads_q = 4
+    num_heads_kv = 1
+    seq_kv = 11
+    num_splits = 2
+    dtype = DataType.BF16
+
+    q_f32 = rng.uniform(-0.8, 0.8, size=(num_heads_q, head_dim)).astype(np.float32)
+    k_f32 = rng.uniform(-0.8, 0.8, size=(seq_kv, head_dim)).astype(np.float32)
+    v_f32 = rng.uniform(-0.8, 0.8, size=(seq_kv, head_dim)).astype(np.float32)
+
+    q_u16 = _fp32_to_bf16_u16(q_f32)
+    q_ref = _bf16_u16_to_fp32(q_u16)
+    q_bytes = q_u16.tobytes()
+
+    if kv_dtype == DataType.FP8:
+        k_scale = float(np.max(np.abs(k_f32)) / 200.0)
+        v_scale = float(np.max(np.abs(v_f32)) / 200.0)
+        k_u8 = np.array(
+            [GcnVirtualMachine._pack_fp8_e4m3_fnuz(float(x)) for x in (k_f32 / k_scale).ravel()],
+            dtype=np.uint8,
+        ).reshape(seq_kv, head_dim)
+        v_u8 = np.array(
+            [GcnVirtualMachine._pack_fp8_e4m3_fnuz(float(x)) for x in (v_f32 / v_scale).ravel()],
+            dtype=np.uint8,
+        ).reshape(seq_kv, head_dim)
+        k_bytes = k_u8.tobytes()
+        v_bytes = v_u8.tobytes()
+        k_ref = (
+            np.array([GcnVirtualMachine._unpack_fp8_e4m3_fnuz(int(x)) for x in k_u8.ravel()], dtype=np.float32)
+            .reshape(seq_kv, head_dim)
+            * k_scale
+        )
+        v_ref = (
+            np.array([GcnVirtualMachine._unpack_fp8_e4m3_fnuz(int(x)) for x in v_u8.ravel()], dtype=np.float32)
+            .reshape(seq_kv, head_dim)
+            * v_scale
+        )
+        atol, rtol = 3e-2, 3e-2
+    else:
+        k_scale, v_scale = 1.0, 1.0
+        k_u16 = _fp32_to_bf16_u16(k_f32)
+        v_u16 = _fp32_to_bf16_u16(v_f32)
+        k_bytes = k_u16.tobytes()
+        v_bytes = v_u16.tobytes()
+        k_ref = _bf16_u16_to_fp32(k_u16)
+        v_ref = _bf16_u16_to_fp32(v_u16)
+        atol, rtol = 2e-2, 2e-2
+
+    scale = 1.0 / math.sqrt(head_dim)
+    scores = (q_ref @ k_ref.T) * scale
+    probs = np.exp(scores - np.max(scores, axis=-1, keepdims=True))
+    probs = probs / np.sum(probs, axis=-1, keepdims=True)
+    ref_o = probs @ v_ref
+
+    q_off = 0
+    k_off = q_off + len(q_bytes)
+    v_off = k_off + len(k_bytes)
+    po_off = v_off + len(v_bytes)
+    pm_off = po_off + num_heads_q * num_splits * head_dim * 4
+    pl_off = pm_off + num_heads_q * num_splits * 4
+    o_off = pl_off + num_heads_q * num_splits * 4
+    o_size = num_heads_q * head_dim * 2
+
+    vmem_bytes = bytearray(o_off + o_size)
+    vmem_bytes[q_off:k_off] = q_bytes
+    vmem_bytes[k_off:v_off] = k_bytes
+    vmem_bytes[v_off:po_off] = v_bytes
+
+    cfg = FlashDecodingConfig(
+        head_dim=head_dim,
+        num_waves=1,
+        dtype=dtype,
+        kv_dtype=kv_dtype,
+        gqa_group_size=4,
+    )
+    scale_log2e = scale * math.log2(math.e) * k_scale
+
+    for split_id in range(num_splits):
+        vm = GcnVirtualMachine(104, 128, 64)
+        for i in range(64):
+            vm.v[0][i] = i
+        vm.s[0] = 0; vm.s[1] = 0; vm.s[2] = split_id; vm.s[3] = 0; vm.s[4] = 0
+        kernargs = struct.pack(
+            "<QQQQQQIIIIff",
+            q_off, k_off, v_off, po_off, pm_off, pl_off,
+            seq_kv, num_heads_q, num_heads_kv, num_splits, scale_log2e, v_scale,
+        )
+        vm.smem.mem[0 : len(kernargs)] = kernargs
+        vm.vmem.mem = vmem_bytes
+        ctx = GpuContext()
+        _, _, meta = flash_decoding_split_kv(
+            ctx, "fd_gqa4_split_vm", "gfx942", cfg, default_fd_split_arguments()
+        )
+        assert meta.vgpr_count <= 128
+        vm.run(ctx)
+        vmem_bytes = vm.vmem.mem
+
+    for hq in range(num_heads_q):
+        vm2 = GcnVirtualMachine(104, 128, 64)
+        for i in range(64):
+            vm2.v[0][i] = i
+        vm2.s[0] = 0; vm2.s[1] = 0; vm2.s[2] = 0; vm2.s[3] = hq; vm2.s[4] = 0
+        kernargs2 = struct.pack(
+            "<QQQQIIII", po_off, pm_off, pl_off, o_off, num_heads_q, num_splits, head_dim, 0
+        )
+        vm2.smem.mem[0 : len(kernargs2)] = kernargs2
+        vm2.vmem.mem = vmem_bytes
+        ctx2 = GpuContext()
+        flash_decoding_reduce(ctx2, "fd_gqa4_reduce_vm", "gfx942", cfg, default_fd_reduce_arguments())
+        vm2.run(ctx2)
+        vmem_bytes = vm2.vmem.mem
+
+    vm_o = _bf16_u16_to_fp32(np.frombuffer(bytes(vmem_bytes[o_off : o_off + o_size]), dtype=np.uint16))
+    vm_o = vm_o.reshape(num_heads_q, head_dim)
+    np.testing.assert_allclose(vm_o, ref_o, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("paged", [False, True])
+@pytest.mark.parametrize("kv_dtype", [DataType.BF16, DataType.FP8])
+def test_flash_decoding_gqa4_compile_co(tmp_path, paged: bool, kv_dtype: DataType) -> None:
+    cfg = FlashDecodingConfig(
+        head_dim=128,
+        num_waves=4,
+        dtype=DataType.BF16,
+        kv_dtype=kv_dtype,
+        paged=paged,
+        gqa_group_size=4,
+    )
+    ctx = GpuContext()
+    args = default_fd_paged_split_arguments() if paged else default_fd_split_arguments()
+    _, _, meta = flash_decoding_split_kv(ctx, "fd_gqa4_vgpr_chk", "gfx942", cfg, args)
+    assert meta.vgpr_count <= 128, f"VGPR spilling risk: {meta.vgpr_count} > 128"
+    co_path = compile_flash_decoding_bundle(
+        str(tmp_path), cfg, prefix=f"fd_gqa4_p{int(paged)}_{kv_dtype.name}"
+    )
+    with open(co_path, "rb") as f:
+        assert f.read(4) == b"\x7fELF"

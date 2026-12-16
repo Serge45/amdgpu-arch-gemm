@@ -34,6 +34,7 @@ class FlashDecodingConfig:
     kv_dtype: DataType | None = None
     paged: bool = False
     block_size: int = 16
+    gqa_group_size: int = 1
     arch: str = "gfx942"
 
     def __post_init__(self) -> None:
@@ -43,6 +44,10 @@ class FlashDecodingConfig:
             raise ValueError(f"num_waves must be 1, 2, or 4, got {self.num_waves}")
         if self.paged and self.block_size != 16:
             raise ValueError(f"Paged FlashDecoding requires block_size=16, got {self.block_size}")
+        if self.gqa_group_size not in (1, 4):
+            raise ValueError(
+                f"gqa_group_size must be 1 or 4, got {self.gqa_group_size}"
+            )
         if self.dtype not in (DataType.FP16, DataType.BF16):
             raise ValueError(f"Unsupported dtype={self.dtype}, expected FP16 or BF16")
         if self.kv_dtype is None:
@@ -228,6 +233,7 @@ def flash_decoding_split_kv(
         lbl = lambda s: f".L_{name}_{s}"
         elems_per_lane = cfg.elems_per_lane  # 8 for D=128, 4 for D=64
         kv_packed_dwords = cfg.kv_packed_dwords  # FP16/BF16: 4/2; FP8: 2/1
+        g = cfg.gqa_group_size
 
         # Reserve system SGPRs: s[0:1]=kernarg, s[2]=split_id, s[3]=h_q, s[4]=b
         s_k_base = 5
@@ -284,18 +290,24 @@ def flash_decoding_split_kv(
         v_perm2 = context.vgpr_counter; context.vgpr_counter += 1
         v_perm4 = context.vgpr_counter; context.vgpr_counter += 1
         v_perm8 = context.vgpr_counter; context.vgpr_counter += 1
-        v_m = context.vgpr_counter; context.vgpr_counter += 1
-        v_l = context.vgpr_counter; context.vgpr_counter += 1
+        v_m = [context.vgpr_counter + i for i in range(g)]
+        context.vgpr_counter += g
+        v_l = [context.vgpr_counter + i for i in range(g)]
+        context.vgpr_counter += g
         v_oob = context.vgpr_counter; context.vgpr_counter += 1
         v_neg_inf = context.vgpr_counter; context.vgpr_counter += 1
 
-        # Q unpacked FP32 (elems_per_lane) + O accumulator FP32 (elems_per_lane, even-aligned for ds_write_b128)
-        v_q_f32 = [context.vgpr_counter + i for i in range(elems_per_lane)]
-        context.vgpr_counter += elems_per_lane
-        if context.vgpr_counter % 2 != 0:
-            context.vgpr_counter += 1
-        v_o_f32 = [context.vgpr_counter + i for i in range(elems_per_lane)]
-        context.vgpr_counter += elems_per_lane
+        # Q unpacked FP32 (g * elems_per_lane) + O accumulator FP32 (g * elems_per_lane, even-aligned for ds_write_b128)
+        v_q_f32: list[list[int]] = []
+        for _ in range(g):
+            v_q_f32.append([context.vgpr_counter + i for i in range(elems_per_lane)])
+            context.vgpr_counter += elems_per_lane
+        v_o_f32: list[list[int]] = []
+        for _ in range(g):
+            if context.vgpr_counter % 2 != 0:
+                context.vgpr_counter += 1
+            v_o_f32.append([context.vgpr_counter + i for i in range(elems_per_lane)])
+            context.vgpr_counter += elems_per_lane
 
         # Packed K and V load buffers (even-aligned when >1 dword for buffer_load_dwordx4/x2)
         if kv_packed_dwords > 1 and context.vgpr_counter % 2 != 0:
@@ -323,30 +335,38 @@ def flash_decoding_split_kv(
 
         # 2. Setup SRDs and split bounds
         context.comment("Setup SRDs (Q, K, V, partial_O/m/l) and split range")
-        with alloc_tmp_sgpr(4) as stmp:
-            s_t0, s_t1, s_lo, s_hi = stmp.split(1)
-            # h_kv = h_q // (H_q // H_kv)
+        with alloc_tmp_sgpr(5) as stmp:
+            s_t0, s_t1, s_lo, s_hi, s_hq_base = stmp.split(1)
+            if g == 1:
+                context.s_mov_b32(s_hq_base, Sgpr(3))
+            else:
+                # grid_y = num_heads_q // 4 -> s_hq_base = wg_id_y * 4
+                context.s_lshl_b32(s_hq_base, Sgpr(3), 2)
+            # h_kv = s_hq_base // (H_q // H_kv)
             context.s_div_u32(s_t0, s_t1, Sgpr(s_num_hq), Sgpr(s_num_hkv), label_prefix=lbl("gqa_ratio_"))
-            context.s_div_u32(Sgpr(s_h_kv), s_t1, Sgpr(3), s_t0, label_prefix=lbl("gqa_hkv_"))
+            context.s_div_u32(Sgpr(s_h_kv), s_t1, s_hq_base, s_t0, label_prefix=lbl("gqa_hkv_"))
 
-            # Q head idx = b * H_q + h_q; Q size = head_dim * 2 bytes
+            # Q head idx = b * H_q + s_hq_base; Q size = g * head_dim * 2 bytes
             context.s_mul_i32(s_t0, Sgpr(4), Sgpr(s_num_hq))
-            context.s_add_i32(s_t0, s_t0, Sgpr(3))
+            context.s_add_i32(s_t0, s_t0, s_hq_base)
             context.s_mov_b32(s_t1, cfg.head_dim * 2)
             context.s_mul_i32(s_lo, s_t0, s_t1)
             context.s_mul_hi_u32(s_hi, s_t0, s_t1)
             context.s_add_u32(Sgpr(s_srd_q), Sgpr(s_kernargs), s_lo)
             context.s_addc_u32(Sgpr(s_srd_q + 1), Sgpr(s_kernargs + 1), s_hi)
-            context.s_mov_b32(Sgpr(s_srd_q + 2), cfg.head_dim * 2)
+            context.s_mov_b32(Sgpr(s_srd_q + 2), g * cfg.head_dim * 2)
             context.s_mov_b32(Sgpr(s_srd_q + 3), 0x20000)
 
-            # partial_O head idx = b * H_q + h_q; stride = num_splits * head_dim * 4 bytes
+            # partial_O head idx = b * H_q + s_hq_base; stride = num_splits * head_dim * 4 bytes
             context.s_mul_i32(s_t1, Sgpr(s_num_splits), cfg.head_dim * 4)
             context.s_mul_i32(s_lo, s_t0, s_t1)
             context.s_mul_hi_u32(s_hi, s_t0, s_t1)
             context.s_add_u32(Sgpr(s_srd_po), Sgpr(s_kernargs + 6), s_lo)
             context.s_addc_u32(Sgpr(s_srd_po + 1), Sgpr(s_kernargs + 7), s_hi)
-            context.s_mov_b32(Sgpr(s_srd_po + 2), s_t1)
+            if g == 1:
+                context.s_mov_b32(Sgpr(s_srd_po + 2), s_t1)
+            else:
+                context.s_lshl_b32(Sgpr(s_srd_po + 2), s_t1, 2)
             context.s_mov_b32(Sgpr(s_srd_po + 3), 0x20000)
 
             # partial_m, partial_l: stride = num_splits * 4 bytes
@@ -356,7 +376,10 @@ def flash_decoding_split_kv(
             for srd_dst, ptr_src in ((s_srd_pm, s_kernargs + 8), (s_srd_pl, s_kernargs + 10)):
                 context.s_add_u32(Sgpr(srd_dst), Sgpr(ptr_src), s_lo)
                 context.s_addc_u32(Sgpr(srd_dst + 1), Sgpr(ptr_src + 1), s_hi)
-                context.s_mov_b32(Sgpr(srd_dst + 2), s_t1)
+                if g == 1:
+                    context.s_mov_b32(Sgpr(srd_dst + 2), s_t1)
+                else:
+                    context.s_lshl_b32(Sgpr(srd_dst + 2), s_t1, 2)
                 context.s_mov_b32(Sgpr(srd_dst + 3), 0x20000)
 
             if cfg.paged:
@@ -430,50 +453,66 @@ def flash_decoding_split_kv(
                 context.v_xor_b32(Vgpr(vp), v_wlane, xor_mask)
                 context.v_lshlrev_b32(Vgpr(vp), 2, Vgpr(vp))
 
-        # 4. Load Q once into v_q_f32[0..elems_per_lane-1] and pre-scale by scale_log2e
+        # 4. Load Q once into v_q_f32[qi][0..elems_per_lane-1] and pre-scale by scale_log2e
         context.comment("Load Q into VGPRs and pre-multiply by scale_log2e")
         q_packed_dwords = elems_per_lane // 2
-        with alloc_tmp_vgpr(q_packed_dwords + 2) as v_qtmp:
+        with alloc_tmp_vgpr(q_packed_dwords + 3) as v_qtmp:
             v_qoff = Vgpr(v_qtmp.index)
-            q_pack_base = v_qtmp.index + 1
+            v_qoff_base = Vgpr(v_qtmp.index + 1)
+            q_pack_base = v_qtmp.index + 2
             if q_pack_base % 2 != 0:
                 q_pack_base += 1
             log2_epl = int(math.log2(elems_per_lane))
-            context.v_lshlrev_b32(v_qoff, log2_epl + 1, Vgpr(v_sg_lane))
-            if cfg.head_dim == 128:
-                context.buffer_load_dwordx4(
-                    VgprRange(q_pack_base, 4), v_qoff, SgprRange(s_srd_q, 4), 0, 0
+            context.v_lshlrev_b32(v_qoff_base, log2_epl + 1, Vgpr(v_sg_lane))
+            for qi in range(g):
+                if qi == 0:
+                    context.v_mov_b32(v_qoff, v_qoff_base)
+                else:
+                    with alloc_tmp_sgpr(1) as s_q_head_off:
+                        context.s_mov_b32(s_q_head_off, qi * cfg.head_dim * 2)
+                        context.v_add_u32(v_qoff, v_qoff_base, s_q_head_off)
+                if cfg.head_dim == 128:
+                    context.buffer_load_dwordx4(
+                        VgprRange(q_pack_base, 4), v_qoff, SgprRange(s_srd_q, 4), 0, 0
+                    )
+                else:
+                    context.buffer_load_dwordx2(
+                        VgprRange(q_pack_base, 2), v_qoff, SgprRange(s_srd_q, 4), 0, 0
+                    )
+                context.s_waitcnt(vmcnt=0)
+                q_regs = [Vgpr(idx) for idx in v_q_f32[qi]]
+                _emit_unpack_16bit_to_f32(
+                    context, q_pack_base, q_packed_dwords, q_regs, cfg.dtype, Sgpr(s_bf16_mask)
                 )
-            else:
-                context.buffer_load_dwordx2(
-                    VgprRange(q_pack_base, 2), v_qoff, SgprRange(s_srd_q, 4), 0, 0
-                )
-            context.s_waitcnt(vmcnt=0)
-            q_regs = [Vgpr(idx) for idx in v_q_f32]
-            _emit_unpack_16bit_to_f32(
-                context, q_pack_base, q_packed_dwords, q_regs, cfg.dtype, Sgpr(s_bf16_mask)
-            )
-        for qr in q_regs:
-            context.v_mul_f32(qr, qr, Sgpr(s_scale_log2e))
+                for qr in q_regs:
+                    context.v_mul_f32(qr, qr, Sgpr(s_scale_log2e))
 
         # 5. Initialize online softmax state
-        context.v_mov_b32(Vgpr(v_m), _float_bits(-1e20))
-        context.v_mov_b32(Vgpr(v_l), 0)
-        for idx in v_o_f32:
-            context.v_mov_b32(Vgpr(idx), 0)
+        for qi in range(g):
+            context.v_mov_b32(Vgpr(v_m[qi]), _float_bits(-1e20))
+            context.v_mov_b32(Vgpr(v_l[qi]), 0)
+            for idx in v_o_f32[qi]:
+                context.v_mov_b32(Vgpr(idx), 0)
 
         # 6. Split-KV Loop
         context.label(lbl("kv_loop"))
         context.s_cmp_lt_u32(Sgpr(s_k_base), Sgpr(s_k_end))
         context.s_cbranch_scc0(lbl("kv_loop_end"))
 
-        with alloc_tmp_vgpr(elems_per_lane + 5) as vtmp:
+        # Temp VGPRs: v_k_idx, v_goff, v_dot, v_tmp_p, v_m_new, v_alpha[g], v_p[g], (+1 align), v_kv_f32[elems_per_lane]
+        loop_tmp_count = 5 + 2 * g + 1 + elems_per_lane
+        with alloc_tmp_vgpr(loop_tmp_count) as vtmp:
             v_pool = vtmp.split(1)
             v_k_idx = v_pool[0]
             v_goff = v_pool[1]
             v_dot = v_pool[2]
             v_tmp_p = v_pool[3]
-            kv_base = 4 if (vtmp.index + 4) % 2 == 0 else 5
+            v_m_new = v_pool[4]
+            v_alpha_list = v_pool[5 : 5 + g]
+            v_p_list = v_pool[5 + g : 5 + 2 * g]
+            kv_base = 5 + 2 * g
+            if (vtmp.index + kv_base) % 2 != 0:
+                kv_base += 1
             v_kv_f32 = v_pool[kv_base : kv_base + elems_per_lane]
 
             context.v_add_u32(v_k_idx, Vgpr(v_sg_id), Sgpr(s_k_base))
@@ -537,34 +576,36 @@ def flash_decoding_split_kv(
                 _emit_unpack_16bit_to_f32(
                     context, v_k_pack, kv_packed_dwords, v_kv_f32, cfg.dtype, Sgpr(s_bf16_mask)
                 )
-            context.v_mul_f32(v_dot, q_regs[0], v_kv_f32[0])
-            for i in range(1, elems_per_lane):
-                context.v_fma_f32(v_dot, q_regs[i], v_kv_f32[i], v_dot)
 
-            # 16-lane sub-group reduction
-            for vp in (v_perm1, v_perm2, v_perm4, v_perm8):
-                context.ds_bpermute_b32(v_tmp_p, Vgpr(vp), v_dot)
-                context.s_waitcnt(lgkmcnt=0)
-                context.v_add_f32(v_dot, v_dot, v_tmp_p)
+            for qi in range(g):
+                q_regs_qi = [Vgpr(idx) for idx in v_q_f32[qi]]
+                context.v_mul_f32(v_dot, q_regs_qi[0], v_kv_f32[0])
+                for i in range(1, elems_per_lane):
+                    context.v_fma_f32(v_dot, q_regs_qi[i], v_kv_f32[i], v_dot)
 
-            # Mask OOB sub-groups to -1e30
-            context.v_cmp_gt_u32(Sgpr(s_k_end), v_k_idx)
-            context.v_cndmask_b32(v_dot, Vgpr(v_neg_inf), v_dot)
+                # 16-lane sub-group reduction
+                for vp in (v_perm1, v_perm2, v_perm4, v_perm8):
+                    context.ds_bpermute_b32(v_tmp_p, Vgpr(vp), v_dot)
+                    context.s_waitcnt(lgkmcnt=0)
+                    context.v_add_f32(v_dot, v_dot, v_tmp_p)
 
-            # Online softmax update
-            v_m_new = v_k_idx
-            v_alpha = v_goff
-            v_p = v_tmp_p
-            context.v_max_f32(v_m_new, Vgpr(v_m), v_dot)
-            context.v_sub_f32(v_alpha, Vgpr(v_m), v_m_new)
-            context.v_exp_f32(v_alpha, v_alpha)
-            context.v_sub_f32(v_p, v_dot, v_m_new)
-            context.v_exp_f32(v_p, v_p)
-            context.s_nop(0)
+                # Mask OOB sub-groups to -1e30 (keep v_k_idx intact across all qi)
+                context.v_cmp_gt_u32(Sgpr(s_k_end), v_k_idx)
+                context.v_cndmask_b32(v_dot, Vgpr(v_neg_inf), v_dot)
 
-            context.v_mul_f32(Vgpr(v_l), Vgpr(v_l), v_alpha)
-            context.v_add_f32(Vgpr(v_l), Vgpr(v_l), v_p)
-            context.v_mov_b32(Vgpr(v_m), v_m_new)
+                # Online softmax update for Q head qi
+                v_alpha = v_alpha_list[qi]
+                v_p = v_p_list[qi]
+                context.v_max_f32(v_m_new, Vgpr(v_m[qi]), v_dot)
+                context.v_sub_f32(v_alpha, Vgpr(v_m[qi]), v_m_new)
+                context.v_exp_f32(v_alpha, v_alpha)
+                context.v_sub_f32(v_p, v_dot, v_m_new)
+                context.v_exp_f32(v_p, v_p)
+                context.s_nop(0)
+
+                context.v_mul_f32(Vgpr(v_l[qi]), Vgpr(v_l[qi]), v_alpha)
+                context.v_add_f32(Vgpr(v_l[qi]), Vgpr(v_l[qi]), v_p)
+                context.v_mov_b32(Vgpr(v_m[qi]), v_m_new)
 
             context.s_waitcnt(vmcnt=0)
             if cfg.kv_dtype == DataType.FP8:
@@ -573,18 +614,22 @@ def flash_decoding_split_kv(
                 _emit_unpack_16bit_to_f32(
                     context, v_v_pack, kv_packed_dwords, v_kv_f32, cfg.dtype, Sgpr(s_bf16_mask)
                 )
-            for i in range(elems_per_lane):
-                vo = Vgpr(v_o_f32[i])
-                context.v_mul_f32(vo, vo, v_alpha)
-                context.v_fma_f32(vo, v_p, v_kv_f32[i], vo)
+            for qi in range(g):
+                v_alpha = v_alpha_list[qi]
+                v_p = v_p_list[qi]
+                for i in range(elems_per_lane):
+                    vo = Vgpr(v_o_f32[qi][i])
+                    context.v_mul_f32(vo, vo, v_alpha)
+                    context.v_fma_f32(vo, v_p, v_kv_f32[i], vo)
 
         context.s_add_i32(Sgpr(s_k_base), Sgpr(s_k_base), cfg.num_subgroups)
         context.s_branch(lbl("kv_loop"))
         context.label(lbl("kv_loop_end"))
 
         if cfg.kv_dtype == DataType.FP8:
-            for idx in v_o_f32:
-                context.v_mul_f32(Vgpr(idx), Vgpr(idx), Sgpr(s_v_scale))
+            for qi in range(g):
+                for idx in v_o_f32[qi]:
+                    context.v_mul_f32(Vgpr(idx), Vgpr(idx), Sgpr(s_v_scale))
 
         # 7. Cross-subgroup reduction via LDS
         context.comment("Cross-subgroup reduction via LDS -> store partial_O/m/l")
@@ -595,92 +640,107 @@ def flash_decoding_split_kv(
             v_m_sg = v_pool[2]
             v_l_sg = v_pool[3]
             v_w_sg = v_pool[4]
-            # Even-align v_o_sg_tmp inside v_pool if needed for ds_read_b128
             v_o_sg_regs = v_pool[5 : 5 + elems_per_lane]
-
-            # lds_o_off = (v_sg_id * head_dim + v_sg_lane * elems_per_lane) * 4
-            context.v_mul_lo_u32(v_lds_o_off, Vgpr(v_sg_id), Sgpr(s_head_dim))
             log2_epl = int(math.log2(elems_per_lane))
-            context.v_lshlrev_b32(v_m_sg, log2_epl, Vgpr(v_sg_lane))
-            context.v_add_u32(v_lds_o_off, v_lds_o_off, v_m_sg)
-            context.v_lshlrev_b32(v_lds_o_off, 2, v_lds_o_off)
 
-            # lds_ml_off = v_sg_id * 4
-            context.v_lshlrev_b32(v_lds_ml_off, 2, Vgpr(v_sg_id))
+            for qi in range(g):
+                if qi > 0:
+                    context.s_barrier()
 
-            # Store each subgroup's O, m, l to LDS
-            if cfg.head_dim == 128:
-                context.ds_write_b128(v_lds_o_off, VgprRange(v_o_f32[0], 4), 0)
-                context.ds_write_b128(v_lds_o_off, VgprRange(v_o_f32[4], 4), 16)
-            else:
-                context.ds_write_b128(v_lds_o_off, VgprRange(v_o_f32[0], 4), 0)
-            context.ds_write_b32(v_lds_ml_off, Vgpr(v_m), cfg.lds_o_bytes)
-            context.ds_write_b32(v_lds_ml_off, Vgpr(v_l), cfg.lds_o_bytes + cfg.num_subgroups * 4)
-            context.s_waitcnt(lgkmcnt=0)
-            context.s_barrier()
+                # lds_o_off = (v_sg_id * head_dim + v_sg_lane * elems_per_lane) * 4
+                context.v_mul_lo_u32(v_lds_o_off, Vgpr(v_sg_id), Sgpr(s_head_dim))
+                context.v_lshlrev_b32(v_m_sg, log2_epl, Vgpr(v_sg_lane))
+                context.v_add_u32(v_lds_o_off, v_lds_o_off, v_m_sg)
+                context.v_lshlrev_b32(v_lds_o_off, 2, v_lds_o_off)
 
-            # Read all subgroups in subgroup 0 (and others identically) to reduce
-            context.v_mov_b32(v_lds_ml_off, 0)
-            context.v_mov_b32(Vgpr(v_m), _float_bits(-1e20))
-            for sg in range(cfg.num_subgroups):
-                context.ds_read_b32(v_m_sg, v_lds_ml_off, cfg.lds_o_bytes + sg * 4)
-                context.s_waitcnt(lgkmcnt=0)
-                context.v_max_f32(Vgpr(v_m), Vgpr(v_m), v_m_sg)
+                # lds_ml_off = v_sg_id * 4
+                context.v_lshlrev_b32(v_lds_ml_off, 2, Vgpr(v_sg_id))
 
-            # Accumulate weighted l and O across all subgroups
-            context.v_lshlrev_b32(v_lds_o_off, log2_epl + 2, Vgpr(v_sg_lane))
-            context.v_mov_b32(Vgpr(v_l), 0)
-            for idx in v_o_f32:
-                context.v_mov_b32(Vgpr(idx), 0)
-
-            for sg in range(cfg.num_subgroups):
-                context.ds_read_b32(v_m_sg, v_lds_ml_off, cfg.lds_o_bytes + sg * 4)
-                context.ds_read_b32(
-                    v_l_sg, v_lds_ml_off, cfg.lds_o_bytes + cfg.num_subgroups * 4 + sg * 4
+                # Store each subgroup's O, m, l to LDS
+                if cfg.head_dim == 128:
+                    context.ds_write_b128(v_lds_o_off, VgprRange(v_o_f32[qi][0], 4), 0)
+                    context.ds_write_b128(v_lds_o_off, VgprRange(v_o_f32[qi][4], 4), 16)
+                else:
+                    context.ds_write_b128(v_lds_o_off, VgprRange(v_o_f32[qi][0], 4), 0)
+                context.ds_write_b32(v_lds_ml_off, Vgpr(v_m[qi]), cfg.lds_o_bytes)
+                context.ds_write_b32(
+                    v_lds_ml_off, Vgpr(v_l[qi]), cfg.lds_o_bytes + cfg.num_subgroups * 4
                 )
-                sg_o_off = sg * cfg.head_dim * 4
-                if cfg.head_dim == 128:
-                    for i in range(4):
-                        context.ds_read_b32(v_o_sg_regs[i], v_lds_o_off, sg_o_off + i * 4)
-                    for i in range(4):
-                        context.ds_read_b32(v_o_sg_regs[4 + i], v_lds_o_off, sg_o_off + 16 + i * 4)
-                else:
-                    for i in range(4):
-                        context.ds_read_b32(v_o_sg_regs[i], v_lds_o_off, sg_o_off + i * 4)
                 context.s_waitcnt(lgkmcnt=0)
+                context.s_barrier()
 
-                context.v_sub_f32(v_w_sg, v_m_sg, Vgpr(v_m))
-                context.v_exp_f32(v_w_sg, v_w_sg)
-                context.s_nop(0)
-                context.v_fma_f32(Vgpr(v_l), v_l_sg, v_w_sg, Vgpr(v_l))
-                for i in range(elems_per_lane):
-                    context.v_fma_f32(Vgpr(v_o_f32[i]), v_o_sg_regs[i], v_w_sg, Vgpr(v_o_f32[i]))
+                # Read all subgroups in subgroup 0 (and others identically) to reduce
+                context.v_mov_b32(v_lds_ml_off, 0)
+                context.v_mov_b32(Vgpr(v_m[qi]), _float_bits(-1e20))
+                for sg in range(cfg.num_subgroups):
+                    context.ds_read_b32(v_m_sg, v_lds_ml_off, cfg.lds_o_bytes + sg * 4)
+                    context.s_waitcnt(lgkmcnt=0)
+                    context.v_max_f32(Vgpr(v_m[qi]), Vgpr(v_m[qi]), v_m_sg)
 
-            # Store partial_O[split_id, :] from lanes 0..15
-            with alloc_tmp_sgpr(1) as s_po_base:
-                context.s_mul_i32(s_po_base, Sgpr(2), cfg.head_dim * 4)
-                context.v_add_u32(v_lds_o_off, v_lds_o_off, s_po_base)
-                context.v_cmp_gt_u32(16, Vgpr(v_tid))
-                context.v_cndmask_b32(v_lds_o_off, Vgpr(v_oob), v_lds_o_off)
-                if cfg.head_dim == 128:
-                    context.buffer_store_dwordx4(
-                        VgprRange(v_o_f32[0], 4), v_lds_o_off, SgprRange(s_srd_po, 4), 0, 0
-                    )
-                    context.buffer_store_dwordx4(
-                        VgprRange(v_o_f32[4], 4), v_lds_o_off, SgprRange(s_srd_po, 4), 0, 16
-                    )
-                else:
-                    context.buffer_store_dwordx4(
-                        VgprRange(v_o_f32[0], 4), v_lds_o_off, SgprRange(s_srd_po, 4), 0, 0
-                    )
+                # Accumulate weighted l and O across all subgroups
+                context.v_lshlrev_b32(v_lds_o_off, log2_epl + 2, Vgpr(v_sg_lane))
+                context.v_mov_b32(Vgpr(v_l[qi]), 0)
+                for idx in v_o_f32[qi]:
+                    context.v_mov_b32(Vgpr(idx), 0)
 
-                # Store partial_m[split_id] and partial_l[split_id] from lane 0
-                context.s_lshl_b32(s_po_base, Sgpr(2), 2)
-                context.v_mov_b32(v_lds_ml_off, s_po_base)
-                context.v_cmp_gt_u32(1, Vgpr(v_tid))
-                context.v_cndmask_b32(v_lds_ml_off, Vgpr(v_oob), v_lds_ml_off)
-                context.buffer_store_dword(Vgpr(v_m), v_lds_ml_off, SgprRange(s_srd_pm, 4), 0, 0)
-                context.buffer_store_dword(Vgpr(v_l), v_lds_ml_off, SgprRange(s_srd_pl, 4), 0, 0)
+                for sg in range(cfg.num_subgroups):
+                    context.ds_read_b32(v_m_sg, v_lds_ml_off, cfg.lds_o_bytes + sg * 4)
+                    context.ds_read_b32(
+                        v_l_sg, v_lds_ml_off, cfg.lds_o_bytes + cfg.num_subgroups * 4 + sg * 4
+                    )
+                    sg_o_off = sg * cfg.head_dim * 4
+                    if cfg.head_dim == 128:
+                        for i in range(4):
+                            context.ds_read_b32(v_o_sg_regs[i], v_lds_o_off, sg_o_off + i * 4)
+                        for i in range(4):
+                            context.ds_read_b32(
+                                v_o_sg_regs[4 + i], v_lds_o_off, sg_o_off + 16 + i * 4
+                            )
+                    else:
+                        for i in range(4):
+                            context.ds_read_b32(v_o_sg_regs[i], v_lds_o_off, sg_o_off + i * 4)
+                    context.s_waitcnt(lgkmcnt=0)
+
+                    context.v_sub_f32(v_w_sg, v_m_sg, Vgpr(v_m[qi]))
+                    context.v_exp_f32(v_w_sg, v_w_sg)
+                    context.s_nop(0)
+                    context.v_fma_f32(Vgpr(v_l[qi]), v_l_sg, v_w_sg, Vgpr(v_l[qi]))
+                    for i in range(elems_per_lane):
+                        context.v_fma_f32(
+                            Vgpr(v_o_f32[qi][i]), v_o_sg_regs[i], v_w_sg, Vgpr(v_o_f32[qi][i])
+                        )
+
+                # Store partial_O[(qi * num_splits + split_id), :] from lanes 0..15
+                with alloc_tmp_sgpr(2) as stmp_po:
+                    s_po_base, s_split_idx = stmp_po.split(1)
+                    if qi == 0:
+                        context.s_mov_b32(s_split_idx, Sgpr(2))
+                    else:
+                        context.s_mul_i32(s_po_base, Sgpr(s_num_splits), qi)
+                        context.s_add_i32(s_split_idx, s_po_base, Sgpr(2))
+                    context.s_mul_i32(s_po_base, s_split_idx, cfg.head_dim * 4)
+                    context.v_add_u32(v_lds_o_off, v_lds_o_off, s_po_base)
+                    context.v_cmp_gt_u32(16, Vgpr(v_tid))
+                    context.v_cndmask_b32(v_lds_o_off, Vgpr(v_oob), v_lds_o_off)
+                    if cfg.head_dim == 128:
+                        context.buffer_store_dwordx4(
+                            VgprRange(v_o_f32[qi][0], 4), v_lds_o_off, SgprRange(s_srd_po, 4), 0, 0
+                        )
+                        context.buffer_store_dwordx4(
+                            VgprRange(v_o_f32[qi][4], 4), v_lds_o_off, SgprRange(s_srd_po, 4), 0, 16
+                        )
+                    else:
+                        context.buffer_store_dwordx4(
+                            VgprRange(v_o_f32[qi][0], 4), v_lds_o_off, SgprRange(s_srd_po, 4), 0, 0
+                        )
+
+                    # Store partial_m[(qi * num_splits + split_id)] and partial_l[...] from lane 0
+                    context.s_lshl_b32(s_po_base, s_split_idx, 2)
+                    context.v_mov_b32(v_lds_ml_off, s_po_base)
+                    context.v_cmp_gt_u32(1, Vgpr(v_tid))
+                    context.v_cndmask_b32(v_lds_ml_off, Vgpr(v_oob), v_lds_ml_off)
+                    context.buffer_store_dword(Vgpr(v_m[qi]), v_lds_ml_off, SgprRange(s_srd_pm, 4), 0, 0)
+                    context.buffer_store_dword(Vgpr(v_l[qi]), v_lds_ml_off, SgprRange(s_srd_pl, 4), 0, 0)
 
         context.s_waitcnt(vmcnt=0)
         context.s_endpgm()

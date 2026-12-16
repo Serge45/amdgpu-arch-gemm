@@ -153,8 +153,15 @@ def get_cache_dir() -> str:
 
 _FA2_CO_CACHE: dict[tuple[str, int, DataType, int, int, str], Tuple[str, str]] = {}
 _FD_CO_CACHE: dict[
-    tuple[str, int, DataType, DataType, int, str], Tuple[str, str, str]
+    tuple[str, int, DataType, DataType, int, int, str], Tuple[str, str, str]
 ] = {}
+
+
+def choose_gqa_group_size(num_heads_q: int, num_heads_kv: int) -> int:
+    """Return GQA packing factor (4 when GQA ratio is divisible by 4, else 1)."""
+    if num_heads_kv > 0 and num_heads_q % num_heads_kv == 0 and (num_heads_q // num_heads_kv) % 4 == 0:
+        return 4
+    return 1
 
 
 def get_or_compile_fa2_co(
@@ -192,18 +199,20 @@ def get_or_compile_fd_co(
     dtype: DataType,
     kv_dtype: DataType | None = None,
     num_waves: int = 4,
+    gqa_group_size: int = 1,
     arch: str = "gfx942",
     cache_dir: str | None = None,
 ) -> Tuple[str, str, str]:
     """Compile (or reuse cached) FlashDecoding .co and return (co_path, split_name, reduce_name)."""
     out_dir = cache_dir if cache_dir is not None else get_cache_dir()
     eff_kv = kv_dtype if kv_dtype is not None else dtype
-    key = (out_dir, head_dim, dtype, eff_kv, num_waves, arch)
+    key = (out_dir, head_dim, dtype, eff_kv, num_waves, gqa_group_size, arch)
     cached = _FD_CO_CACHE.get(key)
     if cached is not None:
         return cached
     kv_tag = "_kvfp8" if eff_kv == DataType.FP8 else ""
-    prefix = f"fd_{dtype.name.lower()}{kv_tag}_d{head_dim}_w{num_waves}_{arch}"
+    gqa_tag = f"_g{gqa_group_size}" if gqa_group_size > 1 else ""
+    prefix = f"fd_{dtype.name.lower()}{kv_tag}{gqa_tag}_d{head_dim}_w{num_waves}_{arch}"
     co_path = os.path.join(out_dir, f"{prefix}.co")
     split_name = "fd_split_kv"
     reduce_name = "fd_reduce"
@@ -213,6 +222,7 @@ def get_or_compile_fd_co(
             num_waves=num_waves,
             dtype=dtype,
             kv_dtype=eff_kv,
+            gqa_group_size=gqa_group_size,
             arch=arch,
         )
         compile_flash_decoding_bundle(
@@ -228,7 +238,7 @@ def get_or_compile_fd_co(
 
 
 _FD_PAGED_CO_CACHE: dict[
-    tuple[str, int, DataType, DataType, int, str], Tuple[str, str, str]
+    tuple[str, int, DataType, DataType, int, int, str], Tuple[str, str, str]
 ] = {}
 
 
@@ -237,18 +247,20 @@ def get_or_compile_fd_paged_co(
     dtype: DataType,
     kv_dtype: DataType | None = None,
     num_waves: int = 4,
+    gqa_group_size: int = 1,
     arch: str = "gfx942",
     cache_dir: str | None = None,
 ) -> Tuple[str, str, str]:
     """Compile (or reuse cached) Paged FlashDecoding .co and return (co_path, split_name, reduce_name)."""
     out_dir = cache_dir if cache_dir is not None else get_cache_dir()
     eff_kv = kv_dtype if kv_dtype is not None else dtype
-    key = (out_dir, head_dim, dtype, eff_kv, num_waves, arch)
+    key = (out_dir, head_dim, dtype, eff_kv, num_waves, gqa_group_size, arch)
     cached = _FD_PAGED_CO_CACHE.get(key)
     if cached is not None:
         return cached
     kv_tag = "_kvfp8" if eff_kv == DataType.FP8 else ""
-    prefix = f"fd_paged_{dtype.name.lower()}{kv_tag}_d{head_dim}_w{num_waves}_{arch}"
+    gqa_tag = f"_g{gqa_group_size}" if gqa_group_size > 1 else ""
+    prefix = f"fd_paged_{dtype.name.lower()}{kv_tag}{gqa_tag}_d{head_dim}_w{num_waves}_{arch}"
     co_path = os.path.join(out_dir, f"{prefix}.co")
     split_name = "fd_paged_split_kv"
     reduce_name = "fd_paged_reduce"
@@ -259,6 +271,7 @@ def get_or_compile_fd_paged_co(
             dtype=dtype,
             kv_dtype=eff_kv,
             paged=True,
+            gqa_group_size=gqa_group_size,
             arch=arch,
         )
         compile_flash_decoding_bundle(
@@ -300,8 +313,8 @@ if torch is not None:
 
     _CPP_EXT = None
     _CPP_REGISTERED_FA2: set[tuple[int, int, torch.dtype]] = set()
-    _CPP_REGISTERED_FD: set[tuple[int, int, torch.dtype, torch.dtype]] = set()
-    _CPP_REGISTERED_FD_PAGED: set[tuple[int, int, torch.dtype, torch.dtype]] = set()
+    _CPP_REGISTERED_FD: set[tuple[int, int, torch.dtype, torch.dtype, int]] = set()
+    _CPP_REGISTERED_FD_PAGED: set[tuple[int, int, torch.dtype, torch.dtype, int]] = set()
     if (
         os.environ.get("AMDGPU_ARCH_DISABLE_CPP_EXT") != "1"
         and os.path.isfile("/opt/rocm/include/hip/hip_runtime.h")
@@ -397,7 +410,8 @@ if torch is not None:
             raise ValueError(f"Unsupported dtype={q.dtype} for flash_decoding")
         _validate_attention_tensors(q, k, v, require_decode=True)
         if _CPP_EXT is not None and q.device.type == "cuda":
-            _ensure_cpp_fd_registered(q, q.dtype, _FD_DTYPE_MAP[q.dtype])
+            gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1])
+            _ensure_cpp_fd_registered(q, q.dtype, _FD_DTYPE_MAP[q.dtype], gqa_g)
         return torch.empty_like(q)
 
     def _fake_flash_decoding_fp8_kv(
@@ -412,7 +426,8 @@ if torch is not None:
             raise ValueError(f"Unsupported Q dtype={q.dtype} for flash_decoding_fp8_kv")
         _validate_attention_tensors(q, k, v, require_decode=True, allow_kv_fp8=True)
         if _CPP_EXT is not None and q.device.type == "cuda":
-            _ensure_cpp_fd_registered(q, k.dtype, DataType.FP8)
+            gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1])
+            _ensure_cpp_fd_registered(q, k.dtype, DataType.FP8, gqa_g)
         return torch.empty_like(q)
 
     def _fake_flash_decoding_paged(
@@ -429,7 +444,8 @@ if torch is not None:
             raise ValueError(f"Unsupported Q dtype={q.dtype} for flash_decoding_paged")
         if _CPP_EXT is not None and q.device.type == "cuda":
             kv_dt = DataType.FP8 if k_cache.dtype == getattr(torch, "float8_e4m3fnuz", None) else _FD_DTYPE_MAP[k_cache.dtype]
-            _ensure_cpp_fd_paged_registered(q, k_cache.dtype, kv_dt)
+            gqa_g = choose_gqa_group_size(q.shape[1], k_cache.shape[1])
+            _ensure_cpp_fd_paged_registered(q, k_cache.dtype, kv_dt, gqa_g)
         return torch.empty_like(q)
 
     if _CPP_EXT is not None:
@@ -518,8 +534,10 @@ if torch is not None:
             )
             data_type = _FD_DTYPE_MAP[q.dtype]
 
+            gqa_g = choose_gqa_group_size(num_heads_q, num_heads_kv)
+            eff_heads = num_heads_q // gqa_g
             splits = (
-                num_splits if num_splits > 0 else choose_num_splits(batch, num_heads_q, seq_kv)
+                num_splits if num_splits > 0 else choose_num_splits(batch, eff_heads, seq_kv)
             )
             q_c = q.contiguous()
             k_c = k.contiguous()
@@ -550,6 +568,7 @@ if torch is not None:
                 dtype=data_type,
                 kv_dtype=kv_data_type,
                 num_waves=num_waves,
+                gqa_group_size=gqa_g,
             )
             fn_split = get_kernel_function(co_path, split_name, device_idx=dev_idx)
             fn_reduce = get_kernel_function(co_path, reduce_name, device_idx=dev_idx)
@@ -573,7 +592,7 @@ if torch is not None:
             )
             launch_kernel(
                 fn_split,
-                grid=(splits, num_heads_q, batch),
+                grid=(splits, eff_heads, batch),
                 block=(num_waves * 64, 1, 1),
                 kernargs=split_args,
                 stream_ptr=stream_ptr,
@@ -655,7 +674,9 @@ if torch is not None:
             data_type = _FD_DTYPE_MAP[q.dtype]
             fp8_dt = getattr(torch, "float8_e4m3fnuz", None)
             kv_dt = DataType.FP8 if (fp8_dt is not None and k_cache.dtype == fp8_dt) else _FD_DTYPE_MAP[k_cache.dtype]
-            splits = num_splits if num_splits > 0 else choose_num_splits(batch, num_heads_q, max_num_blocks * 16)
+            gqa_g = choose_gqa_group_size(num_heads_q, num_heads_kv)
+            eff_heads = num_heads_q // gqa_g
+            splits = num_splits if num_splits > 0 else choose_num_splits(batch, eff_heads, max_num_blocks * 16)
             dev_idx = q.device.index if q.device.index is not None else 0
             ws_key = (dev_idx, batch, num_heads_q, splits, head_dim)
             ws = _FD_WORKSPACE_CACHE.get(ws_key)
@@ -668,7 +689,9 @@ if torch is not None:
                 _FD_WORKSPACE_CACHE[ws_key] = ws
             partial_o, partial_m, partial_l = ws
             o = torch.empty_like(q)
-            co_path, split_name, reduce_name = get_or_compile_fd_paged_co(head_dim=head_dim, dtype=data_type, kv_dtype=kv_dt)
+            co_path, split_name, reduce_name = get_or_compile_fd_paged_co(
+                head_dim=head_dim, dtype=data_type, kv_dtype=kv_dt, gqa_group_size=gqa_g
+            )
             fn_split = get_kernel_function(co_path, split_name, device_idx=dev_idx)
             fn_reduce = get_kernel_function(co_path, reduce_name, device_idx=dev_idx)
             scale_log2e = (1.0 / math.sqrt(head_dim)) * math.log2(math.e) * k_scale
@@ -679,7 +702,7 @@ if torch is not None:
                 block_table.contiguous().data_ptr(), seq_lens.contiguous().data_ptr(),
                 max_num_blocks, num_heads_q, num_heads_kv, splits, scale_log2e, v_scale=v_scale,
             )
-            launch_kernel(fn_split, grid=(splits, num_heads_q, batch), block=(256, 1, 1), kernargs=split_args, stream_ptr=stream_ptr)
+            launch_kernel(fn_split, grid=(splits, eff_heads, batch), block=(256, 1, 1), kernargs=split_args, stream_ptr=stream_ptr)
             reduce_args = pack_fd_reduce_kernargs(partial_o.data_ptr(), partial_m.data_ptr(), partial_l.data_ptr(), o.data_ptr(), num_heads_q, splits, head_dim)
             launch_kernel(fn_reduce, grid=(1, num_heads_q, batch), block=(64, 1, 1), kernargs=reduce_args, stream_ptr=stream_ptr)
             return o
@@ -698,38 +721,50 @@ if torch is not None:
             )
             _CPP_REGISTERED_FA2.add(key)
 
-    def _ensure_cpp_fd_registered(q: torch.Tensor, kv_dtype: torch.dtype, kv_data_type: DataType) -> None:
+    def _ensure_cpp_fd_registered(
+        q: torch.Tensor, kv_dtype: torch.dtype, kv_data_type: DataType, gqa_group_size: int
+    ) -> None:
         dev_idx = q.device.index if q.device.index is not None else 0
         head_dim = q.shape[3]
-        key = (dev_idx, head_dim, q.dtype, kv_dtype)
+        key = (dev_idx, head_dim, q.dtype, kv_dtype, gqa_group_size)
         if key not in _CPP_REGISTERED_FD:
             co_path, split_name, reduce_name = get_or_compile_fd_co(
-                head_dim=head_dim, dtype=_FD_DTYPE_MAP[q.dtype], kv_dtype=kv_data_type
+                head_dim=head_dim,
+                dtype=_FD_DTYPE_MAP[q.dtype],
+                kv_dtype=kv_data_type,
+                gqa_group_size=gqa_group_size,
             )
             _CPP_EXT.register_fd_kernel(
                 dev_idx,
                 head_dim,
                 _CPP_DTYPE_IDX[q.dtype],
                 _CPP_DTYPE_IDX[kv_dtype],
+                gqa_group_size,
                 co_path,
                 split_name,
                 reduce_name,
             )
             _CPP_REGISTERED_FD.add(key)
 
-    def _ensure_cpp_fd_paged_registered(q: torch.Tensor, kv_dtype: torch.dtype, kv_data_type: DataType) -> None:
+    def _ensure_cpp_fd_paged_registered(
+        q: torch.Tensor, kv_dtype: torch.dtype, kv_data_type: DataType, gqa_group_size: int
+    ) -> None:
         dev_idx = q.device.index if q.device.index is not None else 0
         head_dim = q.shape[3]
-        key = (dev_idx, head_dim, q.dtype, kv_dtype)
+        key = (dev_idx, head_dim, q.dtype, kv_dtype, gqa_group_size)
         if key not in _CPP_REGISTERED_FD_PAGED:
             co_path, split_name, reduce_name = get_or_compile_fd_paged_co(
-                head_dim=head_dim, dtype=_FD_DTYPE_MAP[q.dtype], kv_dtype=kv_data_type
+                head_dim=head_dim,
+                dtype=_FD_DTYPE_MAP[q.dtype],
+                kv_dtype=kv_data_type,
+                gqa_group_size=gqa_group_size,
             )
             _CPP_EXT.register_fd_paged_kernel(
                 dev_idx,
                 head_dim,
                 _CPP_DTYPE_IDX[q.dtype],
                 _CPP_DTYPE_IDX[kv_dtype],
+                gqa_group_size,
                 co_path,
                 split_name,
                 reduce_name,
@@ -749,7 +784,8 @@ if torch is not None:
     ) -> torch.Tensor:
         """Two-Pass Split-KV FlashDecoding custom op for [B, H, 1, D] queries."""
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
-            _ensure_cpp_fd_registered(q, q.dtype, _FD_DTYPE_MAP[q.dtype])
+            gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1])
+            _ensure_cpp_fd_registered(q, q.dtype, _FD_DTYPE_MAP[q.dtype], gqa_g)
         return torch.ops.amdgpu_arch.flash_decoding(q, k, v, num_splits)
 
     def flash_decoding_fp8_kv(
@@ -762,7 +798,8 @@ if torch is not None:
     ) -> torch.Tensor:
         """Two-Pass Split-KV FlashDecoding with FP8 E4M3FNUZ KV-Cache."""
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
-            _ensure_cpp_fd_registered(q, k.dtype, DataType.FP8)
+            gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1])
+            _ensure_cpp_fd_registered(q, k.dtype, DataType.FP8, gqa_g)
         return torch.ops.amdgpu_arch.flash_decoding_fp8_kv(
             q, k, v, k_scale, v_scale, num_splits
         )
@@ -781,7 +818,8 @@ if torch is not None:
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
             fp8_dt = getattr(torch, "float8_e4m3fnuz", None)
             kv_dt = DataType.FP8 if (fp8_dt is not None and k_cache.dtype == fp8_dt) else _FD_DTYPE_MAP[k_cache.dtype]
-            _ensure_cpp_fd_paged_registered(q, k_cache.dtype, kv_dt)
+            gqa_g = choose_gqa_group_size(q.shape[1], k_cache.shape[1])
+            _ensure_cpp_fd_paged_registered(q, k_cache.dtype, kv_dt, gqa_g)
         return torch.ops.amdgpu_arch.flash_decoding_paged(
             q, k_cache, v_cache, block_table, seq_lens, k_scale, v_scale, num_splits
         )

@@ -91,10 +91,10 @@ struct FdWorkspace {
 
 std::unordered_map<std::string, hipModule_t> g_modules;
 hipFunction_t g_fa2_funcs[kMaxDevices][2][3] = {};
-hipFunction_t g_fd_split_funcs[kMaxDevices][2][2][3] = {};
-hipFunction_t g_fd_reduce_funcs[kMaxDevices][2][2][3] = {};
-hipFunction_t g_fd_paged_split_funcs[kMaxDevices][2][2][3] = {};
-hipFunction_t g_fd_paged_reduce_funcs[kMaxDevices][2][2][3] = {};
+hipFunction_t g_fd_split_funcs[kMaxDevices][2][2][3][2] = {};
+hipFunction_t g_fd_reduce_funcs[kMaxDevices][2][2][3][2] = {};
+hipFunction_t g_fd_paged_split_funcs[kMaxDevices][2][2][3][2] = {};
+hipFunction_t g_fd_paged_reduce_funcs[kMaxDevices][2][2][3][2] = {};
 std::unordered_map<uint64_t, FdWorkspace> g_fd_workspaces;
 
 inline int head_dim_to_idx(int64_t head_dim) {
@@ -176,11 +176,18 @@ void register_fa2_kernel(
     g_fa2_funcs[dev_idx][d_idx][dtype_idx] = fn;
 }
 
+inline int gqa_group_to_idx(int64_t gqa_group_size) {
+    if (gqa_group_size == 1) return 0;
+    if (gqa_group_size == 4) return 1;
+    TORCH_CHECK(false, "Unsupported gqa_group_size=", gqa_group_size, ", expected 1 or 4");
+}
+
 void register_fd_kernel(
     int64_t dev_idx,
     int64_t head_dim,
     int64_t q_dtype_idx,
     int64_t kv_dtype_idx,
+    int64_t gqa_group_size,
     const std::string& co_path,
     const std::string& split_name,
     const std::string& reduce_name
@@ -189,13 +196,14 @@ void register_fd_kernel(
     TORCH_CHECK(q_dtype_idx >= 0 && q_dtype_idx < 2, "Invalid q_dtype_idx=", q_dtype_idx);
     TORCH_CHECK(kv_dtype_idx >= 0 && kv_dtype_idx < 3, "Invalid kv_dtype_idx=", kv_dtype_idx);
     int d_idx = head_dim_to_idx(head_dim);
+    int g_idx = gqa_group_to_idx(gqa_group_size);
     hipModule_t mod = load_module_cached(static_cast<int>(dev_idx), co_path);
     hipFunction_t fn_split = nullptr;
     hipFunction_t fn_reduce = nullptr;
     HIP_DRV_CHECK(hipModuleGetFunction(&fn_split, mod, split_name.c_str()));
     HIP_DRV_CHECK(hipModuleGetFunction(&fn_reduce, mod, reduce_name.c_str()));
-    g_fd_split_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx] = fn_split;
-    g_fd_reduce_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx] = fn_reduce;
+    g_fd_split_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx][g_idx] = fn_split;
+    g_fd_reduce_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx][g_idx] = fn_reduce;
 }
 
 void register_fd_paged_kernel(
@@ -203,6 +211,7 @@ void register_fd_paged_kernel(
     int64_t head_dim,
     int64_t q_dtype_idx,
     int64_t kv_dtype_idx,
+    int64_t gqa_group_size,
     const std::string& co_path,
     const std::string& split_name,
     const std::string& reduce_name
@@ -211,13 +220,14 @@ void register_fd_paged_kernel(
     TORCH_CHECK(q_dtype_idx >= 0 && q_dtype_idx < 2, "Invalid q_dtype_idx=", q_dtype_idx);
     TORCH_CHECK(kv_dtype_idx >= 0 && kv_dtype_idx < 3, "Invalid kv_dtype_idx=", kv_dtype_idx);
     int d_idx = head_dim_to_idx(head_dim);
+    int g_idx = gqa_group_to_idx(gqa_group_size);
     hipModule_t mod = load_module_cached(static_cast<int>(dev_idx), co_path);
     hipFunction_t fn_split = nullptr;
     hipFunction_t fn_reduce = nullptr;
     HIP_DRV_CHECK(hipModuleGetFunction(&fn_split, mod, split_name.c_str()));
     HIP_DRV_CHECK(hipModuleGetFunction(&fn_reduce, mod, reduce_name.c_str()));
-    g_fd_paged_split_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx] = fn_split;
-    g_fd_paged_reduce_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx] = fn_reduce;
+    g_fd_paged_split_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx][g_idx] = fn_split;
+    g_fd_paged_reduce_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx][g_idx] = fn_reduce;
 }
 
 at::Tensor flash_attention_cuda(
@@ -319,12 +329,16 @@ at::Tensor launch_flash_decoding_impl(
     const int dev_idx = q.get_device();
     TORCH_CHECK(dev_idx >= 0 && dev_idx < kMaxDevices, "Invalid device index");
     const int d_idx = head_dim_to_idx(head_dim);
-    hipFunction_t fn_split = g_fd_split_funcs[dev_idx][d_idx][q_dt_idx][kv_dtype_idx];
-    hipFunction_t fn_reduce = g_fd_reduce_funcs[dev_idx][d_idx][q_dt_idx][kv_dtype_idx];
+    const int gqa_idx = (((num_heads_q / num_heads_kv) % 4 == 0)
+        && g_fd_split_funcs[dev_idx][d_idx][q_dt_idx][kv_dtype_idx][1] != nullptr) ? 1 : 0;
+    const int64_t gqa_group = (gqa_idx == 1) ? 4 : 1;
+    hipFunction_t fn_split = g_fd_split_funcs[dev_idx][d_idx][q_dt_idx][kv_dtype_idx][gqa_idx];
+    hipFunction_t fn_reduce = g_fd_reduce_funcs[dev_idx][d_idx][q_dt_idx][kv_dtype_idx][gqa_idx];
     TORCH_CHECK(fn_split != nullptr && fn_reduce != nullptr,
                 "FlashDecoding kernel not registered for dev=", dev_idx);
 
-    const int64_t splits = (num_splits > 0) ? num_splits : choose_num_splits_cpp(batch, num_heads_q, seq_kv);
+    const int64_t eff_heads = num_heads_q / gqa_group;
+    const int64_t splits = (num_splits > 0) ? num_splits : choose_num_splits_cpp(batch, eff_heads, seq_kv);
     at::Tensor q_c = q.is_contiguous() ? q : q.contiguous();
     at::Tensor k_c = k.is_contiguous() ? k : k.contiguous();
     at::Tensor v_c = v.is_contiguous() ? v : v.contiguous();
@@ -360,7 +374,7 @@ at::Tensor launch_flash_decoding_impl(
     };
     launch_hip_func(
         fn_split,
-        static_cast<uint32_t>(splits), static_cast<uint32_t>(num_heads_q), static_cast<uint32_t>(batch),
+        static_cast<uint32_t>(splits), static_cast<uint32_t>(eff_heads), static_cast<uint32_t>(batch),
         256, 1, 1,
         &split_args, sizeof(split_args), stream
     );
@@ -446,13 +460,17 @@ at::Tensor flash_decoding_paged_cuda(
     const int dev_idx = q.get_device();
     TORCH_CHECK(dev_idx >= 0 && dev_idx < kMaxDevices, "Invalid device index");
     const int d_idx = head_dim_to_idx(head_dim);
-    hipFunction_t fn_split = g_fd_paged_split_funcs[dev_idx][d_idx][q_dt_idx][kv_dt_idx];
-    hipFunction_t fn_reduce = g_fd_paged_reduce_funcs[dev_idx][d_idx][q_dt_idx][kv_dt_idx];
+    const int gqa_idx = (((num_heads_q / num_heads_kv) % 4 == 0)
+        && g_fd_paged_split_funcs[dev_idx][d_idx][q_dt_idx][kv_dt_idx][1] != nullptr) ? 1 : 0;
+    const int64_t gqa_group = (gqa_idx == 1) ? 4 : 1;
+    hipFunction_t fn_split = g_fd_paged_split_funcs[dev_idx][d_idx][q_dt_idx][kv_dt_idx][gqa_idx];
+    hipFunction_t fn_reduce = g_fd_paged_reduce_funcs[dev_idx][d_idx][q_dt_idx][kv_dt_idx][gqa_idx];
     TORCH_CHECK(fn_split != nullptr && fn_reduce != nullptr,
                 "Paged FlashDecoding kernel not registered for dev=", dev_idx);
 
     const int64_t approx_seq = max_num_blocks * block_size;
-    const int64_t splits = (num_splits > 0) ? num_splits : choose_num_splits_cpp(batch, num_heads_q, approx_seq);
+    const int64_t eff_heads = num_heads_q / gqa_group;
+    const int64_t splits = (num_splits > 0) ? num_splits : choose_num_splits_cpp(batch, eff_heads, approx_seq);
 
     at::Tensor q_c = q.is_contiguous() ? q : q.contiguous();
     at::Tensor k_c = k_cache.is_contiguous() ? k_cache : k_cache.contiguous();
@@ -493,7 +511,7 @@ at::Tensor flash_decoding_paged_cuda(
     };
     launch_hip_func(
         fn_split,
-        static_cast<uint32_t>(splits), static_cast<uint32_t>(num_heads_q), static_cast<uint32_t>(batch),
+        static_cast<uint32_t>(splits), static_cast<uint32_t>(eff_heads), static_cast<uint32_t>(batch),
         256, 1, 1,
         &split_args, sizeof(split_args), stream
     );
