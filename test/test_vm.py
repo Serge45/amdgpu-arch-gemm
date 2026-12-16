@@ -1184,3 +1184,31 @@ def test_v_cmp_cndmask_and_subdword_buffer_ops():
         assert int.from_bytes(vm.vmem.mem[lane * 2 : lane * 2 + 2], "little") == 0x1000 + lane
 
 
+def test_fa2_isa_ops():
+    from generator.isa import Vgpr
+    context = GpuContext()
+    vm = GcnVirtualMachine(104, 256, 64)
+
+    for lane in range(64):
+        vm.v[0][lane] = lane
+        vm.v[1][lane] = GcnVirtualMachine.float_to_gpr_val(float(lane + 10))
+        vm.v[2][lane] = GcnVirtualMachine.float_to_gpr_val(2.5)
+        vm.lds.mem[lane * 2 : lane * 2 + 2] = int.to_bytes(0x2000 + lane, 2, "little")
+        vm.v[3][lane] = lane * 2
+
+    context.v_sub_f32(Vgpr(4), Vgpr(1), Vgpr(2))
+    context.v_xor_b32(Vgpr(5), Vgpr(0), 16)
+    context.v_lshlrev_b32(Vgpr(5), 2, Vgpr(5))
+    context.ds_bpermute_b32(Vgpr(6), Vgpr(5), Vgpr(1))
+    context.ds_read_u16(Vgpr(7), Vgpr(3), 0)
+    context.s_waitcnt(lgkmcnt=0)
+    vm.run(context)
+
+    for lane in range(64):
+        sub_val = GcnVirtualMachine.gpr_val_to_float(vm.v[4][lane])
+        assert abs(sub_val - (float(lane + 10) - 2.5)) < 1e-5
+        perm_val = GcnVirtualMachine.gpr_val_to_float(vm.v[6][lane])
+        assert abs(perm_val - float((lane ^ 16) + 10)) < 1e-5
+        assert vm.v[7][lane] == 0x2000 + lane
+
+

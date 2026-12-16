@@ -313,6 +313,11 @@ class GcnVirtualMachine:
         for i in range(self.wavefront_size):
             self.v[dst.index][i] = val0[i] * val1[i]
 
+    def v_xor_b32(self, dst: Vgpr, src0: Vgpr | Sgpr | int, src1: Sgpr | Vgpr | int):
+        val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(src1)
+        for i in range(self.wavefront_size):
+            self.v[dst.index][i] = (val0[i] ^ val1[i]) & 0xFFFFFFFF
+
     @staticmethod
     def float_to_gpr_val(f: float) -> int:
         return int.from_bytes(struct.pack("f", f), "little")
@@ -339,6 +344,13 @@ class GcnVirtualMachine:
             f0 = GcnVirtualMachine.gpr_val_to_float(val0[i])
             f1 = GcnVirtualMachine.gpr_val_to_float(val1[i])
             self.v[dst.index][i] = GcnVirtualMachine.float_to_gpr_val(f0 + f1)
+
+    def v_sub_f32(self, dst: Vgpr, src0: Vgpr | Sgpr | float, src1: Sgpr | Vgpr | float):
+        val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(src1)
+        for i in range(self.wavefront_size):
+            f0 = GcnVirtualMachine.gpr_val_to_float(val0[i])
+            f1 = GcnVirtualMachine.gpr_val_to_float(val1[i])
+            self.v[dst.index][i] = GcnVirtualMachine.float_to_gpr_val(f0 - f1)
 
     def v_max_f32(self, dst: Vgpr, src0: Vgpr | Sgpr | float, src1: Sgpr | Vgpr | float):
         val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(src1)
@@ -646,6 +658,49 @@ class GcnVirtualMachine:
 
         # FIXME: cause wrong data
         self.lds.inst_fifo.append(impl)
+
+    def ds_read_u16(
+        self,
+        dst: Vgpr,
+        voffset: Vgpr | List[int],
+        const_offset: int = 0,
+        push_fifo=True,
+    ):
+        voffset_val = (
+            self._get_v_inst_src_val(voffset) if isinstance(voffset, Vgpr) else list(voffset)
+        )
+
+        def impl():
+            for i in range(self.wavefront_size):
+                addr = voffset_val[i] + const_offset
+                self.v[dst.index][i] = int.from_bytes(
+                    self.lds.mem[addr : addr + 2], "little"
+                )
+
+        if push_fifo:
+            self.lds.inst_fifo.append(impl)
+        else:
+            impl()
+
+    def ds_bpermute_b32(
+        self,
+        dst: Vgpr,
+        addr: Vgpr,
+        data: Vgpr,
+        push_fifo=True,
+    ):
+        addr_val = list(self._get_v_inst_src_val(addr))
+        data_val = list(self._get_v_inst_src_val(data))
+
+        def impl():
+            for i in range(self.wavefront_size):
+                src_lane = (addr_val[i] >> 2) & (self.wavefront_size - 1)
+                self.v[dst.index][i] = data_val[src_lane]
+
+        if push_fifo:
+            self.lds.inst_fifo.append(impl)
+        else:
+            impl()
 
     def ds_read_b32(
         self,

@@ -544,6 +544,28 @@ class GpuContext:
             return self.ds_write_b128
 
     @count_gprs
+    def ds_read_u16(self, dst: Vgpr, voffset: Vgpr, const_offset: int = 0):
+        self.instructions.append(
+            [
+                lambda: f"ds_read_u16 {str(dst)}, {str(voffset)}, offset:{const_offset}",
+                dst,
+                voffset,
+                const_offset,
+            ]
+        )
+
+    @count_gprs
+    def ds_bpermute_b32(self, dst: Vgpr, addr: Vgpr, data: Vgpr):
+        self.instructions.append(
+            [
+                lambda: f"ds_bpermute_b32 {str(dst)}, {str(addr)}, {str(data)}",
+                dst,
+                addr,
+                data,
+            ]
+        )
+
+    @count_gprs
     def ds_read_b32(self, dst: Vgpr, voffset: Vgpr, const_offset: int):
         self.instructions.append(
             [
@@ -852,6 +874,14 @@ class GpuContext:
         )
 
     @count_gprs
+    def v_xor_b32(
+        self, dst: Vgpr, src0: Vgpr | Sgpr | int, src1: Sgpr | Vgpr | int
+    ):
+        self.instructions.append(
+            [lambda: f"v_xor_b32 {str(dst)}, {str(src0)}, {str(src1)}", dst, src0, src1]
+        )
+
+    @count_gprs
     def v_cmp_gt_u32(self, src0: Sgpr | Vgpr | int, vsrc1: Vgpr):
         self.instructions.append(
             [lambda: f"v_cmp_gt_u32 vcc, {str(src0)}, {str(vsrc1)}", src0, vsrc1]
@@ -941,6 +971,17 @@ class GpuContext:
         self.instructions.append(
             [
                 lambda: f"v_add_f32 {str(dst)}, {str(src0)}, {str(src1)}",
+                dst,
+                src0,
+                src1,
+            ]
+        )
+
+    @count_gprs
+    def v_sub_f32(self, dst: Vgpr, src0: Vgpr | Sgpr | float, src1: Sgpr | Vgpr | float):
+        self.instructions.append(
+            [
+                lambda: f"v_sub_f32 {str(dst)}, {str(src0)}, {str(src1)}",
                 dst,
                 src0,
                 src1,

@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import math
+import struct
+import tempfile
+import numpy as np
+import pytest
+
+from generator.config import DataType
+from generator.flash_attention import (
+    FlashAttentionConfig,
+    compile_fa2_kernel,
+    default_fa2_arguments,
+    flash_attention_fwd,
+)
+from generator.isa import GpuContext
+from vm.gcn_virtual_machine import GcnVirtualMachine
+
+
+def _fp32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    u32 = arr.astype(np.float32).view(np.uint32)
+    lsb = (u32 >> 16) & 1
+    rounded = u32 + 0x7FFF + lsb
+    return (rounded >> 16).astype(np.uint16)
+
+
+def _bf16_u16_to_fp32(arr_u16: np.ndarray) -> np.ndarray:
+    u32 = arr_u16.astype(np.uint32) << 16
+    return u32.view(np.float32)
+
+
+def _run_fa2_vm(
+    seq_q: int,
+    seq_kv: int,
+    head_dim: int,
+    dtype: DataType,
+    causal: bool,
+    block_c: int = 16,
+    atol: float = 2e-2,
+) -> None:
+    np.random.seed(42)
+    q_f32 = np.random.uniform(-0.8, 0.8, size=(seq_q, head_dim)).astype(np.float32)
+    k_f32 = np.random.uniform(-0.8, 0.8, size=(seq_kv, head_dim)).astype(np.float32)
+    v_f32 = np.random.uniform(-0.8, 0.8, size=(seq_kv, head_dim)).astype(np.float32)
+
+    if dtype == DataType.FP16:
+        q_raw = q_f32.astype(np.float16)
+        k_raw = k_f32.astype(np.float16)
+        v_raw = v_f32.astype(np.float16)
+        q_ref = q_raw.astype(np.float32)
+        k_ref = k_raw.astype(np.float32)
+        v_ref = v_raw.astype(np.float32)
+        q_bytes, k_bytes, v_bytes = q_raw.tobytes(), k_raw.tobytes(), v_raw.tobytes()
+    else:
+        q_u16 = _fp32_to_bf16_u16(q_f32)
+        k_u16 = _fp32_to_bf16_u16(k_f32)
+        v_u16 = _fp32_to_bf16_u16(v_f32)
+        q_ref = _bf16_u16_to_fp32(q_u16)
+        k_ref = _bf16_u16_to_fp32(k_u16)
+        v_ref = _bf16_u16_to_fp32(v_u16)
+        q_bytes, k_bytes, v_bytes = q_u16.tobytes(), k_u16.tobytes(), v_u16.tobytes()
+
+    scale = 1.0 / math.sqrt(head_dim)
+    scores = (q_ref @ k_ref.T) * scale
+    if causal:
+        mask = np.triu(np.ones((seq_q, seq_kv), dtype=bool), k=1)
+        scores = np.where(mask, -1e30, scores)
+    scores_max = np.max(scores, axis=-1, keepdims=True)
+    probs = np.exp(scores - scores_max)
+    probs = probs / np.sum(probs, axis=-1, keepdims=True)
+    ref_o = probs @ v_ref
+
+    q_off = 0
+    k_off = len(q_bytes)
+    v_off = k_off + len(k_bytes)
+    o_off = v_off + len(v_bytes)
+    o_size = seq_q * head_dim * 2
+
+    vm = GcnVirtualMachine(104, 256, 64)
+    context = GpuContext()
+    cfg = FlashAttentionConfig(head_dim=head_dim, block_r=16, block_c=block_c, dtype=dtype)
+
+    for i in range(64):
+        vm.v[0][i] = i
+    vm.s[0] = 0
+    vm.s[1] = 0
+    vm.s[2] = 0
+    vm.s[3] = 0
+    vm.s[4] = 0
+
+    scale_log2e = scale * math.log2(math.e)
+    vm.smem.mem[0:8] = int.to_bytes(q_off, 8, "little")
+    vm.smem.mem[8:16] = int.to_bytes(k_off, 8, "little")
+    vm.smem.mem[16:24] = int.to_bytes(v_off, 8, "little")
+    vm.smem.mem[24:32] = int.to_bytes(o_off, 8, "little")
+    vm.smem.mem[32:36] = int.to_bytes(seq_q, 4, "little")
+    vm.smem.mem[36:40] = int.to_bytes(seq_kv, 4, "little")
+    vm.smem.mem[40:44] = int.to_bytes(1, 4, "little")
+    vm.smem.mem[44:48] = int.to_bytes(1, 4, "little")
+    vm.smem.mem[48:52] = struct.pack("f", scale_log2e)
+    vm.smem.mem[52:56] = int.to_bytes(1 if causal else 0, 4, "little")
+
+    vm.vmem.mem[q_off:k_off] = bytearray(q_bytes)
+    vm.vmem.mem[k_off:v_off] = bytearray(k_bytes)
+    vm.vmem.mem[v_off:o_off] = bytearray(v_bytes)
+
+    flash_attention_fwd(context, "fa2_vm_test", "gfx942", cfg, default_fa2_arguments())
+    vm.run(context)
+
+    raw_o = vm.vmem.mem[o_off : o_off + o_size]
+    if dtype == DataType.FP16:
+        out_o = np.frombuffer(raw_o, dtype=np.float16).reshape((seq_q, head_dim)).astype(np.float32)
+    else:
+        out_u16 = np.frombuffer(raw_o, dtype=np.uint16).reshape((seq_q, head_dim))
+        out_o = _bf16_u16_to_fp32(out_u16)
+
+    max_diff = float(np.max(np.abs(out_o - ref_o)))
+    assert np.allclose(out_o, ref_o, atol=atol, rtol=2e-2), f"FA2 VM mismatch! max_diff={max_diff}"
+
+
+@pytest.mark.parametrize(
+    "seq_q,seq_kv,head_dim,dtype,causal,atol",
+    [
+        (16, 32, 64, DataType.FP16, False, 2e-2),
+        (16, 32, 64, DataType.FP16, True, 2e-2),
+        (16, 32, 128, DataType.FP16, True, 2e-2),
+        (13, 27, 64, DataType.FP16, False, 2e-2),
+        (13, 27, 64, DataType.FP16, True, 2e-2),
+        (16, 32, 64, DataType.BF16, True, 5e-2),
+    ],
+)
+def test_flash_attention_vm(seq_q, seq_kv, head_dim, dtype, causal, atol):
+    _run_fa2_vm(seq_q, seq_kv, head_dim, dtype, causal, block_c=16, atol=atol)
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP16, DataType.BF16])
+def test_flash_attention_compile_mi300x(dtype):
+    cfg = FlashAttentionConfig(head_dim=128, block_r=64, block_c=64, dtype=dtype, arch="gfx942")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ret = compile_fa2_kernel(f"fa2_fwd_d128_{dtype.name.lower()}", cfg, tmpdir)
+        assert ret == 0
