@@ -13,11 +13,14 @@ from pytorch_ext.fused_ops import (
     _ensure_fused_loaded,
     fused_add_rmsnorm,
     fused_add_rmsnorm_fp8_quant,
+    fused_fp8_gemm_skinny_splitk,
     fused_fp8_linear,
     fused_fp8_linear_prequant,
     fused_rmsnorm,
     fused_rmsnorm_fp8_quant,
     fused_rope_kv_write,
+    fused_splitk_reduce_add_rmsnorm,
+    fused_splitk_reduce_add_rmsnorm_fp8_quant,
     fused_swiglu,
     fused_swiglu_fp8_quant,
 )
@@ -70,7 +73,16 @@ class FusedLlamaModel:
     ) -> None:
         _ensure_fused_loaded()
         self.embed_tokens = embed_tokens
-        self.lm_head = lm_head
+        self.fp8_weights = fp8_weights
+        if fp8_weights and lm_head.dtype == torch.bfloat16:
+            lm_fp8, lm_s1d, lm_s1n = _quantize_weight_fp8_per_channel(lm_head)
+            self.lm_head = lm_fp8
+            self.s_lm_1d: Optional[torch.Tensor] = lm_s1d
+            self.s_lm_1xN: Optional[torch.Tensor] = lm_s1n
+        else:
+            self.lm_head = lm_head
+            self.s_lm_1d = None
+            self.s_lm_1xN = None
         self.final_norm_w = final_norm_w
         self.layers = layers
         self.cos_tab = cos_tab
@@ -80,7 +92,6 @@ class FusedLlamaModel:
         self.num_heads_kv = num_heads_kv
         self.head_dim = head_dim
         self.rms_eps = rms_eps
-        self.fp8_weights = fp8_weights
 
     @classmethod
     def from_hf(
@@ -276,15 +287,31 @@ class FusedLlamaModel:
                     mlp_fp8, mlp_scale, lw.w_gate_up, lw.s_gu_1d, lw.s_gu_1xN, (batch, seq_q)
                 )
                 act_fp8, act_scale = fused_swiglu_fp8_quant(gate_up)
-                down = fused_fp8_linear_prequant(
-                    act_fp8, act_scale, lw.w_down, lw.s_down_1d, lw.s_down_1xN, (batch, seq_q)
-                )
-                if idx + 1 < self.num_layers:
-                    normed_fp8, normed_scale = fused_add_rmsnorm_fp8_quant(
-                        down, residual, self.layers[idx + 1].input_norm_w, self.rms_eps
+                M_cur, K_down = act_fp8.shape
+                N_down = lw.w_down.shape[0]
+                if M_cur <= 16 and K_down >= 8192 and (K_down % 256 == 0) and (N_down % 16 == 0):
+                    partials = fused_fp8_gemm_skinny_splitk(
+                        act_fp8, act_scale, lw.w_down, lw.s_down_1d, split_k=4
                     )
+                    res_2d = residual.view(M_cur, N_down)
+                    if idx + 1 < self.num_layers:
+                        normed_fp8, normed_scale = fused_splitk_reduce_add_rmsnorm_fp8_quant(
+                            partials, res_2d, self.layers[idx + 1].input_norm_w, self.rms_eps
+                        )
+                    else:
+                        normed = fused_splitk_reduce_add_rmsnorm(
+                            partials, res_2d, self.final_norm_w, self.rms_eps
+                        ).view(batch, seq_q, N_down)
                 else:
-                    normed = fused_add_rmsnorm(down, residual, self.final_norm_w, self.rms_eps)
+                    down = fused_fp8_linear_prequant(
+                        act_fp8, act_scale, lw.w_down, lw.s_down_1d, lw.s_down_1xN, (batch, seq_q)
+                    )
+                    if idx + 1 < self.num_layers:
+                        normed_fp8, normed_scale = fused_add_rmsnorm_fp8_quant(
+                            down, residual, self.layers[idx + 1].input_norm_w, self.rms_eps
+                        )
+                    else:
+                        normed = fused_add_rmsnorm(down, residual, self.final_norm_w, self.rms_eps)
             else:
                 normed_mlp = fused_add_rmsnorm(o_proj, residual, lw.post_attn_norm_w, self.rms_eps)
                 gate_up = F.linear(normed_mlp, lw.w_gate_up)
@@ -297,6 +324,8 @@ class FusedLlamaModel:
                 )
                 normed = fused_add_rmsnorm(down, residual, next_norm_w, self.rms_eps)
 
+        if self.fp8_weights and self.s_lm_1d is not None:
+            return fused_fp8_linear(normed, self.lm_head, self.s_lm_1d, self.s_lm_1xN)
         return F.linear(normed, self.lm_head)
 
     def generate_greedy(self, input_ids: torch.Tensor, max_new_tokens: int) -> torch.Tensor:

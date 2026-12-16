@@ -309,13 +309,19 @@ def flash_decoding_split_kv(
             v_o_f32.append([context.vgpr_counter + i for i in range(elems_per_lane)])
             context.vgpr_counter += elems_per_lane
 
-        # Packed K and V load buffers (even-aligned when >1 dword for buffer_load_dwordx4/x2)
+        # Packed K and V load buffers (double-buffered, even-aligned when >1 dword)
         if kv_packed_dwords > 1 and context.vgpr_counter % 2 != 0:
             context.vgpr_counter += 1
         v_k_pack = context.vgpr_counter; context.vgpr_counter += kv_packed_dwords
         if kv_packed_dwords > 1 and context.vgpr_counter % 2 != 0:
             context.vgpr_counter += 1
         v_v_pack = context.vgpr_counter; context.vgpr_counter += kv_packed_dwords
+        if kv_packed_dwords > 1 and context.vgpr_counter % 2 != 0:
+            context.vgpr_counter += 1
+        v_k_pack_b = context.vgpr_counter; context.vgpr_counter += kv_packed_dwords
+        if kv_packed_dwords > 1 and context.vgpr_counter % 2 != 0:
+            context.vgpr_counter += 1
+        v_v_pack_b = context.vgpr_counter; context.vgpr_counter += kv_packed_dwords
 
         # 1. Load kernargs
         context.comment(f"Load FlashDecoding Split-KV kernargs ({num_kern_dwords * 4} bytes)")
@@ -494,14 +500,15 @@ def flash_decoding_split_kv(
             for idx in v_o_f32[qi]:
                 context.v_mov_b32(Vgpr(idx), 0)
 
-        # 6. Split-KV Loop
-        context.label(lbl("kv_loop"))
+        # 6. Double-Buffered Software-Pipelined Split-KV Loop
         context.s_cmp_lt_u32(Sgpr(s_k_base), Sgpr(s_k_end))
         context.s_cbranch_scc0(lbl("kv_loop_end"))
 
         # Temp VGPRs: v_k_idx, v_goff, v_dot, v_tmp_p, v_m_new, v_alpha[g], v_p[g], (+1 align), v_kv_f32[elems_per_lane]
         loop_tmp_count = 5 + 2 * g + 1 + elems_per_lane
-        with alloc_tmp_vgpr(loop_tmp_count) as vtmp:
+        log2_epl = int(math.log2(elems_per_lane))
+        with alloc_tmp_vgpr(loop_tmp_count) as vtmp, alloc_tmp_sgpr(2) as stmp_knext:
+            s_k_next = stmp_knext.split(1)[0]
             v_pool = vtmp.split(1)
             v_k_idx = v_pool[0]
             v_goff = v_pool[1]
@@ -515,115 +522,144 @@ def flash_decoding_split_kv(
                 kv_base += 1
             v_kv_f32 = v_pool[kv_base : kv_base + elems_per_lane]
 
-            context.v_add_u32(v_k_idx, Vgpr(v_sg_id), Sgpr(s_k_base))
-            if cfg.paged:
-                with alloc_tmp_sgpr(4) as stmp:
-                    s_t0, s_t1, s_lo, s_hi = stmp.split(1)
-                    context.s_lshr_b32(s_t0, Sgpr(s_k_base), 4)
-                    context.s_lshl_b32(s_t0, s_t0, 2)
-                    context.s_add_u32(s_lo, Sgpr(s_bt_row_lo), s_t0)
-                    context.s_addc_u32(s_hi, Sgpr(s_bt_row_hi), 0)
-                    context.s_load_dword(s_t0, SgprRange(s_lo.index, 2), 0)
-                    context.s_waitcnt(lgkmcnt=0)
-                    context.s_mul_i32(s_t1, s_t0, Sgpr(s_num_hkv))
-                    context.s_add_i32(s_t1, s_t1, Sgpr(s_h_kv))
-                    block_head_bytes = cfg.block_size * cfg.head_dim * cfg.kv_elem_bytes
-                    context.s_mul_i32(s_lo, s_t1, block_head_bytes)
-                    context.s_mul_hi_u32(s_hi, s_t1, block_head_bytes)
-                    context.s_add_u32(Sgpr(s_srd_k), Sgpr(s_kernargs + 2), s_lo)
-                    context.s_addc_u32(Sgpr(s_srd_k + 1), Sgpr(s_kernargs + 3), s_hi)
-                    context.s_add_u32(Sgpr(s_srd_v), Sgpr(s_kernargs + 4), s_lo)
-                    context.s_addc_u32(Sgpr(s_srd_v + 1), Sgpr(s_kernargs + 5), s_hi)
-                context.v_and_b32(v_goff, 15, v_k_idx)
-                context.v_mul_lo_u32(v_goff, v_goff, Sgpr(s_head_dim))
-            else:
-                context.v_mul_lo_u32(v_goff, v_k_idx, Sgpr(s_head_dim))
-            log2_epl = int(math.log2(elems_per_lane))
-            context.v_lshlrev_b32(v_tmp_p, log2_epl, Vgpr(v_sg_lane))
-            context.v_add_u32(v_goff, v_goff, v_tmp_p)
-            if cfg.kv_elem_bytes == 2:
-                context.v_lshlrev_b32(v_goff, 1, v_goff)
-            context.v_cmp_gt_u32(Sgpr(s_k_end), v_k_idx)
-            context.v_cndmask_b32(v_goff, Vgpr(v_oob), v_goff)
-
-            if kv_packed_dwords == 4:
-                context.buffer_load_dwordx4(
-                    VgprRange(v_k_pack, 4), v_goff, SgprRange(s_srd_k, 4), 0, 0
-                )
-                context.buffer_load_dwordx4(
-                    VgprRange(v_v_pack, 4), v_goff, SgprRange(s_srd_v, 4), 0, 0
-                )
-            elif kv_packed_dwords == 2:
-                context.buffer_load_dwordx2(
-                    VgprRange(v_k_pack, 2), v_goff, SgprRange(s_srd_k, 4), 0, 0
-                )
-                context.buffer_load_dwordx2(
-                    VgprRange(v_v_pack, 2), v_goff, SgprRange(s_srd_v, 4), 0, 0
-                )
-            else:
-                context.buffer_load_dword(
-                    Vgpr(v_k_pack), v_goff, SgprRange(s_srd_k, 4), 0, 0
-                )
-                context.buffer_load_dword(
-                    Vgpr(v_v_pack), v_goff, SgprRange(s_srd_v, 4), 0, 0
-                )
-
-            # Wait for K while V is still in flight
-            context.s_waitcnt(vmcnt=1)
-            if cfg.kv_dtype == DataType.FP8:
-                _emit_unpack_fp8_to_f32(context, v_k_pack, kv_packed_dwords, v_kv_f32)
-            else:
-                _emit_unpack_16bit_to_f32(
-                    context, v_k_pack, kv_packed_dwords, v_kv_f32, cfg.dtype, Sgpr(s_bf16_mask)
-                )
-
-            for qi in range(g):
-                q_regs_qi = [Vgpr(idx) for idx in v_q_f32[qi]]
-                context.v_mul_f32(v_dot, q_regs_qi[0], v_kv_f32[0])
-                for i in range(1, elems_per_lane):
-                    context.v_fma_f32(v_dot, q_regs_qi[i], v_kv_f32[i], v_dot)
-
-                # 16-lane sub-group reduction
-                for vp in (v_perm1, v_perm2, v_perm4, v_perm8):
-                    context.ds_bpermute_b32(v_tmp_p, Vgpr(vp), v_dot)
-                    context.s_waitcnt(lgkmcnt=0)
-                    context.v_add_f32(v_dot, v_dot, v_tmp_p)
-
-                # Mask OOB sub-groups to -1e30 (keep v_k_idx intact across all qi)
+            def emit_issue_kv_load(s_k_pos: int, k_dst: int, v_dst: int) -> None:
+                context.v_add_u32(v_k_idx, Vgpr(v_sg_id), Sgpr(s_k_pos))
+                if cfg.paged:
+                    with alloc_tmp_sgpr(4) as stmp:
+                        s_t0, s_t1, s_lo, s_hi = stmp.split(1)
+                        context.s_lshr_b32(s_t0, Sgpr(s_k_pos), 4)
+                        context.s_lshl_b32(s_t0, s_t0, 2)
+                        context.s_add_u32(s_lo, Sgpr(s_bt_row_lo), s_t0)
+                        context.s_addc_u32(s_hi, Sgpr(s_bt_row_hi), 0)
+                        context.s_load_dword(s_t0, SgprRange(s_lo.index, 2), 0)
+                        context.s_waitcnt(lgkmcnt=0)
+                        context.s_mul_i32(s_t1, s_t0, Sgpr(s_num_hkv))
+                        context.s_add_i32(s_t1, s_t1, Sgpr(s_h_kv))
+                        block_head_bytes = cfg.block_size * cfg.head_dim * cfg.kv_elem_bytes
+                        context.s_mul_i32(s_lo, s_t1, block_head_bytes)
+                        context.s_mul_hi_u32(s_hi, s_t1, block_head_bytes)
+                        context.s_add_u32(Sgpr(s_srd_k), Sgpr(s_kernargs + 2), s_lo)
+                        context.s_addc_u32(Sgpr(s_srd_k + 1), Sgpr(s_kernargs + 3), s_hi)
+                        context.s_add_u32(Sgpr(s_srd_v), Sgpr(s_kernargs + 4), s_lo)
+                        context.s_addc_u32(Sgpr(s_srd_v + 1), Sgpr(s_kernargs + 5), s_hi)
+                    context.v_and_b32(v_goff, 15, v_k_idx)
+                    context.v_mul_lo_u32(v_goff, v_goff, Sgpr(s_head_dim))
+                else:
+                    context.v_mul_lo_u32(v_goff, v_k_idx, Sgpr(s_head_dim))
+                context.v_lshlrev_b32(v_tmp_p, log2_epl, Vgpr(v_sg_lane))
+                context.v_add_u32(v_goff, v_goff, v_tmp_p)
+                if cfg.kv_elem_bytes == 2:
+                    context.v_lshlrev_b32(v_goff, 1, v_goff)
                 context.v_cmp_gt_u32(Sgpr(s_k_end), v_k_idx)
-                context.v_cndmask_b32(v_dot, Vgpr(v_neg_inf), v_dot)
+                context.v_cndmask_b32(v_goff, Vgpr(v_oob), v_goff)
 
-                # Online softmax update for Q head qi
-                v_alpha = v_alpha_list[qi]
-                v_p = v_p_list[qi]
-                context.v_max_f32(v_m_new, Vgpr(v_m[qi]), v_dot)
-                context.v_sub_f32(v_alpha, Vgpr(v_m[qi]), v_m_new)
-                context.v_exp_f32(v_alpha, v_alpha)
-                context.v_sub_f32(v_p, v_dot, v_m_new)
-                context.v_exp_f32(v_p, v_p)
-                context.s_nop(0)
+                if kv_packed_dwords == 4:
+                    context.buffer_load_dwordx4(
+                        VgprRange(k_dst, 4), v_goff, SgprRange(s_srd_k, 4), 0, 0
+                    )
+                    context.buffer_load_dwordx4(
+                        VgprRange(v_dst, 4), v_goff, SgprRange(s_srd_v, 4), 0, 0
+                    )
+                elif kv_packed_dwords == 2:
+                    context.buffer_load_dwordx2(
+                        VgprRange(k_dst, 2), v_goff, SgprRange(s_srd_k, 4), 0, 0
+                    )
+                    context.buffer_load_dwordx2(
+                        VgprRange(v_dst, 2), v_goff, SgprRange(s_srd_v, 4), 0, 0
+                    )
+                else:
+                    context.buffer_load_dword(
+                        Vgpr(k_dst), v_goff, SgprRange(s_srd_k, 4), 0, 0
+                    )
+                    context.buffer_load_dword(
+                        Vgpr(v_dst), v_goff, SgprRange(s_srd_v, 4), 0, 0
+                    )
 
-                context.v_mul_f32(Vgpr(v_l[qi]), Vgpr(v_l[qi]), v_alpha)
-                context.v_add_f32(Vgpr(v_l[qi]), Vgpr(v_l[qi]), v_p)
-                context.v_mov_b32(Vgpr(v_m[qi]), v_m_new)
+            def emit_compute_kv_step(
+                k_src: int, v_src: int, s_k_pos: int, vmcnt_k: int, vmcnt_v: int
+            ) -> None:
+                context.s_waitcnt(vmcnt=vmcnt_k)
+                context.v_add_u32(v_k_idx, Vgpr(v_sg_id), Sgpr(s_k_pos))
+                if cfg.kv_dtype == DataType.FP8:
+                    _emit_unpack_fp8_to_f32(context, k_src, kv_packed_dwords, v_kv_f32)
+                else:
+                    _emit_unpack_16bit_to_f32(
+                        context, k_src, kv_packed_dwords, v_kv_f32, cfg.dtype, Sgpr(s_bf16_mask)
+                    )
 
-            context.s_waitcnt(vmcnt=0)
-            if cfg.kv_dtype == DataType.FP8:
-                _emit_unpack_fp8_to_f32(context, v_v_pack, kv_packed_dwords, v_kv_f32)
-            else:
-                _emit_unpack_16bit_to_f32(
-                    context, v_v_pack, kv_packed_dwords, v_kv_f32, cfg.dtype, Sgpr(s_bf16_mask)
-                )
-            for qi in range(g):
-                v_alpha = v_alpha_list[qi]
-                v_p = v_p_list[qi]
-                for i in range(elems_per_lane):
-                    vo = Vgpr(v_o_f32[qi][i])
-                    context.v_mul_f32(vo, vo, v_alpha)
-                    context.v_fma_f32(vo, v_p, v_kv_f32[i], vo)
+                for qi in range(g):
+                    q_regs_qi = [Vgpr(idx) for idx in v_q_f32[qi]]
+                    context.v_mul_f32(v_dot, q_regs_qi[0], v_kv_f32[0])
+                    for i in range(1, elems_per_lane):
+                        context.v_fma_f32(v_dot, q_regs_qi[i], v_kv_f32[i], v_dot)
 
-        context.s_add_i32(Sgpr(s_k_base), Sgpr(s_k_base), cfg.num_subgroups)
-        context.s_branch(lbl("kv_loop"))
+                    # 16-lane sub-group reduction
+                    for vp in (v_perm1, v_perm2, v_perm4, v_perm8):
+                        context.ds_bpermute_b32(v_tmp_p, Vgpr(vp), v_dot)
+                        context.s_waitcnt(lgkmcnt=0)
+                        context.v_add_f32(v_dot, v_dot, v_tmp_p)
+
+                    # Mask OOB sub-groups to -1e30 (keep v_k_idx intact across all qi)
+                    context.v_cmp_gt_u32(Sgpr(s_k_end), v_k_idx)
+                    context.v_cndmask_b32(v_dot, Vgpr(v_neg_inf), v_dot)
+
+                    # Online softmax update for Q head qi
+                    v_alpha = v_alpha_list[qi]
+                    v_p = v_p_list[qi]
+                    context.v_max_f32(v_m_new, Vgpr(v_m[qi]), v_dot)
+                    context.v_sub_f32(v_alpha, Vgpr(v_m[qi]), v_m_new)
+                    context.v_exp_f32(v_alpha, v_alpha)
+                    context.v_sub_f32(v_p, v_dot, v_m_new)
+                    context.v_exp_f32(v_p, v_p)
+                    context.s_nop(0)
+
+                    context.v_mul_f32(Vgpr(v_l[qi]), Vgpr(v_l[qi]), v_alpha)
+                    context.v_add_f32(Vgpr(v_l[qi]), Vgpr(v_l[qi]), v_p)
+                    context.v_mov_b32(Vgpr(v_m[qi]), v_m_new)
+
+                context.s_waitcnt(vmcnt=vmcnt_v)
+                if cfg.kv_dtype == DataType.FP8:
+                    _emit_unpack_fp8_to_f32(context, v_src, kv_packed_dwords, v_kv_f32)
+                else:
+                    _emit_unpack_16bit_to_f32(
+                        context, v_src, kv_packed_dwords, v_kv_f32, cfg.dtype, Sgpr(s_bf16_mask)
+                    )
+                for qi in range(g):
+                    v_alpha = v_alpha_list[qi]
+                    v_p = v_p_list[qi]
+                    for i in range(elems_per_lane):
+                        vo = Vgpr(v_o_f32[qi][i])
+                        context.v_mul_f32(vo, vo, v_alpha)
+                        context.v_fma_f32(vo, v_p, v_kv_f32[i], vo)
+
+            # Prologue: issue first KV load into buf0
+            emit_issue_kv_load(s_k_base, v_k_pack, v_v_pack)
+
+            context.label(lbl("kv_loop"))
+            # Half 0: compute buf0 while prefetching buf1 (if next step exists)
+            context.s_add_i32(s_k_next, Sgpr(s_k_base), cfg.num_subgroups)
+            context.s_cmp_lt_u32(s_k_next, Sgpr(s_k_end))
+            context.s_cbranch_scc0(lbl("kv_tail_buf0"))
+            emit_issue_kv_load(s_k_next.index, v_k_pack_b, v_v_pack_b)
+            emit_compute_kv_step(v_k_pack, v_v_pack, s_k_base, vmcnt_k=3, vmcnt_v=2)
+            context.s_mov_b32(Sgpr(s_k_base), s_k_next)
+
+            # Half 1: compute buf1 while prefetching buf0 (if next step exists)
+            context.s_add_i32(s_k_next, Sgpr(s_k_base), cfg.num_subgroups)
+            context.s_cmp_lt_u32(s_k_next, Sgpr(s_k_end))
+            context.s_cbranch_scc0(lbl("kv_tail_buf1"))
+            emit_issue_kv_load(s_k_next.index, v_k_pack, v_v_pack)
+            emit_compute_kv_step(v_k_pack_b, v_v_pack_b, s_k_base, vmcnt_k=3, vmcnt_v=2)
+            context.s_mov_b32(Sgpr(s_k_base), s_k_next)
+            context.s_branch(lbl("kv_loop"))
+
+            context.label(lbl("kv_tail_buf0"))
+            emit_compute_kv_step(v_k_pack, v_v_pack, s_k_base, vmcnt_k=1, vmcnt_v=0)
+            context.s_branch(lbl("kv_loop_end"))
+
+            context.label(lbl("kv_tail_buf1"))
+            emit_compute_kv_step(v_k_pack_b, v_v_pack_b, s_k_base, vmcnt_k=1, vmcnt_v=0)
+
         context.label(lbl("kv_loop_end"))
 
         if cfg.kv_dtype == DataType.FP8:

@@ -157,6 +157,53 @@ def fused_fp8_gemm_skinny(
     return torch.ops.amdgpu_arch_fused.fp8_gemm_skinny(x_fp8, x_scale, w_fp8, w_scale_1d)
 
 
+def fused_fp8_gemm_skinny_splitk(
+    x_fp8: "torch.Tensor",
+    x_scale: "torch.Tensor",
+    w_fp8: "torch.Tensor",
+    w_scale_1d: "torch.Tensor",
+    split_k: int = 4,
+) -> "torch.Tensor":
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.fp8_gemm_skinny_splitk(
+        x_fp8, x_scale, w_fp8, w_scale_1d, split_k
+    )
+
+
+def fused_splitk_reduce_add_rmsnorm_fp8_quant(
+    partials: "torch.Tensor",
+    residual: "torch.Tensor",
+    weight: "torch.Tensor",
+    eps: float = 1e-5,
+) -> tuple["torch.Tensor", "torch.Tensor"]:
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.splitk_reduce_add_rmsnorm_fp8_quant(
+        partials, residual, weight, eps
+    )
+
+
+def fused_splitk_reduce_add_rmsnorm(
+    partials: "torch.Tensor",
+    residual: "torch.Tensor",
+    weight: "torch.Tensor",
+    eps: float = 1e-5,
+) -> "torch.Tensor":
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.splitk_reduce_add_rmsnorm(
+        partials, residual, weight, eps
+    )
+
+
+def fused_fp8_gemm_skinny_2n(
+    x_fp8: "torch.Tensor",
+    x_scale: "torch.Tensor",
+    w_fp8: "torch.Tensor",
+    w_scale_1d: "torch.Tensor",
+) -> "torch.Tensor":
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.fp8_gemm_skinny_2n(x_fp8, x_scale, w_fp8, w_scale_1d)
+
+
 def fused_fp8_linear_prequant(
     x_fp8: "torch.Tensor",
     x_scale: "torch.Tensor",
@@ -168,16 +215,20 @@ def fused_fp8_linear_prequant(
     """FP8 linear layer from pre-quantized FP8 activation [M, K]."""
     M, K = x_fp8.shape
     N = w_fp8.shape[0]
-    if M <= 16 and K <= 4096 and N <= 8192 and (K % 256 == 0) and (N % 16 == 0):
-        out = fused_fp8_gemm_skinny(x_fp8, x_scale, w_fp8, w_scale_1d)
-    else:
-        out = torch._scaled_mm(
-            x_fp8,
-            w_fp8.t(),
-            scale_a=x_scale,
-            scale_b=w_scale_1xN,
-            out_dtype=torch.bfloat16,
-        )
+    if M <= 16 and K <= 4096 and (K % 256 == 0):
+        if N <= 8192 and (N % 16 == 0):
+            out = fused_fp8_gemm_skinny(x_fp8, x_scale, w_fp8, w_scale_1d)
+            return out.view(*out_prefix_shape, N)
+        if N <= 32768 and (N % 32 == 0):
+            out = fused_fp8_gemm_skinny_2n(x_fp8, x_scale, w_fp8, w_scale_1d)
+            return out.view(*out_prefix_shape, N)
+    out = torch._scaled_mm(
+        x_fp8,
+        w_fp8.t(),
+        scale_a=x_scale,
+        scale_b=w_scale_1xN,
+        out_dtype=torch.bfloat16,
+    )
     return out.view(*out_prefix_shape, N)
 
 
