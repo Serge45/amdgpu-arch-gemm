@@ -185,7 +185,9 @@ def flash_attention_fwd(
         v_lds_k_read = context.vgpr_counter; context.vgpr_counter += 1
         v_lds_v_base = context.vgpr_counter; context.vgpr_counter += 1
 
-        # Q resident in VGPRs: num_d_blks * 2 VGPRs
+        # Q resident in VGPRs: num_d_blks * 2 VGPRs (even-aligned)
+        if context.vgpr_counter % 2 != 0:
+            context.vgpr_counter += 1
         v_q_reg = []
         for _ in range(num_d_blks):
             base = context.vgpr_counter
@@ -441,6 +443,7 @@ def flash_attention_fwd(
                         VgprRange(v_q_reg[d_blk], 2),
                         AccVgprRange(a_s_acc[c_blk], 4),
                     )
+        context.s_nop(6)
 
         # Online Softmax
         context.comment("Online Softmax (2x ds_bpermute_b32, 0 LDS)")
@@ -587,6 +590,7 @@ def flash_attention_fwd(
                     context.v_or_b32(v_v0, v_v0, v_t0)
                     context.v_lshlrev_b32(v_t1, 16, v_t1)
                     context.v_or_b32(v_v1, v_v1, v_t1)
+                    context.s_nop(1)
                     mfma_fn(
                         AccVgprRange(a_o_acc[d_blk], 4),
                         v_v_pair,
@@ -619,9 +623,11 @@ def flash_attention_fwd(
                     context.v_accvgpr_read_b32(vr, AccVgpr(a_o_acc[d_blk] + idx))
                     context.v_mul_f32(vr, vr, v_inv_l)
 
+                v_out0 = Vgpr(v_q_reg[d_blk])
+                v_out1 = Vgpr(v_q_reg[d_blk] + 1)
                 if cfg.dtype == DataType.FP16:
-                    context.v_cvt_pkrtz_f16_f32(v_o0, v_o0, v_o1)
-                    context.v_cvt_pkrtz_f16_f32(v_o1, v_o2, v_o3)
+                    context.v_cvt_pkrtz_f16_f32(v_out0, v_o0, v_o1)
+                    context.v_cvt_pkrtz_f16_f32(v_out1, v_o2, v_o3)
                 else:
                     with alloc_tmp_sgpr(1) as s_perm_bf16:
                         with alloc_tmp_vgpr(2) as v_bf_tmp:
@@ -632,8 +638,8 @@ def flash_attention_fwd(
                                 context.v_and_b32(v_lsb, 1, v_lsb)
                                 context.v_add_u32(v_bias, 0x7FFF, v_lsb)
                                 context.v_add_u32(vr, vr, v_bias)
-                            context.v_perm_b32(v_o0, v_o1, v_o0, s_perm_bf16)
-                            context.v_perm_b32(v_o1, v_o3, v_o2, s_perm_bf16)
+                            context.v_perm_b32(v_out0, v_o1, v_o0, s_perm_bf16)
+                            context.v_perm_b32(v_out1, v_o3, v_o2, s_perm_bf16)
 
                 context.v_mul_lo_u32(v_off, Vgpr(v_q_global), Sgpr(s_head_dim))
                 context.v_add_u32(v_off, v_off, Vgpr(v_k_grp))
@@ -649,7 +655,7 @@ def flash_attention_fwd(
                 context.v_cmp_gt_u32(Sgpr(s_seq_q), Vgpr(v_q_global))
                 context.v_cndmask_b32(v_off, v_oob, v_off)
                 context.buffer_store_dwordx2(
-                    VgprRange(v_o0.index, 2),
+                    VgprRange(v_q_reg[d_blk], 2),
                     v_off,
                     SgprRange(s_srd_o, 4),
                     0,

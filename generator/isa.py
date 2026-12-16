@@ -144,6 +144,10 @@ class FunctionMeta:
         return self.argument_num_bytes // 4
 
     def ro_data(self):
+        accum_offset = max((self.vgpr_count + 3) // 4 * 4, 4)
+        next_free_vgpr = (
+            accum_offset + self.agpr_count if self.agpr_count > 0 else self.vgpr_count
+        )
         return f"""
 .rodata
 .p2align 6
@@ -152,9 +156,9 @@ class FunctionMeta:
   .amdhsa_system_sgpr_workgroup_id_x 1
   .amdhsa_system_sgpr_workgroup_id_y 1
   .amdhsa_system_sgpr_workgroup_id_z 1
-  .amdhsa_accum_offset {max((self.vgpr_count+3)//4*4, 4)}
+  .amdhsa_accum_offset {accum_offset}
   .amdhsa_group_segment_fixed_size {self.group_segment_fixed_size}
-  .amdhsa_next_free_vgpr {self.vgpr_count+self.agpr_count}
+  .amdhsa_next_free_vgpr {next_free_vgpr}
   .amdhsa_next_free_sgpr {self.sgpr_count}
 .end_amdhsa_kernel
 """
