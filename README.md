@@ -69,16 +69,19 @@ Evaluated end-to-end on **AMD Instinct MI300X (`gfx942`)** inside PyTorch `2.9.1
 
 ![MI300X FlashAttention-2 and FlashDecoding Suite](docs/assets/mi300x_attention_suite.svg)
 
-| Llama-3-8B Workload (`S_kv=4096 / 8192`) | Mode | PyTorch SDPA (`AOTriton`) | Ours (`BF16 KV`) | Ours (`FP8 KV`, *50% VRAM*) | End-to-End Speedup |
+| Llama-3-8B Workload (`32 Layers`) | Mode | PyTorch HF SDPA (`AOTriton`) | `FusedLlamaModel` (`BF16`) | `FusedLlamaModel` (`FP8 W8A8 + FP8 KV`) | End-to-End Speedup |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Prefill** (`B=1, S=2048 / 4096`) | Eager | `78.92 / 158.09 ms` | **`77.36 / 153.65 ms`** | — | **1.02x – 1.03x** |
-| **Decode** (`B=1, S_kv=4096`) | Eager | `19.93 ms` (`50.2 tok/s`) | **`19.77 ms` (`50.6 tok/s`)** | — | **1.01x** |
-| **Decode** (`B=1, S_kv=8192`) | Eager | `20.79 ms` (`48.1 tok/s`) | **`19.37 ms` (`51.6 tok/s`)** | — | **1.07x** |
-| **Decode** (`B=8, S_kv=4096 / 8192`) | Eager | `20.24 / 33.88 ms` | **`19.22 / 28.58 ms`** | — | **1.05x – 1.19x** |
-| **Decode** (`B=1, S_kv=4096`) | **HIP Graph** | `17.23 ms` (`58.0 tok/s`) | **`7.80 ms` (`128.2 tok/s`)** | — | **2.21x** |
-| **Decode** (`B=1, S_kv=8192`) | **HIP Graph** | `26.37 ms` (`37.9 tok/s`) | **`8.54 ms` (`117.0 tok/s`)** | **`9.80 ms` (`102.0 tok/s`)** | **3.09x** / **2.71x** |
-| **Decode** (`B=8, S_kv=4096`) | **HIP Graph** | `17.65 ms` (`453.2 tok/s`) | **`12.45 ms` (`642.7 tok/s`)** | — | **1.42x** |
-| **Decode** (`B=8, S_kv=8192`) | **HIP Graph** | `26.70 ms` (`299.6 tok/s`) | `16.91 ms` (`473.0 tok/s`) | **`16.86 ms` (`474.5 tok/s`)** | **1.58x** / **1.57x** |
+| **Prefill** (`B=1, S=2048`) | Eager | `92.19 – 117.16 ms` | `74.33 ms` (`27,553 tok/s`) | **`56.84 ms` (`36,031 tok/s`)** | **1.24x** / **1.52x – 2.06x** |
+| **Prefill** (`B=1, S=4096`) | Eager | `172.25 – 176.95 ms` | `151.06 ms` (`27,115 tok/s`) | **`109.92 ms` (`37,265 tok/s`)** | **1.14x** / **1.58x** |
+| **Decode** (`B=1, S_kv=4096`) | Eager | `21.75 ms` (`46.0 tok/s`) | `6.34 ms` (`157.7 tok/s`) | **`5.82 ms` (`171.9 tok/s`)** | **3.43x** / **3.74x** |
+| **Decode** (`B=1, S_kv=8192`) | Eager | `30.08 ms` (`33.2 tok/s`) | `6.98 ms` (`143.3 tok/s`) | **`5.84 ms` (`171.3 tok/s`)** | **4.31x** / **5.15x** |
+| **Decode** (`B=8, S_kv=4096`) | Eager | `21.02 ms` (`380.6 tok/s`) | `10.62 ms` (`753.4 tok/s`) | **`8.87 ms` (`902.1 tok/s`)** | **1.98x** / **2.37x** |
+| **Decode** (`B=1, S_kv=4096`) | **HIP Graph** | `22.07 ms` (`45.3 tok/s`) | `6.32 ms` (`158.3 tok/s`) | **`5.32 ms` (`188.1 tok/s`)** | **3.34x** / **4.15x** |
+| **Decode** (`B=1, S_kv=8192`) | **HIP Graph** | `31.02 ms` (`32.2 tok/s`) | `6.93 ms` (`144.4 tok/s`) | **`5.82 ms` (`171.8 tok/s`)** | **4.37x** / **5.33x** |
+| **Decode** (`B=8, S_kv=4096`) | **HIP Graph** | `21.75 ms` (`367.8 tok/s`) | `10.58 ms` (`756.2 tok/s`) | **`9.34 ms` (`856.8 tok/s`)** | **2.02x** / **2.33x** |
+| **Decode** (`B=8, S_kv=8192`) | **HIP Graph** | `30.18 ms` (`265.1 tok/s`) | `14.12 ms` (`566.6 tok/s`) | **`13.08 ms` (`611.7 tok/s`)** | **2.14x** / **2.31x** |
+| **PagedAttention Decode** (`B=1, S_kv=8192`, 32L) | `block_table` | `11.89 ms` | `1.10 ms` (`BF16 Paged`) | **`0.99 ms` (`FP8 Paged`)** | **10.79x** / **12.01x** |
+| **PagedAttention Decode** (`B=8, S_kv=8192`, 32L) | `block_table` | `12.60 ms` | `7.17 ms` (`BF16 Paged`) | **`5.86 ms` (`FP8 Paged`)** | **1.76x** / **2.15x** |
 
 ---
 
@@ -452,12 +455,13 @@ Run single-kernel validation, batch benchmarking, or automatic size-to-kernel se
 ./GeneratorRunner out_bundle/mi300_bundle.co out_bundle/mi300_bundle.toml 8192 8192 8192 1 1 1 <kernel_name> 0.0
 ```
 
-### 5. PyTorch Custom Op (`pytorch_ext`)
-Use our `gfx942` FlashAttention-2 (FP16 / BF16 / FP8 `E4M3FNUZ`) and Two-Pass Split-KV FlashDecoding (FP16 / BF16) kernels directly from PyTorch (`[B, H, S, D]` layout, zero C++ extension build, JIT `.co` disk cache, and `torch.compile(fullgraph=True)` support):
+### 5. PyTorch Custom Op & FusedLlamaModel (`pytorch_ext`)
+Use our `gfx942` FlashAttention-2 (FP16 / BF16 / FP8 `E4M3FNUZ`), Two-Pass Split-KV FlashDecoding (contiguous & PagedAttention `block_table` + `varlen seq_lens`), and fused Llama-3 kernels directly from PyTorch via a thin C++ `TORCH_LIBRARY` dispatch + JIT `hipcc` fused kernels ([fused_llama_kernels.hip](pytorch_ext/csrc/fused_llama_kernels.hip)) with pure-Python `ctypes` fallback, JIT `.co` disk cache, and `torch.compile(fullgraph=True)` support:
 
 ```python
 import torch
 import pytorch_ext
+from pytorch_ext.llama_fused import FusedLlamaModel
 
 # Unified attention() auto-routes S_q == 1 (FP16/BF16) -> FlashDecoding, else -> FlashAttention-2
 q = torch.randn(2, 32, 4096, 128, device="cuda", dtype=torch.bfloat16)
@@ -474,12 +478,21 @@ out_fp8 = pytorch_ext.flash_attention(
 compiled_attn = torch.compile(pytorch_ext.attention, fullgraph=True)
 q_dec = torch.randn(1, 32, 1, 128, device="cuda", dtype=torch.bfloat16)
 out_dec = compiled_attn(q_dec, k, v)
+
+# PagedAttention Decode (block_table + varlen seq_lens, [num_blocks, H_kv, 16, D])
+out_paged = pytorch_ext.flash_decoding_paged(
+    q_dec, k_pool, v_pool, block_table, seq_lens, block_size=16
+)
+
+# Full-stack Llama-3-8B wrapper (FP8 W8A8 + FP8 KV or lossless BF16)
+fused_model = FusedLlamaModel.from_hf(hf_model, fp8_weights=True, fp8_kv=True)
 ```
 
 End-to-end PyTorch MI300X (`torch.cuda.Event`) vs. `F.scaled_dot_product_attention`:
 - **Prefill BF16** (`B=2, H_q=32, H_kv=8, S=4096, D=128, causal`): `1.090 ms` (**252.1 TFLOPS**, `0.98x` vs. native C++ SDPA)
 - **Prefill FP8** (`B=2, H_q=32, H_kv=8, S=4096, D=128, causal`): `0.688 ms` (**399.6 TFLOPS**, **1.56x** faster than BF16 SDPA)
 - **Decode BF16** (`B=1, H_q=32, H_kv=8, S_kv=8192, D=128`): `0.056 ms` (**602.4 GB/s**, **6.65x** faster than SDPA)
+- **PagedAttention 32-Layer Decode (`S_kv=8192`, `block_size=16`)**: `B=1` `1.10 ms` BF16 (**10.79x**) / `0.99 ms` FP8 (**12.01x**); `B=8` `7.17 ms` BF16 (**1.76x**) / `5.86 ms` FP8 (**2.15x**)
 - **End-to-End Llama-3-8B Full-Fusion (`FusedLlamaModel`, `S_kv=4096 / 8192`)**:
   - **BF16 (`W16A16`)**: Eager **157.7 / 753.4 tok/s** (`3.29x–4.31x`), HIP Graph **158.3 / 754.9 tok/s** (`4.37x` at `B=1, 8K`), **83/83 (`100%`)** greedy token match
   - **Full FP8 (`W8A8` + `FP8 KV`, 50% Weight & KV VRAM)**: Eager **171.9 / 902.1 tok/s** (`3.74x–5.15x`), HIP Graph **188.1 / 856.8 tok/s** (`5.33x` at `B=1, 8K`), Prefill **36,459 tok/s** (`1.58x–2.06x`)
