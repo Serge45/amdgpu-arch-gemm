@@ -172,24 +172,30 @@ Zero-transpose, register-resident FlashAttention-2 Forward kernel ([`generator/f
 
 * **Key Design Highlights**:
   * **Zero-Transpose Register-Resident Online Softmax**: Computes $S^T = K Q^T$ via `v_mfma_f32_16x16x16`, reduces row-wise $\max$ and $\sum \exp$ purely in registers using two `ds_bpermute_b32` exchanges (`0` LDS round-trips), packs $P^T$ directly into `v_p_pack`, and accumulates $O^T \mathrel{+}= V^T P^T$.
-  * **Overlapped Global Prefetch & Double-Buffered LDS**: Overlaps asynchronous `V` global loads with `MFMA1 + Softmax`, overlaps next-`K` global loads with `MFMA2`, and double-buffers `ds_read_b64` / `ds_read_u16` with zero-bank-conflict `+4`-element LDS padding (`264`-byte stride).
-  * **Causal Interior-Tile Fast-Path**: Skips per-element `seq_kv` / causal masking on fully interior KV tiles.
+  * **In-Register 4×4 $V$ Transpose & Double-Buffered `ds_read_b64`**: Transposes $V$ in-register via `v_perm_b32` while writing $V^T$ into bank-conflict-free LDS (`+4`-element stride), eliminating `ds_read_u16` and `s_nop` hazards in `MFMA2`.
+  * **Overlapped Global Prefetch & Causal Load Balancing**: Overlaps `V` global loads with `MFMA1 + Softmax`, overlaps next-`K` global loads with `MFMA2`, skips `O_acc` rescaling on the first tile and masking on interior KV tiles, and reverses `wg_id_x` for causal workloads to eliminate tail-wave imbalance.
 
-| Workload (`B=4, D=128`) | Dtype | SeqLen (`S`) | Causal | Ours (ms / TFLOPS) | PyTorch SDPA (ms / TFLOPS) | `% of SDPA` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| MHA (`H_q=32, H_kv=32`) | **FP16** | `2048` | No | 1.012 / **271.5** | 0.889 / 309.3 | 87.8% |
-| MHA (`H_q=32, H_kv=32`) | **FP16** | `4096` | No | 3.824 / **287.6** | 3.321 / 331.1 | 86.9% |
-| MHA (`H_q=32, H_kv=32`) | **FP16** | `8192` | No | 15.010 / **293.0** | 13.746 / 319.9 | **91.6%** |
-| MHA (`H_q=32, H_kv=32`) | **FP16** | `4096` | Yes | 2.606 / **211.0** | 4.021 / 136.8 | **154.3%** |
-| MHA (`H_q=32, H_kv=32`) | **FP16** | `8192` | Yes | 9.517 / **231.1** | 7.936 / 277.1 | 83.4% |
-| GQA (`H_q=32, H_kv=8`) | **FP16** | `2048` | Yes | 0.680 / **202.3** | 0.626 / 219.6 | **92.1%** |
-| GQA (`H_q=32, H_kv=8`) | **FP16** | `4096` | Yes | 2.258 / **243.5** | 3.977 / 138.3 | **176.1%** |
-| MHA (`H_q=32, H_kv=32`) | **BF16** | `2048` | No | 1.017 / **270.3** | 0.939 / 292.6 | **92.4%** |
-| MHA (`H_q=32, H_kv=32`) | **BF16** | `4096` | No | 3.831 / **287.0** | 3.372 / 326.1 | 88.0% |
-| MHA (`H_q=32, H_kv=32`) | **BF16** | `8192` | No | 15.043 / **292.4** | 14.116 / 311.6 | **93.8%** |
-| MHA (`H_q=32, H_kv=32`) | **BF16** | `4096` | Yes | 2.612 / **210.5** | 2.214 / 248.3 | 84.8% |
-| GQA (`H_q=32, H_kv=8`) | **BF16** | `2048` | Yes | 0.690 / **199.4** | 0.677 / 203.0 | **98.2%** |
-| GQA (`H_q=32, H_kv=8`) | **BF16** | `4096` | Yes | 2.295 / **239.6** | 2.154 / 255.3 | **93.9%** |
+| Workload (`D=128`) | Dtype | Shape (`B, H_q:H_kv, S`) | Causal | Ours (ms / TFLOPS) | PyTorch SDPA (ms / TFLOPS) | `% of SDPA` |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: |
+| MHA (Llama-2-7B) | **FP16** | `4, 32:32, 2048` | No | 0.919 / **299.1** | 0.889 / 309.3 | **96.7%** |
+| MHA (Llama-2-7B) | **FP16** | `4, 32:32, 4096` | No | 3.458 / **318.0** | 3.321 / 331.1 | **96.0%** |
+| MHA (Llama-2-7B) | **FP16** | `4, 32:32, 8192` | No | 13.506 / **325.6** | 13.746 / 319.9 | **101.8%** |
+| MHA (Llama-2-7B) | **FP16** | `4, 32:32, 2048` | Yes | 0.647 / **212.5** | 0.651 / 211.3 | **100.6%** |
+| MHA (Llama-2-7B) | **FP16** | `4, 32:32, 4096` | Yes | 2.328 / **236.2** | 4.021 / 136.8 | **172.7%** |
+| MHA (Llama-2-7B) | **FP16** | `4, 32:32, 8192` | Yes | 8.092 / **271.8** | 7.936 / 277.1 | **98.1%** |
+| GQA (Llama-3-8B) | **FP16** | `4, 32:8, 2048` | Yes | 0.618 / **222.4** | 0.626 / 219.6 | **101.3%** |
+| GQA (Llama-3-8B) | **FP16** | `4, 32:8, 4096` | Yes | 2.011 / **273.5** | 3.977 / 138.3 | **197.8%** |
+| GQA (Llama-3-70B) | **FP16** | `2, 64:8, 4096` | Yes | 2.006 / **274.1** | 3.523 / 156.1 | **175.6%** |
+| GQA (Qwen2.5-7B) | **FP16** | `4, 28:4, 4096` | Yes | 1.760 / **273.4** | 3.291 / 146.2 | **187.0%** |
+| GQA (LongCtx-16K) | **FP16** | `1, 32:8, 16384` | Yes | 8.079 / **272.2** | 7.955 / 276.5 | **98.5%** |
+| MHA (Llama-2-7B) | **BF16** | `4, 32:32, 2048` | No | 0.920 / **298.9** | 0.939 / 292.6 | **102.2%** |
+| MHA (Llama-2-7B) | **BF16** | `4, 32:32, 4096` | No | 3.433 / **320.3** | 3.372 / 326.1 | **98.2%** |
+| MHA (Llama-2-7B) | **BF16** | `4, 32:32, 8192` | No | 13.528 / **325.1** | 14.116 / 311.6 | **104.3%** |
+| GQA (Llama-3-8B) | **BF16** | `4, 32:8, 2048` | Yes | 0.629 / **218.7** | 0.677 / 203.0 | **107.7%** |
+| GQA (Llama-3-8B) | **BF16** | `4, 32:8, 4096` | Yes | 2.043 / **269.2** | 2.154 / 255.3 | **105.4%** |
+| GQA (Llama-3-70B) | **BF16** | `2, 64:8, 4096` | Yes | 2.022 / **271.9** | 2.030 / 270.8 | **100.4%** |
+| GQA (Qwen2.5-7B) | **BF16** | `4, 28:4, 4096` | Yes | 1.794 / **268.3** | 1.775 / 271.0 | **99.0%** |
+| GQA (LongCtx-16K) | **BF16** | `1, 32:8, 16384` | Yes | 8.327 / **264.1** | 7.633 / 288.1 | **91.7%** |
 
 ---
 
