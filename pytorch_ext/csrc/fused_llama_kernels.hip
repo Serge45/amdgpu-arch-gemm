@@ -552,6 +552,372 @@ std::tuple<at::Tensor, at::Tensor> fused_dynamic_fp8_quant_cuda(const at::Tensor
     return std::make_tuple(x_fp8, x_scale);
 }
 
+template <bool HAS_RESIDUAL>
+__global__ void fused_rmsnorm_fp8_quant_kernel(
+    const uint16_t* __restrict__ x,
+    uint16_t* __restrict__ residual,
+    const uint16_t* __restrict__ weight,
+    uint8_t* __restrict__ out_fp8,
+    float* __restrict__ out_scale,
+    int64_t hidden_dim,
+    float eps
+) {
+    const int64_t row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 63;
+    const int wave = tid >> 6;
+
+    const uint4* x_vec = reinterpret_cast<const uint4*>(x + row * hidden_dim);
+    uint4* res_vec = HAS_RESIDUAL ? reinterpret_cast<uint4*>(residual + row * hidden_dim) : nullptr;
+    const uint4* w_vec = reinterpret_cast<const uint4*>(weight);
+    uint2* out_vec = reinterpret_cast<uint2*>(out_fp8 + row * hidden_dim);
+    const int64_t num_vec = hidden_dim >> 3;
+
+    float sum_sq = 0.0f;
+    float reg_vals[16];
+    const bool use_reg_cache = (num_vec <= 512);
+
+    for (int iter = 0, idx = tid; idx < num_vec; ++iter, idx += 256) {
+        uint4 xv = x_vec[idx];
+        uint16_t* xp = reinterpret_cast<uint16_t*>(&xv);
+        if (HAS_RESIDUAL) {
+            uint4 rv = res_vec[idx];
+            uint16_t* rp = reinterpret_cast<uint16_t*>(&rv);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float v = bf16_to_f32(xp[k]) + bf16_to_f32(rp[k]);
+                rp[k] = f32_to_bf16(v);
+                sum_sq += v * v;
+                if (use_reg_cache) reg_vals[iter * 8 + k] = v;
+            }
+            res_vec[idx] = rv;
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float v = bf16_to_f32(xp[k]);
+                sum_sq += v * v;
+                if (use_reg_cache) reg_vals[iter * 8 + k] = v;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int offset = 32; offset > 0; offset >>= 1) {
+        sum_sq += __shfl_xor(sum_sq, offset, 64);
+    }
+    __shared__ float s_wave[4];
+    if (lane == 0) s_wave[wave] = sum_sq;
+    __syncthreads();
+
+    float total_sq = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3];
+    float rstd = rsqrtf(total_sq / static_cast<float>(hidden_dim) + eps);
+
+    float max_abs = 0.0f;
+    if (use_reg_cache) {
+        for (int iter = 0, idx = tid; idx < num_vec; ++iter, idx += 256) {
+            uint4 wv = w_vec[idx];
+            uint16_t* wp = reinterpret_cast<uint16_t*>(&wv);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float y = reg_vals[iter * 8 + k] * rstd * bf16_to_f32(wp[k]);
+                reg_vals[iter * 8 + k] = y;
+                float av = fabsf(y);
+                if (av > max_abs) max_abs = av;
+            }
+        }
+    } else {
+        const uint4* src_vec = HAS_RESIDUAL ? res_vec : x_vec;
+        for (int64_t idx = tid; idx < num_vec; idx += 256) {
+            uint4 sv = src_vec[idx];
+            uint4 wv = w_vec[idx];
+            uint16_t* sp = reinterpret_cast<uint16_t*>(&sv);
+            uint16_t* wp = reinterpret_cast<uint16_t*>(&wv);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float y = bf16_to_f32(sp[k]) * rstd * bf16_to_f32(wp[k]);
+                float av = fabsf(y);
+                if (av > max_abs) max_abs = av;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int offset = 32; offset > 0; offset >>= 1) {
+        float other = __shfl_xor(max_abs, offset, 64);
+        if (other > max_abs) max_abs = other;
+    }
+    __shared__ float s_max[4];
+    if (lane == 0) s_max[wave] = max_abs;
+    __syncthreads();
+
+    float row_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+    float scale = fmaxf(row_max / 240.0f, 1e-6f);
+    float inv_scale = 1.0f / scale;
+    if (tid == 0) out_scale[row] = scale;
+
+    if (use_reg_cache) {
+        for (int iter = 0, idx = tid; idx < num_vec; ++iter, idx += 256) {
+            uint2 ov;
+            uint8_t* op = reinterpret_cast<uint8_t*>(&ov);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                op[k] = f32_to_fp8_fnuz(reg_vals[iter * 8 + k], inv_scale);
+            }
+            out_vec[idx] = ov;
+        }
+    } else {
+        const uint4* src_vec = HAS_RESIDUAL ? res_vec : x_vec;
+        for (int64_t idx = tid; idx < num_vec; idx += 256) {
+            uint4 sv = src_vec[idx];
+            uint4 wv = w_vec[idx];
+            uint16_t* sp = reinterpret_cast<uint16_t*>(&sv);
+            uint16_t* wp = reinterpret_cast<uint16_t*>(&wv);
+            uint2 ov;
+            uint8_t* op = reinterpret_cast<uint8_t*>(&ov);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float y = bf16_to_f32(sp[k]) * rstd * bf16_to_f32(wp[k]);
+                op[k] = f32_to_fp8_fnuz(y, inv_scale);
+            }
+            out_vec[idx] = ov;
+        }
+    }
+}
+
+__global__ void fused_swiglu_fp8_quant_kernel(
+    const uint16_t* __restrict__ gate_up,
+    uint8_t* __restrict__ out_fp8,
+    float* __restrict__ out_scale,
+    int64_t inter_dim
+) {
+    const int64_t row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 63;
+    const int wave = tid >> 6;
+    const int64_t num_vec = inter_dim >> 3;
+
+    const uint4* g_vec = reinterpret_cast<const uint4*>(gate_up + row * (2 * inter_dim));
+    const uint4* u_vec = reinterpret_cast<const uint4*>(gate_up + row * (2 * inter_dim) + inter_dim);
+    uint2* o_vec = reinterpret_cast<uint2*>(out_fp8 + row * inter_dim);
+
+    float max_abs = 0.0f;
+    for (int64_t idx = tid; idx < num_vec; idx += 256) {
+        uint4 gv = g_vec[idx];
+        uint4 uv = u_vec[idx];
+        uint16_t* gp = reinterpret_cast<uint16_t*>(&gv);
+        uint16_t* up = reinterpret_cast<uint16_t*>(&uv);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float g = bf16_to_f32(gp[k]);
+            float u = bf16_to_f32(up[k]);
+            float v = (g / (1.0f + __expf(-g))) * u;
+            float av = fabsf(v);
+            if (av > max_abs) max_abs = av;
+        }
+    }
+
+    #pragma unroll
+    for (int offset = 32; offset > 0; offset >>= 1) {
+        float other = __shfl_xor(max_abs, offset, 64);
+        if (other > max_abs) max_abs = other;
+    }
+    __shared__ float s_max[4];
+    if (lane == 0) s_max[wave] = max_abs;
+    __syncthreads();
+
+    float row_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+    float scale = fmaxf(row_max / 240.0f, 1e-6f);
+    float inv_scale = 1.0f / scale;
+    if (tid == 0) out_scale[row] = scale;
+
+    for (int64_t idx = tid; idx < num_vec; idx += 256) {
+        uint4 gv = g_vec[idx];
+        uint4 uv = u_vec[idx];
+        uint16_t* gp = reinterpret_cast<uint16_t*>(&gv);
+        uint16_t* up = reinterpret_cast<uint16_t*>(&uv);
+        uint2 ov;
+        uint8_t* op = reinterpret_cast<uint8_t*>(&ov);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float g = bf16_to_f32(gp[k]);
+            float u = bf16_to_f32(up[k]);
+            float v = (g / (1.0f + __expf(-g))) * u;
+            op[k] = f32_to_fp8_fnuz(v, inv_scale);
+        }
+        o_vec[idx] = ov;
+    }
+}
+
+using fp32x4_t = float __attribute__((ext_vector_type(4)));
+
+__global__ void fused_fp8_gemm_skinny_kernel(
+    const uint8_t* __restrict__ x_fp8,
+    const float* __restrict__ x_scale,
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ w_scale,
+    uint16_t* __restrict__ out,
+    int64_t M,
+    int64_t N,
+    int64_t K
+) {
+    const int tid = threadIdx.x;
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int grp = lane >> 4;
+    const int64_t n_base = static_cast<int64_t>(blockIdx.x) * 16;
+
+    fp32x4_t acc = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint8_t* w_row = w_fp8 + (n_base + col) * K;
+    const uint8_t* x_row = (col < M) ? (x_fp8 + col * K) : nullptr;
+
+    for (int64_t k = static_cast<int64_t>(wave) * 64; k < K; k += 256) {
+        uint4 wv = *reinterpret_cast<const uint4*>(w_row + k + grp * 16);
+        uint4 xv = (col < M) ? *reinterpret_cast<const uint4*>(x_row + k + grp * 16) : make_uint4(0, 0, 0, 0);
+        const int64_t* wp64 = reinterpret_cast<const int64_t*>(&wv);
+        const int64_t* xp64 = reinterpret_cast<const int64_t*>(&xv);
+        acc = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(xp64[0], wp64[0], acc, 0, 0, 0);
+        acc = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(xp64[1], wp64[1], acc, 0, 0, 0);
+    }
+
+    __shared__ float s_acc[4][16][16];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        s_acc[wave][grp * 4 + i][col] = acc[i];
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        const float ws = w_scale[n_base + col];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int m = grp * 4 + i;
+            if (m < M) {
+                float sum = s_acc[0][m][col] + s_acc[1][m][col] + s_acc[2][m][col] + s_acc[3][m][col];
+                out[m * N + n_base + col] = f32_to_bf16(sum * x_scale[m] * ws);
+            }
+        }
+    }
+}
+
+std::tuple<at::Tensor, at::Tensor> fused_rmsnorm_fp8_quant_cuda(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    double eps
+) {
+    TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16, "x must be BF16 GPU tensor");
+    TORCH_CHECK(weight.is_cuda() && weight.scalar_type() == at::kBFloat16, "weight must be BF16 GPU tensor");
+    at::Tensor x_c = x.is_contiguous() ? x : x.contiguous();
+    at::Tensor w_c = weight.is_contiguous() ? weight : weight.contiguous();
+    const int64_t hidden_dim = x_c.size(-1);
+    TORCH_CHECK(hidden_dim % 8 == 0, "hidden_dim must be divisible by 8");
+    const int64_t rows = x_c.numel() / hidden_dim;
+    at::Tensor out_fp8 = at::empty({rows, hidden_dim}, x_c.options().dtype(at::kFloat8_e4m3fnuz));
+    at::Tensor out_scale = at::empty({rows, 1}, x_c.options().dtype(at::kFloat));
+    hipStream_t stream = c10::hip::getCurrentHIPStream(x.get_device()).stream();
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(fused_rmsnorm_fp8_quant_kernel<false>),
+        dim3(static_cast<uint32_t>(rows)), dim3(256), 0, stream,
+        reinterpret_cast<const uint16_t*>(x_c.data_ptr()),
+        nullptr,
+        reinterpret_cast<const uint16_t*>(w_c.data_ptr()),
+        reinterpret_cast<uint8_t*>(out_fp8.data_ptr()),
+        out_scale.data_ptr<float>(),
+        hidden_dim,
+        static_cast<float>(eps)
+    );
+    return std::make_tuple(out_fp8, out_scale);
+}
+
+std::tuple<at::Tensor, at::Tensor> fused_add_rmsnorm_fp8_quant_cuda(
+    const at::Tensor& x,
+    at::Tensor residual,
+    const at::Tensor& weight,
+    double eps
+) {
+    TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16, "x must be BF16 GPU tensor");
+    TORCH_CHECK(residual.is_cuda() && residual.scalar_type() == at::kBFloat16 && residual.is_contiguous(),
+                "residual must be contiguous BF16 GPU tensor");
+    TORCH_CHECK(weight.is_cuda() && weight.scalar_type() == at::kBFloat16, "weight must be BF16 GPU tensor");
+    at::Tensor x_c = x.is_contiguous() ? x : x.contiguous();
+    at::Tensor w_c = weight.is_contiguous() ? weight : weight.contiguous();
+    const int64_t hidden_dim = x_c.size(-1);
+    TORCH_CHECK(hidden_dim % 8 == 0 && x_c.numel() == residual.numel(), "Shape mismatch");
+    const int64_t rows = x_c.numel() / hidden_dim;
+    at::Tensor out_fp8 = at::empty({rows, hidden_dim}, x_c.options().dtype(at::kFloat8_e4m3fnuz));
+    at::Tensor out_scale = at::empty({rows, 1}, x_c.options().dtype(at::kFloat));
+    hipStream_t stream = c10::hip::getCurrentHIPStream(x.get_device()).stream();
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(fused_rmsnorm_fp8_quant_kernel<true>),
+        dim3(static_cast<uint32_t>(rows)), dim3(256), 0, stream,
+        reinterpret_cast<const uint16_t*>(x_c.data_ptr()),
+        reinterpret_cast<uint16_t*>(residual.data_ptr()),
+        reinterpret_cast<const uint16_t*>(w_c.data_ptr()),
+        reinterpret_cast<uint8_t*>(out_fp8.data_ptr()),
+        out_scale.data_ptr<float>(),
+        hidden_dim,
+        static_cast<float>(eps)
+    );
+    return std::make_tuple(out_fp8, out_scale);
+}
+
+std::tuple<at::Tensor, at::Tensor> fused_swiglu_fp8_quant_cuda(const at::Tensor& gate_up) {
+    TORCH_CHECK(gate_up.is_cuda() && gate_up.scalar_type() == at::kBFloat16, "gate_up must be BF16 GPU tensor");
+    at::Tensor gu_c = gate_up.is_contiguous() ? gate_up : gate_up.contiguous();
+    const int64_t two_inter = gu_c.size(-1);
+    TORCH_CHECK(two_inter % 16 == 0, "gate_up last dim must be divisible by 16");
+    const int64_t inter_dim = two_inter >> 1;
+    const int64_t rows = gu_c.numel() / two_inter;
+    at::Tensor out_fp8 = at::empty({rows, inter_dim}, gu_c.options().dtype(at::kFloat8_e4m3fnuz));
+    at::Tensor out_scale = at::empty({rows, 1}, gu_c.options().dtype(at::kFloat));
+    hipStream_t stream = c10::hip::getCurrentHIPStream(gate_up.get_device()).stream();
+    hipLaunchKernelGGL(
+        fused_swiglu_fp8_quant_kernel,
+        dim3(static_cast<uint32_t>(rows)), dim3(256), 0, stream,
+        reinterpret_cast<const uint16_t*>(gu_c.data_ptr()),
+        reinterpret_cast<uint8_t*>(out_fp8.data_ptr()),
+        out_scale.data_ptr<float>(),
+        inter_dim
+    );
+    return std::make_tuple(out_fp8, out_scale);
+}
+
+at::Tensor fused_fp8_gemm_skinny_cuda(
+    const at::Tensor& x_fp8,
+    const at::Tensor& x_scale,
+    const at::Tensor& w_fp8,
+    const at::Tensor& w_scale
+) {
+    TORCH_CHECK(x_fp8.is_cuda() && x_fp8.scalar_type() == at::kFloat8_e4m3fnuz && x_fp8.is_contiguous(),
+                "x_fp8 must be contiguous float8_e4m3fnuz GPU tensor");
+    TORCH_CHECK(w_fp8.is_cuda() && w_fp8.scalar_type() == at::kFloat8_e4m3fnuz && w_fp8.is_contiguous(),
+                "w_fp8 must be contiguous float8_e4m3fnuz GPU tensor");
+    TORCH_CHECK(x_scale.is_cuda() && x_scale.scalar_type() == at::kFloat && x_scale.is_contiguous(),
+                "x_scale must be contiguous FP32 GPU tensor");
+    TORCH_CHECK(w_scale.is_cuda() && w_scale.scalar_type() == at::kFloat && w_scale.is_contiguous(),
+                "w_scale must be contiguous FP32 GPU tensor");
+
+    const int64_t M = x_fp8.size(0);
+    const int64_t K = x_fp8.size(1);
+    const int64_t N = w_fp8.size(0);
+    TORCH_CHECK(w_fp8.size(1) == K && K % 256 == 0 && N % 16 == 0, "Shape mismatch for fp8_gemm_skinny");
+    TORCH_CHECK(M >= 1 && M <= 16, "fp8_gemm_skinny supports 1 <= M <= 16, got M=", M);
+
+    at::Tensor out = at::empty({M, N}, x_fp8.options().dtype(at::kBFloat16));
+    hipStream_t stream = c10::hip::getCurrentHIPStream(x_fp8.get_device()).stream();
+    hipLaunchKernelGGL(
+        fused_fp8_gemm_skinny_kernel,
+        dim3(static_cast<uint32_t>(N / 16)), dim3(256), 0, stream,
+        reinterpret_cast<const uint8_t*>(x_fp8.data_ptr()),
+        x_scale.data_ptr<float>(),
+        reinterpret_cast<const uint8_t*>(w_fp8.data_ptr()),
+        w_scale.data_ptr<float>(),
+        reinterpret_cast<uint16_t*>(out.data_ptr()),
+        M, N, K
+    );
+    return out;
+}
+
 }  // namespace
 
 TORCH_LIBRARY(amdgpu_arch_fused, m) {
@@ -561,6 +927,10 @@ TORCH_LIBRARY(amdgpu_arch_fused, m) {
     m.def("rope_kv_write(Tensor qkv, Tensor cos, Tensor sin, Tensor(a!) k_cache, Tensor(b!) v_cache, int pos_offset, int num_heads_q, int num_heads_kv, int head_dim, float k_scale=1.0, float v_scale=1.0) -> Tensor");
     m.def("fp8_linear_gemv(Tensor x, Tensor w_fp8, Tensor w_scale) -> Tensor");
     m.def("dynamic_fp8_quant(Tensor x) -> (Tensor, Tensor)");
+    m.def("rmsnorm_fp8_quant(Tensor x, Tensor weight, float eps=1e-5) -> (Tensor, Tensor)");
+    m.def("add_rmsnorm_fp8_quant(Tensor x, Tensor(a!) residual, Tensor weight, float eps=1e-5) -> (Tensor, Tensor)");
+    m.def("swiglu_fp8_quant(Tensor gate_up) -> (Tensor, Tensor)");
+    m.def("fp8_gemm_skinny(Tensor x_fp8, Tensor x_scale, Tensor w_fp8, Tensor w_scale) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(amdgpu_arch_fused, CUDA, m) {
@@ -570,4 +940,8 @@ TORCH_LIBRARY_IMPL(amdgpu_arch_fused, CUDA, m) {
     m.impl("rope_kv_write", &fused_rope_kv_write_cuda);
     m.impl("fp8_linear_gemv", &fused_fp8_linear_gemv_cuda);
     m.impl("dynamic_fp8_quant", &fused_dynamic_fp8_quant_cuda);
+    m.impl("rmsnorm_fp8_quant", &fused_rmsnorm_fp8_quant_cuda);
+    m.impl("add_rmsnorm_fp8_quant", &fused_add_rmsnorm_fp8_quant_cuda);
+    m.impl("swiglu_fp8_quant", &fused_swiglu_fp8_quant_cuda);
+    m.impl("fp8_gemm_skinny", &fused_fp8_gemm_skinny_cuda);
 }

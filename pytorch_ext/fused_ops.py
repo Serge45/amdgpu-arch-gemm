@@ -128,22 +128,70 @@ def fused_dynamic_fp8_quant(x: "torch.Tensor") -> tuple["torch.Tensor", "torch.T
     return torch.ops.amdgpu_arch_fused.dynamic_fp8_quant(x)
 
 
+def fused_rmsnorm_fp8_quant(
+    x: "torch.Tensor", weight: "torch.Tensor", eps: float = 1e-5
+) -> tuple["torch.Tensor", "torch.Tensor"]:
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.rmsnorm_fp8_quant(x, weight, eps)
+
+
+def fused_add_rmsnorm_fp8_quant(
+    x: "torch.Tensor", residual: "torch.Tensor", weight: "torch.Tensor", eps: float = 1e-5
+) -> tuple["torch.Tensor", "torch.Tensor"]:
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.add_rmsnorm_fp8_quant(x, residual, weight, eps)
+
+
+def fused_swiglu_fp8_quant(gate_up: "torch.Tensor") -> tuple["torch.Tensor", "torch.Tensor"]:
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.swiglu_fp8_quant(gate_up)
+
+
+def fused_fp8_gemm_skinny(
+    x_fp8: "torch.Tensor",
+    x_scale: "torch.Tensor",
+    w_fp8: "torch.Tensor",
+    w_scale_1d: "torch.Tensor",
+) -> "torch.Tensor":
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.fp8_gemm_skinny(x_fp8, x_scale, w_fp8, w_scale_1d)
+
+
+def fused_fp8_linear_prequant(
+    x_fp8: "torch.Tensor",
+    x_scale: "torch.Tensor",
+    w_fp8: "torch.Tensor",
+    w_scale_1d: "torch.Tensor",
+    w_scale_1xN: "torch.Tensor",
+    out_prefix_shape: tuple[int, ...],
+) -> "torch.Tensor":
+    """FP8 linear layer from pre-quantized FP8 activation [M, K]."""
+    M, K = x_fp8.shape
+    N = w_fp8.shape[0]
+    if M <= 16 and K <= 4096 and N <= 8192 and (K % 256 == 0) and (N % 16 == 0):
+        out = fused_fp8_gemm_skinny(x_fp8, x_scale, w_fp8, w_scale_1d)
+    else:
+        out = torch._scaled_mm(
+            x_fp8,
+            w_fp8.t(),
+            scale_a=x_scale,
+            scale_b=w_scale_1xN,
+            out_dtype=torch.bfloat16,
+        )
+    return out.view(*out_prefix_shape, N)
+
+
 def fused_fp8_linear(
     x: "torch.Tensor",
     w_fp8: "torch.Tensor",
     w_scale_1d: "torch.Tensor",
     w_scale_1xN: "torch.Tensor",
 ) -> "torch.Tensor":
-    """FP8 linear layer: fused dynamic row-wise FP8 quant + torch._scaled_mm for all M."""
+    """FP8 linear layer: fused dynamic row-wise FP8 quant + _scaled_mm / skinny MFMA."""
     K = x.shape[-1]
     M = x.numel() // K
     x_2d = x.view(M, K)
     x_fp8, x_scale = fused_dynamic_fp8_quant(x_2d)
-    out = torch._scaled_mm(
-        x_fp8,
-        w_fp8.t(),
-        scale_a=x_scale,
-        scale_b=w_scale_1xN,
-        out_dtype=torch.bfloat16,
+    return fused_fp8_linear_prequant(
+        x_fp8, x_scale, w_fp8, w_scale_1d, w_scale_1xN, tuple(x.shape[:-1])
     )
-    return out.view(*x.shape[:-1], w_fp8.shape[0])

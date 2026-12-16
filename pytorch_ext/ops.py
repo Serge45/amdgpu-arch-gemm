@@ -157,9 +157,14 @@ _FD_CO_CACHE: dict[
 ] = {}
 
 
-def choose_gqa_group_size(num_heads_q: int, num_heads_kv: int) -> int:
-    """Return GQA packing factor (4 when GQA ratio is divisible by 4, else 1)."""
-    if num_heads_kv > 0 and num_heads_q % num_heads_kv == 0 and (num_heads_q // num_heads_kv) % 4 == 0:
+def choose_gqa_group_size(num_heads_q: int, num_heads_kv: int, batch: int = 2) -> int:
+    """Return GQA packing factor (4 when batch >= 2 and GQA ratio is divisible by 4, else 1)."""
+    if (
+        batch >= 2
+        and num_heads_kv > 0
+        and num_heads_q % num_heads_kv == 0
+        and (num_heads_q // num_heads_kv) % 4 == 0
+    ):
         return 4
     return 1
 
@@ -410,7 +415,7 @@ if torch is not None:
             raise ValueError(f"Unsupported dtype={q.dtype} for flash_decoding")
         _validate_attention_tensors(q, k, v, require_decode=True)
         if _CPP_EXT is not None and q.device.type == "cuda":
-            gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1])
+            gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1], batch=q.shape[0])
             _ensure_cpp_fd_registered(q, q.dtype, _FD_DTYPE_MAP[q.dtype], gqa_g)
         return torch.empty_like(q)
 
@@ -426,7 +431,7 @@ if torch is not None:
             raise ValueError(f"Unsupported Q dtype={q.dtype} for flash_decoding_fp8_kv")
         _validate_attention_tensors(q, k, v, require_decode=True, allow_kv_fp8=True)
         if _CPP_EXT is not None and q.device.type == "cuda":
-            gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1])
+            gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1], batch=q.shape[0])
             _ensure_cpp_fd_registered(q, k.dtype, DataType.FP8, gqa_g)
         return torch.empty_like(q)
 
@@ -444,7 +449,7 @@ if torch is not None:
             raise ValueError(f"Unsupported Q dtype={q.dtype} for flash_decoding_paged")
         if _CPP_EXT is not None and q.device.type == "cuda":
             kv_dt = DataType.FP8 if k_cache.dtype == getattr(torch, "float8_e4m3fnuz", None) else _FD_DTYPE_MAP[k_cache.dtype]
-            gqa_g = choose_gqa_group_size(q.shape[1], k_cache.shape[1])
+            gqa_g = choose_gqa_group_size(q.shape[1], k_cache.shape[1], batch=q.shape[0])
             _ensure_cpp_fd_paged_registered(q, k_cache.dtype, kv_dt, gqa_g)
         return torch.empty_like(q)
 
@@ -534,7 +539,7 @@ if torch is not None:
             )
             data_type = _FD_DTYPE_MAP[q.dtype]
 
-            gqa_g = choose_gqa_group_size(num_heads_q, num_heads_kv)
+            gqa_g = choose_gqa_group_size(num_heads_q, num_heads_kv, batch=batch)
             eff_heads = num_heads_q // gqa_g
             splits = (
                 num_splits if num_splits > 0 else choose_num_splits(batch, eff_heads, seq_kv)
@@ -674,7 +679,7 @@ if torch is not None:
             data_type = _FD_DTYPE_MAP[q.dtype]
             fp8_dt = getattr(torch, "float8_e4m3fnuz", None)
             kv_dt = DataType.FP8 if (fp8_dt is not None and k_cache.dtype == fp8_dt) else _FD_DTYPE_MAP[k_cache.dtype]
-            gqa_g = choose_gqa_group_size(num_heads_q, num_heads_kv)
+            gqa_g = choose_gqa_group_size(num_heads_q, num_heads_kv, batch=batch)
             eff_heads = num_heads_q // gqa_g
             splits = num_splits if num_splits > 0 else choose_num_splits(batch, eff_heads, max_num_blocks * 16)
             dev_idx = q.device.index if q.device.index is not None else 0
@@ -784,7 +789,7 @@ if torch is not None:
     ) -> torch.Tensor:
         """Two-Pass Split-KV FlashDecoding custom op for [B, H, 1, D] queries."""
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
-            gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1])
+            gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1], batch=q.shape[0])
             _ensure_cpp_fd_registered(q, q.dtype, _FD_DTYPE_MAP[q.dtype], gqa_g)
         return torch.ops.amdgpu_arch.flash_decoding(q, k, v, num_splits)
 
@@ -798,7 +803,7 @@ if torch is not None:
     ) -> torch.Tensor:
         """Two-Pass Split-KV FlashDecoding with FP8 E4M3FNUZ KV-Cache."""
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
-            gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1])
+            gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1], batch=q.shape[0])
             _ensure_cpp_fd_registered(q, k.dtype, DataType.FP8, gqa_g)
         return torch.ops.amdgpu_arch.flash_decoding_fp8_kv(
             q, k, v, k_scale, v_scale, num_splits
@@ -818,7 +823,7 @@ if torch is not None:
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
             fp8_dt = getattr(torch, "float8_e4m3fnuz", None)
             kv_dt = DataType.FP8 if (fp8_dt is not None and k_cache.dtype == fp8_dt) else _FD_DTYPE_MAP[k_cache.dtype]
-            gqa_g = choose_gqa_group_size(q.shape[1], k_cache.shape[1])
+            gqa_g = choose_gqa_group_size(q.shape[1], k_cache.shape[1], batch=q.shape[0])
             _ensure_cpp_fd_paged_registered(q, k_cache.dtype, kv_dt, gqa_g)
         return torch.ops.amdgpu_arch.flash_decoding_paged(
             q, k_cache, v_cache, block_table, seq_lens, k_scale, v_scale, num_splits

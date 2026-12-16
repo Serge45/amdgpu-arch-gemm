@@ -329,7 +329,7 @@ at::Tensor launch_flash_decoding_impl(
     const int dev_idx = q.get_device();
     TORCH_CHECK(dev_idx >= 0 && dev_idx < kMaxDevices, "Invalid device index");
     const int d_idx = head_dim_to_idx(head_dim);
-    const int gqa_idx = (((num_heads_q / num_heads_kv) % 4 == 0)
+    const int gqa_idx = (batch >= 2 && ((num_heads_q / num_heads_kv) % 4 == 0)
         && g_fd_split_funcs[dev_idx][d_idx][q_dt_idx][kv_dtype_idx][1] != nullptr) ? 1 : 0;
     const int64_t gqa_group = (gqa_idx == 1) ? 4 : 1;
     hipFunction_t fn_split = g_fd_split_funcs[dev_idx][d_idx][q_dt_idx][kv_dtype_idx][gqa_idx];
@@ -460,7 +460,7 @@ at::Tensor flash_decoding_paged_cuda(
     const int dev_idx = q.get_device();
     TORCH_CHECK(dev_idx >= 0 && dev_idx < kMaxDevices, "Invalid device index");
     const int d_idx = head_dim_to_idx(head_dim);
-    const int gqa_idx = (((num_heads_q / num_heads_kv) % 4 == 0)
+    const int gqa_idx = (batch >= 2 && ((num_heads_q / num_heads_kv) % 4 == 0)
         && g_fd_paged_split_funcs[dev_idx][d_idx][q_dt_idx][kv_dt_idx][1] != nullptr) ? 1 : 0;
     const int64_t gqa_group = (gqa_idx == 1) ? 4 : 1;
     hipFunction_t fn_split = g_fd_paged_split_funcs[dev_idx][d_idx][q_dt_idx][kv_dt_idx][gqa_idx];

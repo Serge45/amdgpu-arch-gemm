@@ -12,10 +12,14 @@ import pytorch_ext
 from pytorch_ext.fused_ops import (
     _ensure_fused_loaded,
     fused_add_rmsnorm,
+    fused_add_rmsnorm_fp8_quant,
     fused_fp8_linear,
+    fused_fp8_linear_prequant,
     fused_rmsnorm,
+    fused_rmsnorm_fp8_quant,
     fused_rope_kv_write,
     fused_swiglu,
+    fused_swiglu_fp8_quant,
 )
 
 
@@ -196,7 +200,15 @@ class FusedLlamaModel:
     ) -> torch.Tensor:
         batch, seq_q = input_ids.shape
         residual = F.embedding(input_ids, self.embed_tokens)
-        normed = fused_rmsnorm(residual, self.layers[0].input_norm_w, self.rms_eps)
+        if self.fp8_weights:
+            normed_fp8, normed_scale = fused_rmsnorm_fp8_quant(
+                residual, self.layers[0].input_norm_w, self.rms_eps
+            )
+            normed = None
+        else:
+            normed = fused_rmsnorm(residual, self.layers[0].input_norm_w, self.rms_eps)
+            normed_fp8 = None
+            normed_scale = None
 
         is_fp8_kv = k_caches[0].dtype == getattr(torch, "float8_e4m3fnuz", None)
         max_cache_len = k_caches[0].shape[2]
@@ -206,7 +218,9 @@ class FusedLlamaModel:
             v_sc = v_scales[idx] if v_scales is not None else 1.0
 
             qkv = (
-                fused_fp8_linear(normed, lw.w_qkv, lw.s_qkv_1d, lw.s_qkv_1xN)
+                fused_fp8_linear_prequant(
+                    normed_fp8, normed_scale, lw.w_qkv, lw.s_qkv_1d, lw.s_qkv_1xN, (batch, seq_q)
+                )
                 if self.fp8_weights
                 else F.linear(normed, lw.w_qkv)
             )
@@ -254,25 +268,34 @@ class FusedLlamaModel:
                 if self.fp8_weights
                 else F.linear(attn_flat, lw.w_o)
             )
-            normed_mlp = fused_add_rmsnorm(o_proj, residual, lw.post_attn_norm_w, self.rms_eps)
-            gate_up = (
-                fused_fp8_linear(normed_mlp, lw.w_gate_up, lw.s_gu_1d, lw.s_gu_1xN)
-                if self.fp8_weights
-                else F.linear(normed_mlp, lw.w_gate_up)
-            )
-            act = fused_swiglu(gate_up)
-            down = (
-                fused_fp8_linear(act, lw.w_down, lw.s_down_1d, lw.s_down_1xN)
-                if self.fp8_weights
-                else F.linear(act, lw.w_down)
-            )
-
-            next_norm_w = (
-                self.layers[idx + 1].input_norm_w
-                if idx + 1 < self.num_layers
-                else self.final_norm_w
-            )
-            normed = fused_add_rmsnorm(down, residual, next_norm_w, self.rms_eps)
+            if self.fp8_weights:
+                mlp_fp8, mlp_scale = fused_add_rmsnorm_fp8_quant(
+                    o_proj, residual, lw.post_attn_norm_w, self.rms_eps
+                )
+                gate_up = fused_fp8_linear_prequant(
+                    mlp_fp8, mlp_scale, lw.w_gate_up, lw.s_gu_1d, lw.s_gu_1xN, (batch, seq_q)
+                )
+                act_fp8, act_scale = fused_swiglu_fp8_quant(gate_up)
+                down = fused_fp8_linear_prequant(
+                    act_fp8, act_scale, lw.w_down, lw.s_down_1d, lw.s_down_1xN, (batch, seq_q)
+                )
+                if idx + 1 < self.num_layers:
+                    normed_fp8, normed_scale = fused_add_rmsnorm_fp8_quant(
+                        down, residual, self.layers[idx + 1].input_norm_w, self.rms_eps
+                    )
+                else:
+                    normed = fused_add_rmsnorm(down, residual, self.final_norm_w, self.rms_eps)
+            else:
+                normed_mlp = fused_add_rmsnorm(o_proj, residual, lw.post_attn_norm_w, self.rms_eps)
+                gate_up = F.linear(normed_mlp, lw.w_gate_up)
+                act = fused_swiglu(gate_up)
+                down = F.linear(act, lw.w_down)
+                next_norm_w = (
+                    self.layers[idx + 1].input_norm_w
+                    if idx + 1 < self.num_layers
+                    else self.final_norm_w
+                )
+                normed = fused_add_rmsnorm(down, residual, next_norm_w, self.rms_eps)
 
         return F.linear(normed, self.lm_head)
 
