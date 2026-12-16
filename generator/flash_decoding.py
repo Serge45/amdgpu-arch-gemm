@@ -32,6 +32,8 @@ class FlashDecodingConfig:
     num_waves: int = 4
     dtype: DataType = DataType.FP16
     kv_dtype: DataType | None = None
+    paged: bool = False
+    block_size: int = 16
     arch: str = "gfx942"
 
     def __post_init__(self) -> None:
@@ -39,6 +41,8 @@ class FlashDecodingConfig:
             raise ValueError(f"Unsupported head_dim={self.head_dim}, expected 64 or 128")
         if self.num_waves not in (1, 2, 4):
             raise ValueError(f"num_waves must be 1, 2, or 4, got {self.num_waves}")
+        if self.paged and self.block_size != 16:
+            raise ValueError(f"Paged FlashDecoding requires block_size=16, got {self.block_size}")
         if self.dtype not in (DataType.FP16, DataType.BF16):
             raise ValueError(f"Unsupported dtype={self.dtype}, expected FP16 or BF16")
         if self.kv_dtype is None:
@@ -93,6 +97,26 @@ def default_fd_split_arguments() -> FunctionArgumentList:
         FunctionArgument("global_buffer", "partial_m", None, 8),
         FunctionArgument("global_buffer", "partial_l", None, 8),
         FunctionArgument("by_value", "seq_kv", None, 4),
+        FunctionArgument("by_value", "num_heads_q", None, 4),
+        FunctionArgument("by_value", "num_heads_kv", None, 4),
+        FunctionArgument("by_value", "num_splits", None, 4),
+        FunctionArgument("by_value", "scale_log2e", None, 4),
+        FunctionArgument("by_value", "v_scale", None, 4),
+    ]
+
+
+def default_fd_paged_split_arguments() -> FunctionArgumentList:
+    """88-byte kernarg ABI for Paged FlashDecoding Pass 1 (Split-KV, block_size=16)."""
+    return [
+        FunctionArgument("global_buffer", "q", None, 8),
+        FunctionArgument("global_buffer", "k_cache", None, 8),
+        FunctionArgument("global_buffer", "v_cache", None, 8),
+        FunctionArgument("global_buffer", "partial_o", None, 8),
+        FunctionArgument("global_buffer", "partial_m", None, 8),
+        FunctionArgument("global_buffer", "partial_l", None, 8),
+        FunctionArgument("global_buffer", "block_table", None, 8),
+        FunctionArgument("global_buffer", "seq_lens", None, 8),
+        FunctionArgument("by_value", "max_num_blocks", None, 4),
         FunctionArgument("by_value", "num_heads_q", None, 4),
         FunctionArgument("by_value", "num_heads_kv", None, 4),
         FunctionArgument("by_value", "num_splits", None, 4),
@@ -209,15 +233,31 @@ def flash_decoding_split_kv(
         s_k_base = 5
         s_k_end = 6
         s_h_kv = 7
-        s_kernargs = 8  # 4-aligned for s_load_dwordx4; 72 bytes = 18 dwords (s[8..25])
-        context.sgpr_counter = s_kernargs + 18
+        s_kernargs = 8  # 4-aligned; 72 bytes = 18 dwords (contiguous), 88 bytes = 22 dwords (paged)
+        num_kern_dwords = 22 if cfg.paged else 18
+        context.sgpr_counter = s_kernargs + num_kern_dwords
 
-        s_seq_kv = s_kernargs + 12
-        s_num_hq = s_kernargs + 13
-        s_num_hkv = s_kernargs + 14
-        s_num_splits = s_kernargs + 15
-        s_scale_log2e = s_kernargs + 16
-        s_v_scale = s_kernargs + 17
+        if cfg.paged:
+            s_bt_ptr = s_kernargs + 12
+            s_sl_ptr = s_kernargs + 14
+            s_max_blks = s_kernargs + 16
+            s_num_hq = s_kernargs + 17
+            s_num_hkv = s_kernargs + 18
+            s_num_splits = s_kernargs + 19
+            s_scale_log2e = s_kernargs + 20
+            s_v_scale = s_kernargs + 21
+            s_seq_kv = context.sgpr_counter; context.sgpr_counter += 1
+            if context.sgpr_counter % 2 != 0:
+                context.sgpr_counter += 1
+            s_bt_row_lo = context.sgpr_counter; context.sgpr_counter += 1
+            s_bt_row_hi = context.sgpr_counter; context.sgpr_counter += 1
+        else:
+            s_seq_kv = s_kernargs + 12
+            s_num_hq = s_kernargs + 13
+            s_num_hkv = s_kernargs + 14
+            s_num_splits = s_kernargs + 15
+            s_scale_log2e = s_kernargs + 16
+            s_v_scale = s_kernargs + 17
 
         # 4-aligned SRDs for Q, K, V, partial_o, partial_m, partial_l
         s_srd_q = ((context.sgpr_counter + 3) // 4) * 4
@@ -231,6 +271,8 @@ def flash_decoding_split_kv(
         s_head_dim = context.sgpr_counter; context.sgpr_counter += 1
         s_bf16_mask = context.sgpr_counter; context.sgpr_counter += 1
         s_neg_inf = context.sgpr_counter; context.sgpr_counter += 1
+        if context.sgpr_counter % 2 != 0:
+            context.sgpr_counter += 1
         context.max_sgpr = max(context.max_sgpr, context.sgpr_counter)
 
         # VGPR allocations (v[0] = t_id)
@@ -263,8 +305,8 @@ def flash_decoding_split_kv(
             context.vgpr_counter += 1
         v_v_pack = context.vgpr_counter; context.vgpr_counter += kv_packed_dwords
 
-        # 1. Load kernargs (72 bytes)
-        context.comment("Load FlashDecoding Split-KV kernargs (72 bytes)")
+        # 1. Load kernargs
+        context.comment(f"Load FlashDecoding Split-KV kernargs ({num_kern_dwords * 4} bytes)")
         context.s_mov_b32(Sgpr(s_head_dim), cfg.head_dim)
         context.s_mov_b32(Sgpr(s_bf16_mask), 0xFFFF0000)
         context.s_mov_b32(Sgpr(s_neg_inf), _float_bits(-1e30))
@@ -272,7 +314,11 @@ def flash_decoding_split_kv(
         context.s_load_dwordx4(SgprRange(s_kernargs + 4, 4), SgprRange(0, 2), 16)
         context.s_load_dwordx4(SgprRange(s_kernargs + 8, 4), SgprRange(0, 2), 32)
         context.s_load_dwordx4(SgprRange(s_kernargs + 12, 4), SgprRange(0, 2), 48)
-        context.s_load_dwordx2(SgprRange(s_kernargs + 16, 2), SgprRange(0, 2), 64)
+        if cfg.paged:
+            context.s_load_dwordx4(SgprRange(s_kernargs + 16, 4), SgprRange(0, 2), 64)
+            context.s_load_dwordx2(SgprRange(s_kernargs + 20, 2), SgprRange(0, 2), 80)
+        else:
+            context.s_load_dwordx2(SgprRange(s_kernargs + 16, 2), SgprRange(0, 2), 64)
         context.s_waitcnt(lgkmcnt=0)
 
         # 2. Setup SRDs and split bounds
@@ -313,28 +359,64 @@ def flash_decoding_split_kv(
                 context.s_mov_b32(Sgpr(srd_dst + 2), s_t1)
                 context.s_mov_b32(Sgpr(srd_dst + 3), 0x20000)
 
-            # K, V head idx = b * H_kv + h_kv; head_bytes = seq_kv * head_dim * kv_elem_bytes
-            context.s_mul_i32(s_t0, Sgpr(4), Sgpr(s_num_hkv))
-            context.s_add_i32(s_t0, s_t0, Sgpr(s_h_kv))
-            context.s_mul_i32(s_t1, Sgpr(s_seq_kv), cfg.head_dim * cfg.kv_elem_bytes)
-            context.s_mul_i32(s_lo, s_t0, s_t1)
-            context.s_mul_hi_u32(s_hi, s_t0, s_t1)
-            for srd_dst, ptr_src in ((s_srd_k, s_kernargs + 2), (s_srd_v, s_kernargs + 4)):
-                context.s_add_u32(Sgpr(srd_dst), Sgpr(ptr_src), s_lo)
-                context.s_addc_u32(Sgpr(srd_dst + 1), Sgpr(ptr_src + 1), s_hi)
-                context.s_mov_b32(Sgpr(srd_dst + 2), s_t1)
-                context.s_mov_b32(Sgpr(srd_dst + 3), 0x20000)
+            if cfg.paged:
+                # s_seq_kv = seq_lens[b]
+                context.s_mul_i32(s_lo, Sgpr(4), 4)
+                context.s_add_u32(s_lo, Sgpr(s_sl_ptr), s_lo)
+                context.s_addc_u32(s_hi, Sgpr(s_sl_ptr + 1), 0)
+                context.s_load_dword(Sgpr(s_seq_kv), SgprRange(s_lo.index, 2), 0)
+                # s_bt_row = block_table + b * max_num_blocks * 4
+                context.s_mul_i32(s_t0, Sgpr(4), Sgpr(s_max_blks))
+                context.s_lshl_b32(s_t1, s_t0, 2)
+                context.s_mul_hi_u32(s_hi, s_t0, 4)
+                context.s_add_u32(Sgpr(s_bt_row_lo), Sgpr(s_bt_ptr), s_t1)
+                context.s_addc_u32(Sgpr(s_bt_row_hi), Sgpr(s_bt_ptr + 1), s_hi)
+                context.s_waitcnt(lgkmcnt=0)
 
-            # tokens_per_split = (seq_kv + num_splits - 1) // num_splits
-            context.s_add_i32(s_t0, Sgpr(s_seq_kv), Sgpr(s_num_splits))
-            context.s_sub_i32(s_t0, s_t0, 1)
-            context.s_div_u32(s_lo, s_t1, s_t0, Sgpr(s_num_splits), label_prefix=lbl("tps_"))
-            # s_k_base = split_id * tokens_per_split
-            context.s_mul_i32(Sgpr(s_k_base), Sgpr(2), s_lo)
-            # s_k_end = min(s_k_base + tokens_per_split, seq_kv)
-            context.s_add_i32(Sgpr(s_k_end), Sgpr(s_k_base), s_lo)
-            context.s_cmp_lt_u32(Sgpr(s_k_end), Sgpr(s_seq_kv))
-            context.s_cselect_b32(Sgpr(s_k_end), Sgpr(s_k_end), Sgpr(s_seq_kv))
+                block_head_bytes = cfg.block_size * cfg.head_dim * cfg.kv_elem_bytes
+                context.s_mov_b32(Sgpr(s_srd_k + 2), block_head_bytes)
+                context.s_mov_b32(Sgpr(s_srd_k + 3), 0x20000)
+                context.s_mov_b32(Sgpr(s_srd_v + 2), block_head_bytes)
+                context.s_mov_b32(Sgpr(s_srd_v + 3), 0x20000)
+
+                # total_blocks = (s_seq_kv + 15) >> 4
+                context.s_add_i32(s_t0, Sgpr(s_seq_kv), 15)
+                context.s_lshr_b32(s_t0, s_t0, 4)
+                # blocks_per_split = (total_blocks + num_splits - 1) // num_splits
+                context.s_add_i32(s_t0, s_t0, Sgpr(s_num_splits))
+                context.s_sub_i32(s_t0, s_t0, 1)
+                context.s_div_u32(s_lo, s_t1, s_t0, Sgpr(s_num_splits), label_prefix=lbl("bps_"))
+                # s_k_base = split_id * blocks_per_split * 16
+                context.s_mul_i32(Sgpr(s_k_base), Sgpr(2), s_lo)
+                context.s_lshl_b32(Sgpr(s_k_base), Sgpr(s_k_base), 4)
+                # s_k_end = min(s_k_base + blocks_per_split * 16, s_seq_kv)
+                context.s_lshl_b32(s_t0, s_lo, 4)
+                context.s_add_i32(Sgpr(s_k_end), Sgpr(s_k_base), s_t0)
+                context.s_cmp_lt_u32(Sgpr(s_k_end), Sgpr(s_seq_kv))
+                context.s_cselect_b32(Sgpr(s_k_end), Sgpr(s_k_end), Sgpr(s_seq_kv))
+            else:
+                # K, V head idx = b * H_kv + h_kv; head_bytes = seq_kv * head_dim * kv_elem_bytes
+                context.s_mul_i32(s_t0, Sgpr(4), Sgpr(s_num_hkv))
+                context.s_add_i32(s_t0, s_t0, Sgpr(s_h_kv))
+                context.s_mul_i32(s_t1, Sgpr(s_seq_kv), cfg.head_dim * cfg.kv_elem_bytes)
+                context.s_mul_i32(s_lo, s_t0, s_t1)
+                context.s_mul_hi_u32(s_hi, s_t0, s_t1)
+                for srd_dst, ptr_src in ((s_srd_k, s_kernargs + 2), (s_srd_v, s_kernargs + 4)):
+                    context.s_add_u32(Sgpr(srd_dst), Sgpr(ptr_src), s_lo)
+                    context.s_addc_u32(Sgpr(srd_dst + 1), Sgpr(ptr_src + 1), s_hi)
+                    context.s_mov_b32(Sgpr(srd_dst + 2), s_t1)
+                    context.s_mov_b32(Sgpr(srd_dst + 3), 0x20000)
+
+                # tokens_per_split = (seq_kv + num_splits - 1) // num_splits
+                context.s_add_i32(s_t0, Sgpr(s_seq_kv), Sgpr(s_num_splits))
+                context.s_sub_i32(s_t0, s_t0, 1)
+                context.s_div_u32(s_lo, s_t1, s_t0, Sgpr(s_num_splits), label_prefix=lbl("tps_"))
+                # s_k_base = split_id * tokens_per_split
+                context.s_mul_i32(Sgpr(s_k_base), Sgpr(2), s_lo)
+                # s_k_end = min(s_k_base + tokens_per_split, seq_kv)
+                context.s_add_i32(Sgpr(s_k_end), Sgpr(s_k_base), s_lo)
+                context.s_cmp_lt_u32(Sgpr(s_k_end), Sgpr(s_seq_kv))
+                context.s_cselect_b32(Sgpr(s_k_end), Sgpr(s_k_end), Sgpr(s_seq_kv))
 
         # 3. Sub-group coordinates and ds_bpermute_b32 addresses
         context.v_lshrrev_b32(Vgpr(v_sg_id), 4, Vgpr(v_tid))
@@ -395,7 +477,28 @@ def flash_decoding_split_kv(
             v_kv_f32 = v_pool[kv_base : kv_base + elems_per_lane]
 
             context.v_add_u32(v_k_idx, Vgpr(v_sg_id), Sgpr(s_k_base))
-            context.v_mul_lo_u32(v_goff, v_k_idx, Sgpr(s_head_dim))
+            if cfg.paged:
+                with alloc_tmp_sgpr(4) as stmp:
+                    s_t0, s_t1, s_lo, s_hi = stmp.split(1)
+                    context.s_lshr_b32(s_t0, Sgpr(s_k_base), 4)
+                    context.s_lshl_b32(s_t0, s_t0, 2)
+                    context.s_add_u32(s_lo, Sgpr(s_bt_row_lo), s_t0)
+                    context.s_addc_u32(s_hi, Sgpr(s_bt_row_hi), 0)
+                    context.s_load_dword(s_t0, SgprRange(s_lo.index, 2), 0)
+                    context.s_waitcnt(lgkmcnt=0)
+                    context.s_mul_i32(s_t1, s_t0, Sgpr(s_num_hkv))
+                    context.s_add_i32(s_t1, s_t1, Sgpr(s_h_kv))
+                    block_head_bytes = cfg.block_size * cfg.head_dim * cfg.kv_elem_bytes
+                    context.s_mul_i32(s_lo, s_t1, block_head_bytes)
+                    context.s_mul_hi_u32(s_hi, s_t1, block_head_bytes)
+                    context.s_add_u32(Sgpr(s_srd_k), Sgpr(s_kernargs + 2), s_lo)
+                    context.s_addc_u32(Sgpr(s_srd_k + 1), Sgpr(s_kernargs + 3), s_hi)
+                    context.s_add_u32(Sgpr(s_srd_v), Sgpr(s_kernargs + 4), s_lo)
+                    context.s_addc_u32(Sgpr(s_srd_v + 1), Sgpr(s_kernargs + 5), s_hi)
+                context.v_and_b32(v_goff, 15, v_k_idx)
+                context.v_mul_lo_u32(v_goff, v_goff, Sgpr(s_head_dim))
+            else:
+                context.v_mul_lo_u32(v_goff, v_k_idx, Sgpr(s_head_dim))
             log2_epl = int(math.log2(elems_per_lane))
             context.v_lshlrev_b32(v_tmp_p, log2_epl, Vgpr(v_sg_lane))
             context.v_add_u32(v_goff, v_goff, v_tmp_p)
@@ -820,9 +923,10 @@ def generate_flash_decoding_bundle_asm(
     reduce_name: str = "fd_reduce",
 ) -> Tuple[str, FunctionMeta, FunctionMeta]:
     """Generate consolidated AMDGCN assembly containing both Pass 1 and Pass 2 kernels."""
+    split_args = default_fd_paged_split_arguments() if config.paged else default_fd_split_arguments()
     ctx1 = GpuContext()
     _, body1, meta1 = flash_decoding_split_kv(
-        ctx1, split_name, config.arch, config, default_fd_split_arguments()
+        ctx1, split_name, config.arch, config, split_args
     )
     ctx2 = GpuContext()
     _, body2, meta2 = flash_decoding_reduce(

@@ -10,7 +10,9 @@ from pytorch_ext.ops import (
     choose_num_splits,
     get_or_compile_fa2_co,
     get_or_compile_fd_co,
+    get_or_compile_fd_paged_co,
     pack_fa2_kernargs,
+    pack_fd_paged_split_kernargs,
     pack_fd_reduce_kernargs,
     pack_fd_split_kernargs,
 )
@@ -32,6 +34,9 @@ def test_kernarg_packing_sizes() -> None:
 
     fd_reduce_args = pack_fd_reduce_kernargs(1, 2, 3, 4, 32, 16, 128)
     assert len(fd_reduce_args) == 48
+
+    fd_paged_args = pack_fd_paged_split_kernargs(1, 2, 3, 4, 5, 6, 7, 8, 64, 32, 8, 16, 0.125, 0.5)
+    assert len(fd_paged_args) == 88
 
 
 def test_co_cache_compile_and_reuse(tmp_path) -> None:
@@ -73,6 +78,13 @@ def test_co_cache_compile_and_reuse(tmp_path) -> None:
     assert os.path.isfile(fd_fp8_co)
     assert "kvfp8" in os.path.basename(fd_fp8_co)
     assert s_fp8 == "fd_split_kv" and r_fp8 == "fd_reduce"
+
+    fd_paged_co, sp_p, rd_p = get_or_compile_fd_paged_co(
+        head_dim=128, dtype=DataType.BF16, kv_dtype=DataType.FP8, cache_dir=cache_dir
+    )
+    assert os.path.isfile(fd_paged_co)
+    assert "paged" in os.path.basename(fd_paged_co)
+    assert sp_p == "fd_paged_split_kv" and rd_p == "fd_paged_reduce"
 
 
 def test_torch_custom_op_registration_and_fake_tensor() -> None:

@@ -10,8 +10,10 @@ from pytorch_ext.ops import (
     flash_attention,
     flash_decoding,
     flash_decoding_fp8_kv,
+    flash_decoding_paged,
     get_or_compile_fa2_co,
     get_or_compile_fd_co,
+    get_or_compile_fd_paged_co,
 )
 
 __all__ = [
@@ -21,6 +23,8 @@ __all__ = [
     "flash_attention",
     "flash_decoding",
     "flash_decoding_fp8_kv",
+    "flash_decoding_paged",
     "get_or_compile_fa2_co",
     "get_or_compile_fd_co",
+    "get_or_compile_fd_paged_co",
 ]

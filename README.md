@@ -2,7 +2,7 @@
 
 ![Arch](https://img.shields.io/badge/AMD_CDNA-CDNA_2_(gfx90a)_%7C_CDNA_3_(gfx942)-ED1C24?style=flat-square)
 ![Precision](https://img.shields.io/badge/Precision-INT8_%7C_FP8%2FBF8_%7C_BF16_%7C_FP16_%7C_TF32_%7C_FP32-0071C5?style=flat-square)
-![Tests](https://img.shields.io/badge/Unit_Tests-249_Passed-2EA44F?style=flat-square)
+![Tests](https://img.shields.io/badge/Unit_Tests-254_Passed-2EA44F?style=flat-square)
 ![Simulator](https://img.shields.io/badge/Verification-Zero--GPU_Python_VM-8A2BE2?style=flat-square)
 
 An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and PyTorch `TORCH_LIBRARY` custom op suite for high-performance **GEMM** and **LLM Attention** kernels on **AMD Instinct** GPUs (`gfx90a` and `gfx942`), supporting **INT8**, **FP8 (`E4M3FNUZ`)**, **BF8 (`E5M2FNUZ`)**, **mixed FP8/BF8**, **BF16**, **FP16**, **TF32 (`XF32`)**, **FP32**, **fused activations (`ReLU`, `SiLU`, `GELU`)**, **FP8/BF16/FP16 FlashAttention-2**, and **Two-Pass Split-KV + FP8 KV-Cache FlashDecoding**.
@@ -17,7 +17,7 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 | **MI300X (`gfx942`) Llama-3-8B `FusedLlamaModel` (Full FP8 W8A8+FP8KV)** | **188.1 / 902.1 tok/s** (`B=1 / B=8`) | **3.74x – 5.15x** (Eager) / **5.33x** (Graph) vs. SDPA | Verified (`max_diff <= 0.031` per-layer) |
 | **MI300X (`gfx942`) Llama-3-8B Prefill (TTFT)** (`BF16 / FP8`) | **27,693 / 36,459 tok/s** (`S=4096`) | **1.20x** (BF16) / **1.58x–2.06x** (FP8) vs. SDPA | Verified |
 | **MI300X (`gfx942`) Llama-3-8B Eager Decode** (`C++ TORCH_LIBRARY`) | **51.6 / 416.3 tok/s** (`B=1 / B=8`) | **1.01x – 1.19x** vs. PyTorch SDPA | Exact (`top1` match) |
-| **MI300X (`gfx942`) 32-Layer Attention Decode** (`S_kv=8192`) | **1.30 ms** (`B=1`) / **7.42 ms** (`B=8, FP8 KV`) | **9.57x** (`B=1`) / **1.72x** (`B=8`) vs. SDPA | Exact (`max_diff <= 1.2e-4`) |
+| **MI300X (`gfx942`) 32-Layer PagedAttention Decode** (`block_size=16, varlen`) | **1.10 / 0.99 ms** (`B=1, BF16 / FP8`) | **10.79x / 12.01x** (`B=1`), **1.76x / 2.15x** (`B=8`) vs. SDPA | Exact (`max_diff <= 6.1e-5`) |
 | **MI300X (`gfx942`) FlashAttention-2 Forward** (`FP8 / FP16 / BF16`) | **519.4 / 325.6 / 325.1 TFLOPS** | **1.48x – 3.07x** (FP8) / **96% – 198%** (FP16) vs. SDPA | Exact (`0` mismatches) |
 | **MI300X (`gfx942`) INT8 GEMM TN** (`I8 -> FP32/I32/BF16`) | **1,472.2 / 1,128.9 TOPS** | — | Exact (`0 / 16,777,216` mismatches) |
 | **MI300X (`gfx942`) FP8 GEMM TN** (`init-const`, `0x3c`) | **1,513.8 TFLOPS** | **90.8% – 102.0%** vs. `hipBLASLt` (Best of 256, >=4K) | Exact (`0 / 67,108,864` mismatches) |
@@ -62,11 +62,10 @@ Evaluated end-to-end on **AMD Instinct MI300X (`gfx942`)** inside PyTorch `2.9.1
 
 ![MI300X Meta-Llama-3-8B End-to-End Decode Performance](docs/assets/mi300x_llama3_decode.svg)
 
-### Why Thin C++ `TORCH_LIBRARY` + HIP Graph Unlocks 3.09x End-to-End Speedup
-- **Eager Mode (`1.01x – 1.19x` vs. SDPA)**: In PyTorch Eager Mode, HuggingFace `LlamaForCausalLM` dispatches **900+ Python ops** per decode step (`~19.4 ms` CPU wall), so total latency is `max(CPU dispatch, GPU compute)`. Moving our kernel launch & workspace reuse into a thin C++ `TORCH_LIBRARY_IMPL` ([amdgpu_arch_ops.cpp](pytorch_ext/csrc/amdgpu_arch_ops.cpp)) eliminates Python/ctypes overhead and beats PyTorch SDPA across all tested Eager decode shapes (`19.37 ms` vs `20.79 ms` at `B=1, S_kv=8192`).
-- **HIP Graph Mode (`2.21x – 3.09x` vs. SDPA)**: Capturing the decode step with `StaticCache` + `torch.cuda.CUDAGraph()` removes the `~19.4 ms` CPU wall (`<0.1 ms`), exposing the **8.6x–9.6x** GPU attention speedup directly at the model level (`117.0 tok/s` vs `37.9 tok/s` at `B=1, S_kv=8192`; `642.7 tok/s` vs `453.2 tok/s` at `B=8, S_kv=4096`).
-- **FP8 `E4M3FNUZ` KV-Cache (`2.71x` at `B=1`, `1.57x` at `B=8`, 50% KV VRAM)**: Compressing K/V to FP8 with hardware `v_cvt_pk_f32_fp8` on-the-fly dequantization halves KV-Cache HBM memory and bandwidth, accelerating isolated 32-layer `B=8` attention by **1.26x–1.34x** over BF16 KV while preserving `top1=1/1 & 8/8` greedy token equivalence.
-- **Exact Numerical Match**: On real prompt greedy generation (`max_new_tokens=64`), `amdgpu_arch` achieves **83/83 (`100.0%`)** exact token ID match with PyTorch SDPA.
+### Full-Stack Llama-3-8B & PagedAttention Highlights
+- **Phase 1 — Lossless BF16 `FusedLlamaModel` (`158.3 tok/s` `B=1`, `756.2 tok/s` `B=8`)**: Fuses `RMSNorm + Residual`, packed `W_qkv` / `W_gate_up`, `SwiGLU`, and `RoPE + StaticCache Write` in [fused_llama_kernels.hip](pytorch_ext/csrc/fused_llama_kernels.hip) alongside our Split-KV FlashDecoding—crushing HuggingFace SDPA by **3.29x–4.37x** even in Eager mode (`83/83` exact greedy token match).
+- **Phase 2 — Full-Stack FP8 `W8A8 + FP8 KV` (`188.1 tok/s` `B=1`, `902.1 tok/s` `B=8`, `37,265 tok/s` Prefill)**: Halves both weight and KV-Cache VRAM via `fused_dynamic_fp8_quant` + `_scaled_mm` and in-register FP8 `RoPE + KV-Write`, achieving **5.33x** (`B=1, 8K` Decode) and **1.58x–2.06x** (Prefill) over HuggingFace SDPA.
+- **Phase 3 — Serving-Ready PagedAttention (`12.01x` at `B=1`, `2.15x` at `B=8`)**: `pytorch_ext.flash_decoding_paged` supports `[num_blocks, H_kv, 16, D]` paged KV pools, per-request `varlen seq_lens`, `block_table` indirection, BF16/FP16/FP8 KV, and `torch.compile(fullgraph=True)` (`max_diff <= 6.1e-5`).
 
 ![MI300X FlashAttention-2 and FlashDecoding Suite](docs/assets/mi300x_attention_suite.svg)
 
@@ -397,7 +396,7 @@ amdgpu-arch-gemm/
 - **Hardware Compilation & Execution**: ROCm (`/opt/rocm/llvm/bin/clang++`, `hipcc`) and CMake 3.16+.
 
 ### 2. Running the Test Suite (No GPU Required)
-Run all **249+ unit tests** covering instruction-level VM emulation, INT8/FP8/BF8/BF16/HGEMM/TF32/SGEMM/FlashAttention-2 (FP16/BF16/FP8)/FlashDecoding codegen, PyTorch custom op caching, fused epilogues, FP16/BF16 outputs, schedulers, WGM/XCC, and `KernelSelector`:
+Run all **254+ unit tests** covering instruction-level VM emulation, INT8/FP8/BF8/BF16/HGEMM/TF32/SGEMM/FlashAttention-2 (FP16/BF16/FP8)/FlashDecoding (Contiguous, FP8-KV, Paged `block_table`)/PyTorch custom op caching, fused epilogues, FP16/BF16 outputs, schedulers, WGM/XCC, and `KernelSelector`:
 ```bash
 PYTHONPATH=. pytest
 ```

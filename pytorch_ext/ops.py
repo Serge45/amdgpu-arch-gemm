@@ -107,6 +107,42 @@ def pack_fd_reduce_kernargs(
     )
 
 
+def pack_fd_paged_split_kernargs(
+    q_ptr: int,
+    k_ptr: int,
+    v_ptr: int,
+    po_ptr: int,
+    pm_ptr: int,
+    pl_ptr: int,
+    bt_ptr: int,
+    sl_ptr: int,
+    max_num_blocks: int,
+    num_heads_q: int,
+    num_heads_kv: int,
+    num_splits: int,
+    scale_log2e: float,
+    v_scale: float = 1.0,
+) -> bytes:
+    """Pack 88-byte kernarg buffer for Paged FlashDecoding Pass 1 (Split-KV)."""
+    return struct.pack(
+        "<QQQQQQQQIIIIff",
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        po_ptr,
+        pm_ptr,
+        pl_ptr,
+        bt_ptr,
+        sl_ptr,
+        max_num_blocks,
+        num_heads_q,
+        num_heads_kv,
+        num_splits,
+        scale_log2e,
+        v_scale,
+    )
+
+
 def get_cache_dir() -> str:
     """Return disk cache directory for compiled .co kernel objects."""
     return os.environ.get(
@@ -191,6 +227,52 @@ def get_or_compile_fd_co(
     return res
 
 
+_FD_PAGED_CO_CACHE: dict[
+    tuple[str, int, DataType, DataType, int, str], Tuple[str, str, str]
+] = {}
+
+
+def get_or_compile_fd_paged_co(
+    head_dim: int,
+    dtype: DataType,
+    kv_dtype: DataType | None = None,
+    num_waves: int = 4,
+    arch: str = "gfx942",
+    cache_dir: str | None = None,
+) -> Tuple[str, str, str]:
+    """Compile (or reuse cached) Paged FlashDecoding .co and return (co_path, split_name, reduce_name)."""
+    out_dir = cache_dir if cache_dir is not None else get_cache_dir()
+    eff_kv = kv_dtype if kv_dtype is not None else dtype
+    key = (out_dir, head_dim, dtype, eff_kv, num_waves, arch)
+    cached = _FD_PAGED_CO_CACHE.get(key)
+    if cached is not None:
+        return cached
+    kv_tag = "_kvfp8" if eff_kv == DataType.FP8 else ""
+    prefix = f"fd_paged_{dtype.name.lower()}{kv_tag}_d{head_dim}_w{num_waves}_{arch}"
+    co_path = os.path.join(out_dir, f"{prefix}.co")
+    split_name = "fd_paged_split_kv"
+    reduce_name = "fd_paged_reduce"
+    if not os.path.isfile(co_path):
+        cfg = FlashDecodingConfig(
+            head_dim=head_dim,
+            num_waves=num_waves,
+            dtype=dtype,
+            kv_dtype=eff_kv,
+            paged=True,
+            arch=arch,
+        )
+        compile_flash_decoding_bundle(
+            out_dir,
+            cfg,
+            prefix=prefix,
+            split_name=split_name,
+            reduce_name=reduce_name,
+        )
+    res = (co_path, split_name, reduce_name)
+    _FD_PAGED_CO_CACHE[key] = res
+    return res
+
+
 try:
     import torch
 except ImportError:
@@ -219,6 +301,7 @@ if torch is not None:
     _CPP_EXT = None
     _CPP_REGISTERED_FA2: set[tuple[int, int, torch.dtype]] = set()
     _CPP_REGISTERED_FD: set[tuple[int, int, torch.dtype, torch.dtype]] = set()
+    _CPP_REGISTERED_FD_PAGED: set[tuple[int, int, torch.dtype, torch.dtype]] = set()
     if (
         os.environ.get("AMDGPU_ARCH_DISABLE_CPP_EXT") != "1"
         and os.path.isfile("/opt/rocm/include/hip/hip_runtime.h")
@@ -332,11 +415,31 @@ if torch is not None:
             _ensure_cpp_fd_registered(q, k.dtype, DataType.FP8)
         return torch.empty_like(q)
 
+    def _fake_flash_decoding_paged(
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        k_scale: float = 1.0,
+        v_scale: float = 1.0,
+        num_splits: int = 0,
+    ) -> torch.Tensor:
+        if q.dtype not in _FD_DTYPE_MAP:
+            raise ValueError(f"Unsupported Q dtype={q.dtype} for flash_decoding_paged")
+        if _CPP_EXT is not None and q.device.type == "cuda":
+            kv_dt = DataType.FP8 if k_cache.dtype == getattr(torch, "float8_e4m3fnuz", None) else _FD_DTYPE_MAP[k_cache.dtype]
+            _ensure_cpp_fd_paged_registered(q, k_cache.dtype, kv_dt)
+        return torch.empty_like(q)
+
     if _CPP_EXT is not None:
         torch.library.register_fake("amdgpu_arch::flash_attention", _fake_flash_attention)
         torch.library.register_fake("amdgpu_arch::flash_decoding", _fake_flash_decoding)
         torch.library.register_fake(
             "amdgpu_arch::flash_decoding_fp8_kv", _fake_flash_decoding_fp8_kv
+        )
+        torch.library.register_fake(
+            "amdgpu_arch::flash_decoding_paged", _fake_flash_decoding_paged
         )
     else:
 
@@ -535,6 +638,54 @@ if torch is not None:
 
         _flash_decoding_fp8_kv_op.register_fake(_fake_flash_decoding_fp8_kv)
 
+        @torch.library.custom_op("amdgpu_arch::flash_decoding_paged", mutates_args=())
+        def _flash_decoding_paged_op(
+            q: torch.Tensor,
+            k_cache: torch.Tensor,
+            v_cache: torch.Tensor,
+            block_table: torch.Tensor,
+            seq_lens: torch.Tensor,
+            k_scale: float = 1.0,
+            v_scale: float = 1.0,
+            num_splits: int = 0,
+        ) -> torch.Tensor:
+            batch, num_heads_q, _, head_dim = q.shape
+            num_heads_kv = k_cache.shape[1]
+            max_num_blocks = block_table.shape[1]
+            data_type = _FD_DTYPE_MAP[q.dtype]
+            fp8_dt = getattr(torch, "float8_e4m3fnuz", None)
+            kv_dt = DataType.FP8 if (fp8_dt is not None and k_cache.dtype == fp8_dt) else _FD_DTYPE_MAP[k_cache.dtype]
+            splits = num_splits if num_splits > 0 else choose_num_splits(batch, num_heads_q, max_num_blocks * 16)
+            dev_idx = q.device.index if q.device.index is not None else 0
+            ws_key = (dev_idx, batch, num_heads_q, splits, head_dim)
+            ws = _FD_WORKSPACE_CACHE.get(ws_key)
+            if ws is None:
+                ws = (
+                    torch.empty((batch, num_heads_q, splits, head_dim), device=q.device, dtype=torch.float32),
+                    torch.empty((batch, num_heads_q, splits), device=q.device, dtype=torch.float32),
+                    torch.empty((batch, num_heads_q, splits), device=q.device, dtype=torch.float32),
+                )
+                _FD_WORKSPACE_CACHE[ws_key] = ws
+            partial_o, partial_m, partial_l = ws
+            o = torch.empty_like(q)
+            co_path, split_name, reduce_name = get_or_compile_fd_paged_co(head_dim=head_dim, dtype=data_type, kv_dtype=kv_dt)
+            fn_split = get_kernel_function(co_path, split_name, device_idx=dev_idx)
+            fn_reduce = get_kernel_function(co_path, reduce_name, device_idx=dev_idx)
+            scale_log2e = (1.0 / math.sqrt(head_dim)) * math.log2(math.e) * k_scale
+            stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
+            split_args = pack_fd_paged_split_kernargs(
+                q.contiguous().data_ptr(), k_cache.contiguous().data_ptr(), v_cache.contiguous().data_ptr(),
+                partial_o.data_ptr(), partial_m.data_ptr(), partial_l.data_ptr(),
+                block_table.contiguous().data_ptr(), seq_lens.contiguous().data_ptr(),
+                max_num_blocks, num_heads_q, num_heads_kv, splits, scale_log2e, v_scale=v_scale,
+            )
+            launch_kernel(fn_split, grid=(splits, num_heads_q, batch), block=(256, 1, 1), kernargs=split_args, stream_ptr=stream_ptr)
+            reduce_args = pack_fd_reduce_kernargs(partial_o.data_ptr(), partial_m.data_ptr(), partial_l.data_ptr(), o.data_ptr(), num_heads_q, splits, head_dim)
+            launch_kernel(fn_reduce, grid=(1, num_heads_q, batch), block=(64, 1, 1), kernargs=reduce_args, stream_ptr=stream_ptr)
+            return o
+
+        _flash_decoding_paged_op.register_fake(_fake_flash_decoding_paged)
+
     def _ensure_cpp_fa2_registered(q: torch.Tensor) -> None:
         dev_idx = q.device.index if q.device.index is not None else 0
         head_dim = q.shape[3]
@@ -565,6 +716,25 @@ if torch is not None:
                 reduce_name,
             )
             _CPP_REGISTERED_FD.add(key)
+
+    def _ensure_cpp_fd_paged_registered(q: torch.Tensor, kv_dtype: torch.dtype, kv_data_type: DataType) -> None:
+        dev_idx = q.device.index if q.device.index is not None else 0
+        head_dim = q.shape[3]
+        key = (dev_idx, head_dim, q.dtype, kv_dtype)
+        if key not in _CPP_REGISTERED_FD_PAGED:
+            co_path, split_name, reduce_name = get_or_compile_fd_paged_co(
+                head_dim=head_dim, dtype=_FD_DTYPE_MAP[q.dtype], kv_dtype=kv_data_type
+            )
+            _CPP_EXT.register_fd_paged_kernel(
+                dev_idx,
+                head_dim,
+                _CPP_DTYPE_IDX[q.dtype],
+                _CPP_DTYPE_IDX[kv_dtype],
+                co_path,
+                split_name,
+                reduce_name,
+            )
+            _CPP_REGISTERED_FD_PAGED.add(key)
 
     def flash_attention(
         q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bool = False
@@ -597,6 +767,25 @@ if torch is not None:
             q, k, v, k_scale, v_scale, num_splits
         )
 
+    def flash_decoding_paged(
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        k_scale: float = 1.0,
+        v_scale: float = 1.0,
+        num_splits: int = 0,
+    ) -> torch.Tensor:
+        """PagedAttention Split-KV FlashDecoding (block_size=16, varlen seq_lens, BF16/FP16 or FP8 KV)."""
+        if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
+            fp8_dt = getattr(torch, "float8_e4m3fnuz", None)
+            kv_dt = DataType.FP8 if (fp8_dt is not None and k_cache.dtype == fp8_dt) else _FD_DTYPE_MAP[k_cache.dtype]
+            _ensure_cpp_fd_paged_registered(q, k_cache.dtype, kv_dt)
+        return torch.ops.amdgpu_arch.flash_decoding_paged(
+            q, k_cache, v_cache, block_table, seq_lens, k_scale, v_scale, num_splits
+        )
+
     def attention(
         q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bool = False
     ) -> torch.Tensor:
@@ -617,6 +806,9 @@ else:
 
     def flash_decoding_fp8_kv(*args, **kwargs):  # type: ignore[no-untyped-def]
         raise RuntimeError("PyTorch is required to call pytorch_ext.flash_decoding_fp8_kv")
+
+    def flash_decoding_paged(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise RuntimeError("PyTorch is required to call pytorch_ext.flash_decoding_paged")
 
     def attention(*args, **kwargs):  # type: ignore[no-untyped-def]
         raise RuntimeError("PyTorch is required to call pytorch_ext.attention")
