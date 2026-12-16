@@ -2,7 +2,7 @@
 
 ![Arch](https://img.shields.io/badge/AMD_CDNA-CDNA_2_(gfx90a)_%7C_CDNA_3_(gfx942)-ED1C24?style=flat-square)
 ![Precision](https://img.shields.io/badge/Precision-INT8_%7C_FP8%2FBF8_%7C_BF16_%7C_FP16_%7C_TF32_%7C_FP32-0071C5?style=flat-square)
-![Tests](https://img.shields.io/badge/Unit_Tests-242_Passed-2EA44F?style=flat-square)
+![Tests](https://img.shields.io/badge/Unit_Tests-249_Passed-2EA44F?style=flat-square)
 ![Simulator](https://img.shields.io/badge/Verification-Zero--GPU_Python_VM-8A2BE2?style=flat-square)
 
 An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and HIP runner for high-performance GEMM kernels on **AMD Instinct** GPUs (`gfx90a` and `gfx942`), supporting **INT8**, **FP8 (`E4M3FNUZ`)**, **BF8 (`E5M2FNUZ`)**, **mixed FP8/BF8**, **BF16**, **FP16**, **TF32 (`XF32`)**, **FP32**, **FP16/BF16/INT32 output epilogues**, and **fused activations (`ReLU`, `SiLU`, `GELU`)**.
@@ -350,7 +350,7 @@ amdgpu-arch-gemm/
 - **Hardware Compilation & Execution**: ROCm (`/opt/rocm/llvm/bin/clang++`, `hipcc`) and CMake 3.16+.
 
 ### 2. Running the Test Suite (No GPU Required)
-Run all **242+ unit tests** covering instruction-level VM emulation, INT8/FP8/BF8/BF16/HGEMM/TF32/SGEMM/FlashAttention-2 (FP16/BF16/FP8)/FlashDecoding codegen, PyTorch custom op caching, fused epilogues, FP16/BF16 outputs, schedulers, WGM/XCC, and `KernelSelector`:
+Run all **249+ unit tests** covering instruction-level VM emulation, INT8/FP8/BF8/BF16/HGEMM/TF32/SGEMM/FlashAttention-2 (FP16/BF16/FP8)/FlashDecoding codegen, PyTorch custom op caching, fused epilogues, FP16/BF16 outputs, schedulers, WGM/XCC, and `KernelSelector`:
 ```bash
 PYTHONPATH=. pytest
 ```
@@ -434,3 +434,6 @@ End-to-end PyTorch MI300X (`torch.cuda.Event`) vs. `F.scaled_dot_product_attenti
 - **Prefill BF16** (`B=2, H_q=32, H_kv=8, S=4096, D=128, causal`): `1.090 ms` (**252.1 TFLOPS**, `0.98x` vs. native C++ SDPA)
 - **Prefill FP8** (`B=2, H_q=32, H_kv=8, S=4096, D=128, causal`): `0.688 ms` (**399.6 TFLOPS**, **1.56x** faster than BF16 SDPA)
 - **Decode BF16** (`B=1, H_q=32, H_kv=8, S_kv=8192, D=128`): `0.056 ms` (**602.4 GB/s**, **6.65x** faster than SDPA)
+- **End-to-End Llama-3-8B HIP Graph Decode** (`StaticCache`, `S_kv=8192`):
+  - **BF16 KV (`B=1 / B=8`)**: **3.09x** (`117.0 tok/s` vs `37.9 tok/s`) / **1.58x** (`473.0 tok/s` vs `299.6 tok/s`)
+  - **FP8 `E4M3FNUZ` KV (`B=1 / B=8`, 50% KV-Cache VRAM)**: **2.71x** (`102.0 tok/s`) / **1.57x** (`474.0 tok/s`, **1.34x** faster isolated attention vs BF16 KV)

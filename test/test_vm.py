@@ -1236,3 +1236,27 @@ def test_v_cvt_pk_fp8_f32():
             assert abs(got - expected) < 1e-3
 
 
+def test_v_cvt_pk_f32_fp8():
+    from generator.isa import Vgpr, VgprRange
+    context = GpuContext()
+    vm = GcnVirtualMachine(104, 256, 64)
+
+    vals = [0.0, 1.5, -2.25, 128.0]
+    for lane in range(64):
+        vm.v[0][lane] = GcnVirtualMachine.float_to_gpr_val(vals[0])
+        vm.v[1][lane] = GcnVirtualMachine.float_to_gpr_val(vals[1])
+        vm.v[2][lane] = GcnVirtualMachine.float_to_gpr_val(vals[2])
+        vm.v[3][lane] = GcnVirtualMachine.float_to_gpr_val(vals[3])
+
+    context.v_cvt_pk_fp8_f32(Vgpr(4), Vgpr(0), Vgpr(1), word_sel=0)
+    context.v_cvt_pk_fp8_f32(Vgpr(4), Vgpr(2), Vgpr(3), word_sel=1)
+    context.v_cvt_pk_f32_fp8(VgprRange(6, 2), Vgpr(4), word_sel=0)
+    context.v_cvt_pk_f32_fp8(VgprRange(8, 2), Vgpr(4), word_sel=1)
+    vm.run(context)
+
+    for lane in range(64):
+        for idx, expected in enumerate(vals):
+            got = GcnVirtualMachine.gpr_val_to_float(vm.v[6 + idx][lane])
+            assert abs(got - expected) < 1e-3
+
+

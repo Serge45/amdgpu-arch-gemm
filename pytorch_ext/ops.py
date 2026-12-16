@@ -64,10 +64,11 @@ def pack_fd_split_kernargs(
     num_heads_kv: int,
     num_splits: int,
     scale_log2e: float,
+    v_scale: float = 1.0,
 ) -> bytes:
     """Pack 72-byte kernarg buffer for FlashDecoding Pass 1 (Split-KV)."""
     return struct.pack(
-        "<QQQQQQIIIIfI",
+        "<QQQQQQIIIIff",
         q_ptr,
         k_ptr,
         v_ptr,
@@ -79,7 +80,7 @@ def pack_fd_split_kernargs(
         num_heads_kv,
         num_splits,
         scale_log2e,
-        0,
+        v_scale,
     )
 
 
@@ -115,7 +116,9 @@ def get_cache_dir() -> str:
 
 
 _FA2_CO_CACHE: dict[tuple[str, int, DataType, int, int, str], Tuple[str, str]] = {}
-_FD_CO_CACHE: dict[tuple[str, int, DataType, int, str], Tuple[str, str, str]] = {}
+_FD_CO_CACHE: dict[
+    tuple[str, int, DataType, DataType, int, str], Tuple[str, str, str]
+] = {}
 
 
 def get_or_compile_fa2_co(
@@ -151,17 +154,20 @@ def get_or_compile_fa2_co(
 def get_or_compile_fd_co(
     head_dim: int,
     dtype: DataType,
+    kv_dtype: DataType | None = None,
     num_waves: int = 4,
     arch: str = "gfx942",
     cache_dir: str | None = None,
 ) -> Tuple[str, str, str]:
     """Compile (or reuse cached) FlashDecoding .co and return (co_path, split_name, reduce_name)."""
     out_dir = cache_dir if cache_dir is not None else get_cache_dir()
-    key = (out_dir, head_dim, dtype, num_waves, arch)
+    eff_kv = kv_dtype if kv_dtype is not None else dtype
+    key = (out_dir, head_dim, dtype, eff_kv, num_waves, arch)
     cached = _FD_CO_CACHE.get(key)
     if cached is not None:
         return cached
-    prefix = f"fd_{dtype.name.lower()}_d{head_dim}_w{num_waves}_{arch}"
+    kv_tag = "_kvfp8" if eff_kv == DataType.FP8 else ""
+    prefix = f"fd_{dtype.name.lower()}{kv_tag}_d{head_dim}_w{num_waves}_{arch}"
     co_path = os.path.join(out_dir, f"{prefix}.co")
     split_name = "fd_split_kv"
     reduce_name = "fd_reduce"
@@ -170,6 +176,7 @@ def get_or_compile_fd_co(
             head_dim=head_dim,
             num_waves=num_waves,
             dtype=dtype,
+            kv_dtype=eff_kv,
             arch=arch,
         )
         compile_flash_decoding_bundle(
@@ -208,7 +215,11 @@ if torch is not None:
     ] = {}
 
     def _validate_attention_tensors(
-        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, require_decode: bool = False
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        require_decode: bool = False,
+        allow_kv_fp8: bool = False,
     ) -> Tuple[int, int, int, int, int, int]:
         if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
             raise ValueError(
@@ -229,7 +240,13 @@ if torch is not None:
             raise ValueError(
                 f"num_heads_q ({num_heads_q}) must be divisible by num_heads_kv ({num_heads_kv})"
             )
-        if k.dtype != q.dtype or v.dtype != q.dtype:
+        if allow_kv_fp8:
+            fp8_dtype = getattr(torch, "float8_e4m3fnuz", None)
+            if fp8_dtype is None or k.dtype != fp8_dtype or v.dtype != fp8_dtype:
+                raise ValueError(
+                    f"FP8 KV flash_decoding requires float8_e4m3fnuz K/V, got {k.dtype}, {v.dtype}"
+                )
+        elif k.dtype != q.dtype or v.dtype != q.dtype:
             raise ValueError(
                 f"Q, K, V must have matching dtypes, got {q.dtype}, {k.dtype}, {v.dtype}"
             )
@@ -298,9 +315,14 @@ if torch is not None:
         _, out_dtype = _FA2_DTYPE_MAP[q.dtype]
         return torch.empty_like(q, dtype=out_dtype)
 
-    @torch.library.custom_op("amdgpu_arch::flash_decoding", mutates_args=())
-    def _flash_decoding_op(
-        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_splits: int = 0
+    def _launch_flash_decoding(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        kv_data_type: DataType,
+        k_scale: float,
+        v_scale: float,
+        num_splits: int,
     ) -> torch.Tensor:
         if q.dtype not in _FD_DTYPE_MAP:
             raise ValueError(
@@ -309,7 +331,9 @@ if torch is not None:
         if not q.is_cuda:
             raise ValueError(f"flash_decoding requires a GPU tensor, got {q.device}")
         batch, num_heads_q, num_heads_kv, _, seq_kv, head_dim = (
-            _validate_attention_tensors(q, k, v, require_decode=True)
+            _validate_attention_tensors(
+                q, k, v, require_decode=True, allow_kv_fp8=(kv_data_type == DataType.FP8)
+            )
         )
         data_type = _FD_DTYPE_MAP[q.dtype]
 
@@ -339,12 +363,15 @@ if torch is not None:
 
         num_waves = 4
         co_path, split_name, reduce_name = get_or_compile_fd_co(
-            head_dim=head_dim, dtype=data_type, num_waves=num_waves
+            head_dim=head_dim,
+            dtype=data_type,
+            kv_dtype=kv_data_type,
+            num_waves=num_waves,
         )
         fn_split = get_kernel_function(co_path, split_name, device_idx=dev_idx)
         fn_reduce = get_kernel_function(co_path, reduce_name, device_idx=dev_idx)
 
-        scale_log2e = (1.0 / math.sqrt(head_dim)) * math.log2(math.e)
+        scale_log2e = (1.0 / math.sqrt(head_dim)) * math.log2(math.e) * k_scale
         stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
 
         split_args = pack_fd_split_kernargs(
@@ -359,6 +386,7 @@ if torch is not None:
             num_heads_kv,
             splits,
             scale_log2e,
+            v_scale=v_scale,
         )
         launch_kernel(
             fn_split,
@@ -386,6 +414,18 @@ if torch is not None:
         )
         return o
 
+    @torch.library.custom_op("amdgpu_arch::flash_decoding", mutates_args=())
+    def _flash_decoding_op(
+        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_splits: int = 0
+    ) -> torch.Tensor:
+        if q.dtype not in _FD_DTYPE_MAP:
+            raise ValueError(
+                f"Unsupported dtype={q.dtype} for flash_decoding; expected FP16 or BF16"
+            )
+        return _launch_flash_decoding(
+            q, k, v, kv_data_type=_FD_DTYPE_MAP[q.dtype], k_scale=1.0, v_scale=1.0, num_splits=num_splits
+        )
+
     @_flash_decoding_op.register_fake
     def _(
         q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_splits: int = 0
@@ -393,6 +433,33 @@ if torch is not None:
         if q.dtype not in _FD_DTYPE_MAP:
             raise ValueError(f"Unsupported dtype={q.dtype} for flash_decoding")
         _validate_attention_tensors(q, k, v, require_decode=True)
+        return torch.empty_like(q)
+
+    @torch.library.custom_op("amdgpu_arch::flash_decoding_fp8_kv", mutates_args=())
+    def _flash_decoding_fp8_kv_op(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_scale: float = 1.0,
+        v_scale: float = 1.0,
+        num_splits: int = 0,
+    ) -> torch.Tensor:
+        return _launch_flash_decoding(
+            q, k, v, kv_data_type=DataType.FP8, k_scale=k_scale, v_scale=v_scale, num_splits=num_splits
+        )
+
+    @_flash_decoding_fp8_kv_op.register_fake
+    def _(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_scale: float = 1.0,
+        v_scale: float = 1.0,
+        num_splits: int = 0,
+    ) -> torch.Tensor:
+        if q.dtype not in _FD_DTYPE_MAP:
+            raise ValueError(f"Unsupported Q dtype={q.dtype} for flash_decoding_fp8_kv")
+        _validate_attention_tensors(q, k, v, require_decode=True, allow_kv_fp8=True)
         return torch.empty_like(q)
 
     def flash_attention(
@@ -407,11 +474,27 @@ if torch is not None:
         """Two-Pass Split-KV FlashDecoding custom op for [B, H, 1, D] queries."""
         return torch.ops.amdgpu_arch.flash_decoding(q, k, v, num_splits)
 
+    def flash_decoding_fp8_kv(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_scale: float = 1.0,
+        v_scale: float = 1.0,
+        num_splits: int = 0,
+    ) -> torch.Tensor:
+        """Two-Pass Split-KV FlashDecoding with FP8 E4M3FNUZ KV-Cache."""
+        return torch.ops.amdgpu_arch.flash_decoding_fp8_kv(
+            q, k, v, k_scale, v_scale, num_splits
+        )
+
     def attention(
         q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bool = False
     ) -> torch.Tensor:
-        """Unified attention entry point: auto-routes S_q==1 (FP16/BF16) to FlashDecoding."""
+        """Unified attention entry point: auto-routes S_q==1 to FlashDecoding (BF16/FP16 or FP8 KV)."""
         if q.ndim == 4 and q.shape[2] == 1 and q.dtype in _FD_DTYPE_MAP:
+            fp8_dtype = getattr(torch, "float8_e4m3fnuz", None)
+            if fp8_dtype is not None and k.dtype == fp8_dtype:
+                return flash_decoding_fp8_kv(q, k, v)
             return flash_decoding(q, k, v)
         return flash_attention(q, k, v, causal=causal)
 else:
@@ -421,6 +504,9 @@ else:
 
     def flash_decoding(*args, **kwargs):  # type: ignore[no-untyped-def]
         raise RuntimeError("PyTorch is required to call pytorch_ext.flash_decoding")
+
+    def flash_decoding_fp8_kv(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise RuntimeError("PyTorch is required to call pytorch_ext.flash_decoding_fp8_kv")
 
     def attention(*args, **kwargs):  # type: ignore[no-untyped-def]
         raise RuntimeError("PyTorch is required to call pytorch_ext.attention")

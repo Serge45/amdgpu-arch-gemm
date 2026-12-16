@@ -67,6 +67,13 @@ def test_co_cache_compile_and_reuse(tmp_path) -> None:
     assert reduce_name_2 == reduce_name
     assert os.path.getmtime(fd_co_2) == fd_mtime
 
+    fd_fp8_co, s_fp8, r_fp8 = get_or_compile_fd_co(
+        head_dim=128, dtype=DataType.BF16, kv_dtype=DataType.FP8, cache_dir=cache_dir
+    )
+    assert os.path.isfile(fd_fp8_co)
+    assert "kvfp8" in os.path.basename(fd_fp8_co)
+    assert s_fp8 == "fd_split_kv" and r_fp8 == "fd_reduce"
+
 
 def test_torch_custom_op_registration_and_fake_tensor() -> None:
     torch = pytest.importorskip("torch")
@@ -75,6 +82,7 @@ def test_torch_custom_op_registration_and_fake_tensor() -> None:
     assert hasattr(torch.ops, "amdgpu_arch")
     assert hasattr(torch.ops.amdgpu_arch, "flash_attention")
     assert hasattr(torch.ops.amdgpu_arch, "flash_decoding")
+    assert hasattr(torch.ops.amdgpu_arch, "flash_decoding_fp8_kv")
 
     from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -100,3 +108,10 @@ def test_torch_custom_op_registration_and_fake_tensor() -> None:
         outd = torch.ops.amdgpu_arch.flash_decoding(qd, kd, vd, 0)
         assert outd.shape == (2, 8, 1, 128)
         assert outd.dtype == torch.bfloat16
+
+        if hasattr(torch, "float8_e4m3fnuz"):
+            kd8 = torch.empty((2, 2, 512, 128), device="meta", dtype=torch.float8_e4m3fnuz)
+            vd8 = torch.empty((2, 2, 512, 128), device="meta", dtype=torch.float8_e4m3fnuz)
+            outd8 = torch.ops.amdgpu_arch.flash_decoding_fp8_kv(qd, kd8, vd8, 0.5, 0.5, 0)
+            assert outd8.shape == (2, 8, 1, 128)
+            assert outd8.dtype == torch.bfloat16

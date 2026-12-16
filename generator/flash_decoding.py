@@ -31,6 +31,7 @@ class FlashDecodingConfig:
     head_dim: int = 128
     num_waves: int = 4
     dtype: DataType = DataType.FP16
+    kv_dtype: DataType | None = None
     arch: str = "gfx942"
 
     def __post_init__(self) -> None:
@@ -40,6 +41,24 @@ class FlashDecodingConfig:
             raise ValueError(f"num_waves must be 1, 2, or 4, got {self.num_waves}")
         if self.dtype not in (DataType.FP16, DataType.BF16):
             raise ValueError(f"Unsupported dtype={self.dtype}, expected FP16 or BF16")
+        if self.kv_dtype is None:
+            self.kv_dtype = self.dtype
+        if self.kv_dtype not in (DataType.FP16, DataType.BF16, DataType.FP8):
+            raise ValueError(
+                f"Unsupported kv_dtype={self.kv_dtype}, expected FP16, BF16, or FP8"
+            )
+        if self.kv_dtype != DataType.FP8 and self.kv_dtype != self.dtype:
+            raise ValueError(
+                f"kv_dtype={self.kv_dtype} must match dtype={self.dtype} unless FP8"
+            )
+
+    @property
+    def kv_elem_bytes(self) -> int:
+        return 1 if self.kv_dtype == DataType.FP8 else 2
+
+    @property
+    def kv_packed_dwords(self) -> int:
+        return self.elems_per_lane // (4 if self.kv_dtype == DataType.FP8 else 2)
 
     @property
     def num_workitems(self) -> int:
@@ -78,7 +97,7 @@ def default_fd_split_arguments() -> FunctionArgumentList:
         FunctionArgument("by_value", "num_heads_kv", None, 4),
         FunctionArgument("by_value", "num_splits", None, 4),
         FunctionArgument("by_value", "scale_log2e", None, 4),
-        FunctionArgument("by_value", "pad", None, 4),
+        FunctionArgument("by_value", "v_scale", None, 4),
     ]
 
 
@@ -121,6 +140,19 @@ def _emit_unpack_16bit_to_f32(
             assert s_bf16_mask is not None
             context.v_lshlrev_b32(dst_lo, 16, src)
             context.v_and_b32(dst_hi, s_bf16_mask, src)
+
+
+def _emit_unpack_fp8_to_f32(
+    context: GpuContext,
+    packed_base: int,
+    num_packed_dwords: int,
+    f32_regs: list[Vgpr],
+) -> None:
+    """Unpack packed FP8 E4M3FNUZ dwords (4 bytes/dword) into FP32 VGPRs."""
+    for d_idx in range(num_packed_dwords):
+        src = Vgpr(packed_base + d_idx)
+        context.v_cvt_pk_f32_fp8(VgprRange(f32_regs[d_idx * 4].index, 2), src, word_sel=0)
+        context.v_cvt_pk_f32_fp8(VgprRange(f32_regs[d_idx * 4 + 2].index, 2), src, word_sel=1)
 
 
 @gpu_function
@@ -171,7 +203,7 @@ def flash_decoding_split_kv(
     def implementation(cfg: FlashDecodingConfig) -> str:
         lbl = lambda s: f".L_{name}_{s}"
         elems_per_lane = cfg.elems_per_lane  # 8 for D=128, 4 for D=64
-        num_packed_dwords = elems_per_lane // 2  # 4 for D=128, 2 for D=64
+        kv_packed_dwords = cfg.kv_packed_dwords  # FP16/BF16: 4/2; FP8: 2/1
 
         # Reserve system SGPRs: s[0:1]=kernarg, s[2]=split_id, s[3]=h_q, s[4]=b
         s_k_base = 5
@@ -185,6 +217,7 @@ def flash_decoding_split_kv(
         s_num_hkv = s_kernargs + 14
         s_num_splits = s_kernargs + 15
         s_scale_log2e = s_kernargs + 16
+        s_v_scale = s_kernargs + 17
 
         # 4-aligned SRDs for Q, K, V, partial_o, partial_m, partial_l
         s_srd_q = ((context.sgpr_counter + 3) // 4) * 4
@@ -222,13 +255,13 @@ def flash_decoding_split_kv(
         v_o_f32 = [context.vgpr_counter + i for i in range(elems_per_lane)]
         context.vgpr_counter += elems_per_lane
 
-        # Packed K and V load buffers (even-aligned for buffer_load_dwordx4/x2)
-        if context.vgpr_counter % 2 != 0:
+        # Packed K and V load buffers (even-aligned when >1 dword for buffer_load_dwordx4/x2)
+        if kv_packed_dwords > 1 and context.vgpr_counter % 2 != 0:
             context.vgpr_counter += 1
-        v_k_pack = context.vgpr_counter; context.vgpr_counter += num_packed_dwords
-        if context.vgpr_counter % 2 != 0:
+        v_k_pack = context.vgpr_counter; context.vgpr_counter += kv_packed_dwords
+        if kv_packed_dwords > 1 and context.vgpr_counter % 2 != 0:
             context.vgpr_counter += 1
-        v_v_pack = context.vgpr_counter; context.vgpr_counter += num_packed_dwords
+        v_v_pack = context.vgpr_counter; context.vgpr_counter += kv_packed_dwords
 
         # 1. Load kernargs (72 bytes)
         context.comment("Load FlashDecoding Split-KV kernargs (72 bytes)")
@@ -280,10 +313,10 @@ def flash_decoding_split_kv(
                 context.s_mov_b32(Sgpr(srd_dst + 2), s_t1)
                 context.s_mov_b32(Sgpr(srd_dst + 3), 0x20000)
 
-            # K, V head idx = b * H_kv + h_kv; head_bytes = seq_kv * head_dim * 2
+            # K, V head idx = b * H_kv + h_kv; head_bytes = seq_kv * head_dim * kv_elem_bytes
             context.s_mul_i32(s_t0, Sgpr(4), Sgpr(s_num_hkv))
             context.s_add_i32(s_t0, s_t0, Sgpr(s_h_kv))
-            context.s_mul_i32(s_t1, Sgpr(s_seq_kv), cfg.head_dim * 2)
+            context.s_mul_i32(s_t1, Sgpr(s_seq_kv), cfg.head_dim * cfg.kv_elem_bytes)
             context.s_mul_i32(s_lo, s_t0, s_t1)
             context.s_mul_hi_u32(s_hi, s_t0, s_t1)
             for srd_dst, ptr_src in ((s_srd_k, s_kernargs + 2), (s_srd_v, s_kernargs + 4)):
@@ -317,22 +350,27 @@ def flash_decoding_split_kv(
 
         # 4. Load Q once into v_q_f32[0..elems_per_lane-1] and pre-scale by scale_log2e
         context.comment("Load Q into VGPRs and pre-multiply by scale_log2e")
-        with alloc_tmp_vgpr(1) as v_qoff:
+        q_packed_dwords = elems_per_lane // 2
+        with alloc_tmp_vgpr(q_packed_dwords + 2) as v_qtmp:
+            v_qoff = Vgpr(v_qtmp.index)
+            q_pack_base = v_qtmp.index + 1
+            if q_pack_base % 2 != 0:
+                q_pack_base += 1
             log2_epl = int(math.log2(elems_per_lane))
             context.v_lshlrev_b32(v_qoff, log2_epl + 1, Vgpr(v_sg_lane))
             if cfg.head_dim == 128:
                 context.buffer_load_dwordx4(
-                    VgprRange(v_k_pack, 4), v_qoff, SgprRange(s_srd_q, 4), 0, 0
+                    VgprRange(q_pack_base, 4), v_qoff, SgprRange(s_srd_q, 4), 0, 0
                 )
             else:
                 context.buffer_load_dwordx2(
-                    VgprRange(v_k_pack, 2), v_qoff, SgprRange(s_srd_q, 4), 0, 0
+                    VgprRange(q_pack_base, 2), v_qoff, SgprRange(s_srd_q, 4), 0, 0
                 )
-        context.s_waitcnt(vmcnt=0)
-        q_regs = [Vgpr(idx) for idx in v_q_f32]
-        _emit_unpack_16bit_to_f32(
-            context, v_k_pack, num_packed_dwords, q_regs, cfg.dtype, Sgpr(s_bf16_mask)
-        )
+            context.s_waitcnt(vmcnt=0)
+            q_regs = [Vgpr(idx) for idx in v_q_f32]
+            _emit_unpack_16bit_to_f32(
+                context, q_pack_base, q_packed_dwords, q_regs, cfg.dtype, Sgpr(s_bf16_mask)
+            )
         for qr in q_regs:
             context.v_mul_f32(qr, qr, Sgpr(s_scale_log2e))
 
@@ -347,43 +385,55 @@ def flash_decoding_split_kv(
         context.s_cmp_lt_u32(Sgpr(s_k_base), Sgpr(s_k_end))
         context.s_cbranch_scc0(lbl("kv_loop_end"))
 
-        with alloc_tmp_vgpr(elems_per_lane + 4) as vtmp:
+        with alloc_tmp_vgpr(elems_per_lane + 5) as vtmp:
             v_pool = vtmp.split(1)
             v_k_idx = v_pool[0]
             v_goff = v_pool[1]
             v_dot = v_pool[2]
             v_tmp_p = v_pool[3]
-            v_kv_f32 = v_pool[4 : 4 + elems_per_lane]
+            kv_base = 4 if (vtmp.index + 4) % 2 == 0 else 5
+            v_kv_f32 = v_pool[kv_base : kv_base + elems_per_lane]
 
             context.v_add_u32(v_k_idx, Vgpr(v_sg_id), Sgpr(s_k_base))
             context.v_mul_lo_u32(v_goff, v_k_idx, Sgpr(s_head_dim))
             log2_epl = int(math.log2(elems_per_lane))
             context.v_lshlrev_b32(v_tmp_p, log2_epl, Vgpr(v_sg_lane))
             context.v_add_u32(v_goff, v_goff, v_tmp_p)
-            context.v_lshlrev_b32(v_goff, 1, v_goff)
+            if cfg.kv_elem_bytes == 2:
+                context.v_lshlrev_b32(v_goff, 1, v_goff)
             context.v_cmp_gt_u32(Sgpr(s_k_end), v_k_idx)
             context.v_cndmask_b32(v_goff, Vgpr(v_oob), v_goff)
 
-            if cfg.head_dim == 128:
+            if kv_packed_dwords == 4:
                 context.buffer_load_dwordx4(
                     VgprRange(v_k_pack, 4), v_goff, SgprRange(s_srd_k, 4), 0, 0
                 )
                 context.buffer_load_dwordx4(
                     VgprRange(v_v_pack, 4), v_goff, SgprRange(s_srd_v, 4), 0, 0
                 )
-            else:
+            elif kv_packed_dwords == 2:
                 context.buffer_load_dwordx2(
                     VgprRange(v_k_pack, 2), v_goff, SgprRange(s_srd_k, 4), 0, 0
                 )
                 context.buffer_load_dwordx2(
                     VgprRange(v_v_pack, 2), v_goff, SgprRange(s_srd_v, 4), 0, 0
                 )
+            else:
+                context.buffer_load_dword(
+                    Vgpr(v_k_pack), v_goff, SgprRange(s_srd_k, 4), 0, 0
+                )
+                context.buffer_load_dword(
+                    Vgpr(v_v_pack), v_goff, SgprRange(s_srd_v, 4), 0, 0
+                )
 
             # Wait for K while V is still in flight
             context.s_waitcnt(vmcnt=1)
-            _emit_unpack_16bit_to_f32(
-                context, v_k_pack, num_packed_dwords, v_kv_f32, cfg.dtype, Sgpr(s_bf16_mask)
-            )
+            if cfg.kv_dtype == DataType.FP8:
+                _emit_unpack_fp8_to_f32(context, v_k_pack, kv_packed_dwords, v_kv_f32)
+            else:
+                _emit_unpack_16bit_to_f32(
+                    context, v_k_pack, kv_packed_dwords, v_kv_f32, cfg.dtype, Sgpr(s_bf16_mask)
+                )
             context.v_mul_f32(v_dot, q_regs[0], v_kv_f32[0])
             for i in range(1, elems_per_lane):
                 context.v_fma_f32(v_dot, q_regs[i], v_kv_f32[i], v_dot)
@@ -414,9 +464,12 @@ def flash_decoding_split_kv(
             context.v_mov_b32(Vgpr(v_m), v_m_new)
 
             context.s_waitcnt(vmcnt=0)
-            _emit_unpack_16bit_to_f32(
-                context, v_v_pack, num_packed_dwords, v_kv_f32, cfg.dtype, Sgpr(s_bf16_mask)
-            )
+            if cfg.kv_dtype == DataType.FP8:
+                _emit_unpack_fp8_to_f32(context, v_v_pack, kv_packed_dwords, v_kv_f32)
+            else:
+                _emit_unpack_16bit_to_f32(
+                    context, v_v_pack, kv_packed_dwords, v_kv_f32, cfg.dtype, Sgpr(s_bf16_mask)
+                )
             for i in range(elems_per_lane):
                 vo = Vgpr(v_o_f32[i])
                 context.v_mul_f32(vo, vo, v_alpha)
@@ -425,6 +478,10 @@ def flash_decoding_split_kv(
         context.s_add_i32(Sgpr(s_k_base), Sgpr(s_k_base), cfg.num_subgroups)
         context.s_branch(lbl("kv_loop"))
         context.label(lbl("kv_loop_end"))
+
+        if cfg.kv_dtype == DataType.FP8:
+            for idx in v_o_f32:
+                context.v_mul_f32(Vgpr(idx), Vgpr(idx), Sgpr(s_v_scale))
 
         # 7. Cross-subgroup reduction via LDS
         context.comment("Cross-subgroup reduction via LDS -> store partial_O/m/l")

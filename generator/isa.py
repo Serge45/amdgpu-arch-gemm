@@ -1048,6 +1048,17 @@ class GpuContext:
         )
 
     @count_gprs
+    def v_cvt_pk_f32_fp8(self, dst: VgprRange, src: Vgpr, word_sel: int = 0):
+        assert dst.size == 2 and dst.index % 2 == 0, (
+            f"v_cvt_pk_f32_fp8 requires even-aligned 2-VGPR dst, got {dst}"
+        )
+        if word_sel:
+            emitter = lambda: f"v_cvt_pk_f32_fp8_sdwa {str(dst)}, {str(src)} src0_sel:WORD_1"
+        else:
+            emitter = lambda: f"v_cvt_pk_f32_fp8 {str(dst)}, {str(src)}"
+        self.instructions.append([emitter, dst, src, word_sel])
+
+    @count_gprs
     def v_cvt_f32_f16(self, dst: Vgpr, src: Vgpr):
         self.instructions.append(
             [

@@ -399,6 +399,20 @@ class GcnVirtualMachine:
             else:
                 self.v[dst.index][i] = (cur & 0xFFFF0000) | packed16
 
+    def v_cvt_pk_f32_fp8_sdwa(self, dst: VgprRange, src: Vgpr, word_sel: int = 1):
+        self.v_cvt_pk_f32_fp8(dst, src, word_sel=word_sel)
+
+    def v_cvt_pk_f32_fp8(self, dst: VgprRange, src: Vgpr, word_sel: int = 0):
+        val = self._get_v_inst_src_val(src)
+        shift = 16 if word_sel else 0
+        for i in range(self.wavefront_size):
+            b0 = (val[i] >> shift) & 0xFF
+            b1 = (val[i] >> (shift + 8)) & 0xFF
+            f0 = self._unpack_fp8_e4m3_fnuz(b0)
+            f1 = self._unpack_fp8_e4m3_fnuz(b1)
+            self.v[dst.index][i] = GcnVirtualMachine.float_to_gpr_val(f0)
+            self.v[dst.index + 1][i] = GcnVirtualMachine.float_to_gpr_val(f1)
+
     def v_cvt_f32_f16(self, dst: Vgpr, src: Vgpr):
         val0 = self._get_v_inst_src_val(src)
         for i in range(self.wavefront_size):

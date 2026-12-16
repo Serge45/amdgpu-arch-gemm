@@ -28,7 +28,15 @@ def _bf16_u16_to_fp32(arr: np.ndarray) -> np.ndarray:
     return (arr.astype(np.uint32) << 16).view(np.float32)
 
 
-def _run_fd_vm(seq_kv: int, head_dim: int, num_splits: int, dtype: DataType) -> None:
+def _run_fd_vm(
+    seq_kv: int,
+    head_dim: int,
+    num_splits: int,
+    dtype: DataType,
+    kv_dtype: DataType | None = None,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> None:
     np.random.seed(123)
     q_f32 = np.random.uniform(-0.8, 0.8, size=(head_dim,)).astype(np.float32)
     k_f32 = np.random.uniform(-0.8, 0.8, size=(seq_kv, head_dim)).astype(np.float32)
@@ -36,24 +44,50 @@ def _run_fd_vm(seq_kv: int, head_dim: int, num_splits: int, dtype: DataType) -> 
 
     if dtype == DataType.FP16:
         q_raw = q_f32.astype(np.float16)
-        k_raw = k_f32.astype(np.float16)
-        v_raw = v_f32.astype(np.float16)
-        q_ref, k_ref, v_ref = (
-            q_raw.astype(np.float32),
-            k_raw.astype(np.float32),
-            v_raw.astype(np.float32),
-        )
-        q_bytes, k_bytes, v_bytes = q_raw.tobytes(), k_raw.tobytes(), v_raw.tobytes()
+        q_ref = q_raw.astype(np.float32)
+        q_bytes = q_raw.tobytes()
     else:
         q_u16 = _fp32_to_bf16_u16(q_f32)
+        q_ref = _bf16_u16_to_fp32(q_u16)
+        q_bytes = q_u16.tobytes()
+
+    eff_kv_dtype = kv_dtype if kv_dtype is not None else dtype
+    if eff_kv_dtype == DataType.FP8:
+        k_u8 = np.array(
+            [GcnVirtualMachine._pack_fp8_e4m3_fnuz(float(x)) for x in k_f32.ravel()],
+            dtype=np.uint8,
+        )
+        v_u8 = np.array(
+            [GcnVirtualMachine._pack_fp8_e4m3_fnuz(float(x)) for x in v_f32.ravel()],
+            dtype=np.uint8,
+        )
+        k_ref = (
+            np.array(
+                [GcnVirtualMachine._unpack_fp8_e4m3_fnuz(int(x)) for x in k_u8],
+                dtype=np.float32,
+            ).reshape(k_f32.shape)
+            * k_scale
+        )
+        v_ref = (
+            np.array(
+                [GcnVirtualMachine._unpack_fp8_e4m3_fnuz(int(x)) for x in v_u8],
+                dtype=np.float32,
+            ).reshape(v_f32.shape)
+            * v_scale
+        )
+        k_bytes, v_bytes = k_u8.tobytes(), v_u8.tobytes()
+    elif eff_kv_dtype == DataType.FP16:
+        k_raw = k_f32.astype(np.float16)
+        v_raw = v_f32.astype(np.float16)
+        k_ref = k_raw.astype(np.float32)
+        v_ref = v_raw.astype(np.float32)
+        k_bytes, v_bytes = k_raw.tobytes(), v_raw.tobytes()
+    else:
         k_u16 = _fp32_to_bf16_u16(k_f32)
         v_u16 = _fp32_to_bf16_u16(v_f32)
-        q_ref, k_ref, v_ref = (
-            _bf16_u16_to_fp32(q_u16),
-            _bf16_u16_to_fp32(k_u16),
-            _bf16_u16_to_fp32(v_u16),
-        )
-        q_bytes, k_bytes, v_bytes = q_u16.tobytes(), k_u16.tobytes(), v_u16.tobytes()
+        k_ref = _bf16_u16_to_fp32(k_u16)
+        v_ref = _bf16_u16_to_fp32(v_u16)
+        k_bytes, v_bytes = k_u16.tobytes(), v_u16.tobytes()
 
     scale = 1.0 / math.sqrt(head_dim)
     scores = (k_ref @ q_ref) * scale
@@ -79,8 +113,10 @@ def _run_fd_vm(seq_kv: int, head_dim: int, num_splits: int, dtype: DataType) -> 
     vmem_bytes[k_off:v_off] = k_bytes
     vmem_bytes[v_off:po_off] = v_bytes
 
-    cfg = FlashDecodingConfig(head_dim=head_dim, num_waves=1, dtype=dtype)
-    scale_log2e = scale * math.log2(math.e)
+    cfg = FlashDecodingConfig(
+        head_dim=head_dim, num_waves=1, dtype=dtype, kv_dtype=eff_kv_dtype
+    )
+    scale_log2e = scale * math.log2(math.e) * (k_scale if eff_kv_dtype == DataType.FP8 else 1.0)
 
     # Pass 1 across each split_id
     for split_id in range(num_splits):
@@ -93,7 +129,7 @@ def _run_fd_vm(seq_kv: int, head_dim: int, num_splits: int, dtype: DataType) -> 
         vm.s[3] = 0
         vm.s[4] = 0
         kernargs = struct.pack(
-            "<QQQQQQIIIIfI",
+            "<QQQQQQIIIIff",
             q_off,
             k_off,
             v_off,
@@ -105,7 +141,7 @@ def _run_fd_vm(seq_kv: int, head_dim: int, num_splits: int, dtype: DataType) -> 
             1,
             num_splits,
             scale_log2e,
-            0,
+            v_scale if eff_kv_dtype == DataType.FP8 else 1.0,
         )
         vm.smem.mem[0 : len(kernargs)] = kernargs
         vm.vmem.mem = vmem_bytes
@@ -176,5 +212,39 @@ def test_flash_decoding_vm(
 def test_flash_decoding_compile_co(tmp_path, dtype: DataType) -> None:
     cfg = FlashDecodingConfig(head_dim=128, num_waves=4, dtype=dtype)
     co_path = compile_flash_decoding_bundle(str(tmp_path), cfg, prefix=f"fd_{dtype.name}")
+    with open(co_path, "rb") as f:
+        assert f.read(4) == b"\x7fELF"
+
+
+@pytest.mark.parametrize(
+    "seq_kv,head_dim,num_splits,dtype",
+    [
+        (32, 64, 2, DataType.FP16),
+        (73, 128, 2, DataType.BF16),
+    ],
+)
+def test_flash_decoding_fp8_kv_vm(
+    seq_kv: int, head_dim: int, num_splits: int, dtype: DataType
+) -> None:
+    _run_fd_vm(
+        seq_kv,
+        head_dim,
+        num_splits,
+        dtype,
+        kv_dtype=DataType.FP8,
+        k_scale=0.25,
+        v_scale=0.5,
+    )
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("dtype", [DataType.FP16, DataType.BF16])
+def test_flash_decoding_fp8_kv_compile_co(tmp_path, head_dim: int, dtype: DataType) -> None:
+    cfg = FlashDecodingConfig(
+        head_dim=head_dim, num_waves=4, dtype=dtype, kv_dtype=DataType.FP8
+    )
+    co_path = compile_flash_decoding_bundle(
+        str(tmp_path), cfg, prefix=f"fd_{dtype.name}_kvfp8_d{head_dim}"
+    )
     with open(co_path, "rb") as f:
         assert f.read(4) == b"\x7fELF"
