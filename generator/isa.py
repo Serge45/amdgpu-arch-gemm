@@ -1035,6 +1035,19 @@ class GpuContext:
         )
 
     @count_gprs
+    def v_cvt_pk_fp8_f32(self, dst: Vgpr, src0: Vgpr, src1: Vgpr, word_sel: int = 0):
+        op_sel = " op_sel:[0,0,1]" if word_sel else ""
+        self.instructions.append(
+            [
+                lambda: f"v_cvt_pk_fp8_f32 {str(dst)}, {str(src0)}, {str(src1)}{op_sel}",
+                dst,
+                src0,
+                src1,
+                word_sel,
+            ]
+        )
+
+    @count_gprs
     def v_cvt_f32_f16(self, dst: Vgpr, src: Vgpr):
         self.instructions.append(
             [

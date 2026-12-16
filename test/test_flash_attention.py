@@ -51,7 +51,7 @@ def _run_fa2_vm(
         k_ref = k_raw.astype(np.float32)
         v_ref = v_raw.astype(np.float32)
         q_bytes, k_bytes, v_bytes = q_raw.tobytes(), k_raw.tobytes(), v_raw.tobytes()
-    else:
+    elif dtype == DataType.BF16:
         q_u16 = _fp32_to_bf16_u16(q_f32)
         k_u16 = _fp32_to_bf16_u16(k_f32)
         v_u16 = _fp32_to_bf16_u16(v_f32)
@@ -59,6 +59,14 @@ def _run_fa2_vm(
         k_ref = _bf16_u16_to_fp32(k_u16)
         v_ref = _bf16_u16_to_fp32(v_u16)
         q_bytes, k_bytes, v_bytes = q_u16.tobytes(), k_u16.tobytes(), v_u16.tobytes()
+    else:
+        q_u8 = np.array([GcnVirtualMachine._pack_fp8_e4m3_fnuz(float(x)) for x in q_f32.ravel()], dtype=np.uint8)
+        k_u8 = np.array([GcnVirtualMachine._pack_fp8_e4m3_fnuz(float(x)) for x in k_f32.ravel()], dtype=np.uint8)
+        v_u8 = np.array([GcnVirtualMachine._pack_fp8_e4m3_fnuz(float(x)) for x in v_f32.ravel()], dtype=np.uint8)
+        q_ref = np.array([GcnVirtualMachine._unpack_fp8_e4m3_fnuz(int(x)) for x in q_u8], dtype=np.float32).reshape(q_f32.shape)
+        k_ref = np.array([GcnVirtualMachine._unpack_fp8_e4m3_fnuz(int(x)) for x in k_u8], dtype=np.float32).reshape(k_f32.shape)
+        v_ref = np.array([GcnVirtualMachine._unpack_fp8_e4m3_fnuz(int(x)) for x in v_u8], dtype=np.float32).reshape(v_f32.shape)
+        q_bytes, k_bytes, v_bytes = q_u8.tobytes(), k_u8.tobytes(), v_u8.tobytes()
 
     scale = 1.0 / math.sqrt(head_dim)
     scores = (q_ref @ k_ref.T) * scale
@@ -108,7 +116,7 @@ def _run_fa2_vm(
     vm.run(context)
 
     raw_o = vm.vmem.mem[o_off : o_off + o_size]
-    if dtype == DataType.FP16:
+    if dtype in (DataType.FP16, DataType.FP8):
         out_o = np.frombuffer(raw_o, dtype=np.float16).reshape((seq_q, head_dim)).astype(np.float32)
     else:
         out_u16 = np.frombuffer(raw_o, dtype=np.uint16).reshape((seq_q, head_dim))
@@ -133,9 +141,25 @@ def test_flash_attention_vm(seq_q, seq_kv, head_dim, dtype, causal, atol):
     _run_fa2_vm(seq_q, seq_kv, head_dim, dtype, causal, block_c=16, atol=atol)
 
 
-@pytest.mark.parametrize("dtype", [DataType.FP16, DataType.BF16])
+@pytest.mark.parametrize(
+    "seq_q,seq_kv,head_dim,causal",
+    [
+        (16, 32, 64, False),
+        (16, 32, 64, True),
+        (13, 37, 128, True),
+    ],
+)
+def test_flash_attention_fp8_vm(seq_q, seq_kv, head_dim, causal):
+    _run_fa2_vm(seq_q, seq_kv, head_dim, DataType.FP8, causal, block_c=32, atol=5e-2)
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP16, DataType.BF16, DataType.FP8])
 def test_flash_attention_compile_mi300x(dtype):
+    from generator.flash_attention import generate_fa2_assembly
     cfg = FlashAttentionConfig(head_dim=128, block_r=64, block_c=64, dtype=dtype, arch="gfx942")
+    _, meta = generate_fa2_assembly(f"fa2_fwd_d128_{dtype.name.lower()}", cfg)
+    accum_off = max((meta.vgpr_count + 3) // 4 * 4, 4)
+    assert accum_off + meta.agpr_count <= 128
     with tempfile.TemporaryDirectory() as tmpdir:
         ret = compile_fa2_kernel(f"fa2_fwd_d128_{dtype.name.lower()}", cfg, tmpdir)
         assert ret == 0

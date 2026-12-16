@@ -196,6 +196,15 @@ Zero-transpose, register-resident FlashAttention-2 Forward kernel ([`generator/f
 | GQA (Llama-3-70B) | **BF16** | `2, 64:8, 4096` | Yes | 2.022 / **271.9** | 2.030 / 270.8 | **100.4%** |
 | GQA (Qwen2.5-7B) | **BF16** | `4, 28:4, 4096` | Yes | 1.794 / **268.3** | 1.775 / 271.0 | **99.0%** |
 | GQA (LongCtx-16K) | **BF16** | `1, 32:8, 16384` | Yes | 8.327 / **264.1** | 7.633 / 288.1 | **91.7%** |
+| MHA (Llama-2-7B) | **FP8** | `4, 32:32, 2048` | No | **0.599** / **458.6** | 0.889 / 309.3 *(FP16)* | **148.3%** |
+| MHA (Llama-2-7B) | **FP8** | `4, 32:32, 4096` | No | **2.161** / **508.8** | 3.321 / 331.1 *(FP16)* | **153.7%** |
+| MHA (Llama-2-7B) | **FP8** | `4, 32:32, 8192` | No | **8.467** / **519.4** | 13.746 / 319.9 *(FP16)* | **162.4%** |
+| MHA (Llama-2-7B) | **FP8** | `4, 32:32, 8192` | Yes | **4.919** / **447.1** | 7.936 / 277.1 *(FP16)* | **161.4%** |
+| GQA (Llama-3-8B) | **FP8** | `4, 32:8, 2048` | Yes | **0.413** / **332.9** | 0.626 / 219.6 *(FP16)* | **151.6%** |
+| GQA (Llama-3-8B) | **FP8** | `4, 32:8, 4096` | Yes | **1.297** / **424.0** | 3.977 / 138.3 *(FP16)* | **306.6%** |
+| GQA (Llama-3-70B) | **FP8** | `2, 64:8, 4096` | Yes | **1.287** / **427.4** | 3.523 / 156.1 *(FP16)* | **273.8%** |
+| GQA (Qwen2.5-7B) | **FP8** | `4, 28:4, 4096` | Yes | **1.129** / **426.2** | 3.291 / 146.2 *(FP16)* | **291.5%** |
+| GQA (LongCtx-16K) | **FP8** | `1, 32:8, 16384` | Yes | **4.742** / **463.8** | 7.955 / 276.5 *(FP16)* | **167.8%** |
 
 ---
 
@@ -336,7 +345,7 @@ amdgpu-arch-gemm/
 - **Hardware Compilation & Execution**: ROCm (`/opt/rocm/llvm/bin/clang++`, `hipcc`) and CMake 3.16+.
 
 ### 2. Running the Test Suite (No GPU Required)
-Run all **234 unit tests** covering instruction-level VM emulation, INT8/FP8/BF8/BF16/HGEMM/TF32/SGEMM/FlashAttention-2/FlashDecoding codegen, fused epilogues, FP16/BF16 outputs, schedulers, WGM/XCC, and `KernelSelector`:
+Run all **239 unit tests** covering instruction-level VM emulation, INT8/FP8/BF8/BF16/HGEMM/TF32/SGEMM/FlashAttention-2 (FP16/BF16/FP8)/FlashDecoding codegen, fused epilogues, FP16/BF16 outputs, schedulers, WGM/XCC, and `KernelSelector`:
 ```bash
 PYTHONPATH=. pytest
 ```

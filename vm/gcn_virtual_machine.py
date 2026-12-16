@@ -1,3 +1,4 @@
+import math
 import struct
 from typing import List, Callable
 import numpy as np
@@ -382,6 +383,21 @@ class GcnVirtualMachine:
             h0 = int(np.float16(f0).view(np.uint16))
             h1 = int(np.float16(f1).view(np.uint16))
             self.v[dst.index][i] = (h0 & 0xFFFF) | ((h1 & 0xFFFF) << 16)
+
+    def v_cvt_pk_fp8_f32(self, dst: Vgpr, src0: Vgpr, src1: Vgpr, word_sel: int = 0):
+        val0 = self._get_v_inst_src_val(src0)
+        val1 = self._get_v_inst_src_val(src1)
+        for i in range(self.wavefront_size):
+            f0 = GcnVirtualMachine.gpr_val_to_float(val0[i])
+            f1 = GcnVirtualMachine.gpr_val_to_float(val1[i])
+            b0 = self._pack_fp8_e4m3_fnuz(f0)
+            b1 = self._pack_fp8_e4m3_fnuz(f1)
+            packed16 = ((b1 & 0xFF) << 8) | (b0 & 0xFF)
+            cur = self.v[dst.index][i] & 0xFFFFFFFF
+            if word_sel:
+                self.v[dst.index][i] = (cur & 0x0000FFFF) | (packed16 << 16)
+            else:
+                self.v[dst.index][i] = (cur & 0xFFFF0000) | packed16
 
     def v_cvt_f32_f16(self, dst: Vgpr, src: Vgpr):
         val0 = self._get_v_inst_src_val(src)
@@ -934,6 +950,34 @@ class GcnVirtualMachine:
     @staticmethod
     def _unpack_bf16(u16: int) -> float:
         return struct.unpack("<f", struct.pack("<I", (u16 & 0xFFFF) << 16))[0]
+
+    @staticmethod
+    def _pack_fp8_e4m3_fnuz(f: float) -> int:
+        if math.isnan(f):
+            return 0x80
+        if f == 0.0:
+            return 0x00
+        sign = 0x80 if f < 0.0 else 0x00
+        af = abs(f)
+        if af >= 240.0:
+            return sign | 0x7F
+        m_norm, exp_unbiased = math.frexp(af)
+        be = (exp_unbiased - 1) + 8
+        if be >= 1:
+            frac = 2.0 * m_norm - 1.0
+            mant = int(round(frac * 8.0))
+            if mant >= 8:
+                mant = 0
+                be += 1
+            if be > 15:
+                return sign | 0x7F
+            return sign | (be << 3) | mant
+        mant = int(round(af * 1024.0))
+        if mant >= 8:
+            return sign | (1 << 3)
+        if mant == 0:
+            return 0x00
+        return sign | mant
 
     @staticmethod
     def _unpack_fp8_e4m3_fnuz(u8: int) -> float:

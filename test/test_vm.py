@@ -1212,3 +1212,27 @@ def test_fa2_isa_ops():
         assert vm.v[7][lane] == 0x2000 + lane
 
 
+def test_v_cvt_pk_fp8_f32():
+    from generator.isa import Vgpr
+    context = GpuContext()
+    vm = GcnVirtualMachine(104, 256, 64)
+
+    vals = [0.0, 1.5, -2.25, 128.0]
+    for lane in range(64):
+        vm.v[0][lane] = GcnVirtualMachine.float_to_gpr_val(vals[0])
+        vm.v[1][lane] = GcnVirtualMachine.float_to_gpr_val(vals[1])
+        vm.v[2][lane] = GcnVirtualMachine.float_to_gpr_val(vals[2])
+        vm.v[3][lane] = GcnVirtualMachine.float_to_gpr_val(vals[3])
+
+    context.v_cvt_pk_fp8_f32(Vgpr(4), Vgpr(0), Vgpr(1), word_sel=0)
+    context.v_cvt_pk_fp8_f32(Vgpr(4), Vgpr(2), Vgpr(3), word_sel=1)
+    vm.run(context)
+
+    for lane in range(64):
+        packed = vm.v[4][lane]
+        for idx, expected in enumerate(vals):
+            u8 = (packed >> (idx * 8)) & 0xFF
+            got = GcnVirtualMachine._unpack_fp8_e4m3_fnuz(u8)
+            assert abs(got - expected) < 1e-3
+
+

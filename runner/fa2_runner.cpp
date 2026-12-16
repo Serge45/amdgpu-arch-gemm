@@ -44,6 +44,47 @@ struct Bf16 {
     }
 };
 
+struct Fp8E4M3Fnuz {
+    uint8_t bits;
+    __host__ __device__ Fp8E4M3Fnuz() : bits(0) {}
+    __host__ __device__ explicit Fp8E4M3Fnuz(uint8_t b) : bits(b) {}
+    static inline Fp8E4M3Fnuz fromFloat(float f) {
+        if (std::isnan(f)) return Fp8E4M3Fnuz(0x80);
+        if (f == 0.0f) return Fp8E4M3Fnuz(0x00);
+        uint8_t sign = (f < 0.0f) ? 0x80 : 0x00;
+        float af = std::fabs(f);
+        if (af >= 240.0f) return Fp8E4M3Fnuz(static_cast<uint8_t>(sign | 0x7F));
+        int exp_unbiased = 0;
+        float m_norm = std::frexp(af, &exp_unbiased);
+        int be = (exp_unbiased - 1) + 8;
+        if (be >= 1) {
+            float frac = 2.0f * m_norm - 1.0f;
+            int mant = static_cast<int>(std::nearbyint(frac * 8.0f));
+            if (mant >= 8) {
+                mant = 0;
+                be += 1;
+            }
+            if (be > 15) return Fp8E4M3Fnuz(static_cast<uint8_t>(sign | 0x7F));
+            return Fp8E4M3Fnuz(static_cast<uint8_t>(sign | (be << 3) | mant));
+        }
+        int mant = static_cast<int>(std::nearbyint(af * 1024.0f));
+        if (mant >= 8) return Fp8E4M3Fnuz(static_cast<uint8_t>(sign | (1 << 3)));
+        if (mant == 0) return Fp8E4M3Fnuz(0x00);
+        return Fp8E4M3Fnuz(static_cast<uint8_t>(sign | mant));
+    }
+    __host__ __device__ operator float() const {
+        if (bits == 0x80) return std::numeric_limits<float>::quiet_NaN();
+        if (bits == 0x00) return 0.0f;
+        float sign = (bits & 0x80) ? -1.0f : 1.0f;
+        int exp = (bits >> 3) & 0xF;
+        int mant = bits & 0x7;
+        if (exp == 0) {
+            return sign * static_cast<float>(mant) * (1.0f / 1024.0f);
+        }
+        return sign * std::ldexp(1.0f + static_cast<float>(mant) / 8.0f, exp - 8);
+    }
+};
+
 struct alignas(8) Fa2KernArgs {
     void* q;
     void* k;
@@ -100,8 +141,8 @@ int main(int argc, char** argv) {
     const int iters = (argc > 13) ? std::stoi(argv[13]) : 20;
     const int validate = (argc > 14) ? std::stoi(argv[14]) : 1;
 
-    if (dtype_str != "fp16" && dtype_str != "bf16") {
-        std::cerr << "Unsupported dtype: " << dtype_str << " (expected fp16 or bf16)\n";
+    if (dtype_str != "fp16" && dtype_str != "bf16" && dtype_str != "fp8") {
+        std::cerr << "Unsupported dtype: " << dtype_str << " (expected fp16, bf16, or fp8)\n";
         return EXIT_FAILURE;
     }
     if (H_q % H_kv != 0) {
@@ -114,30 +155,44 @@ int main(int argc, char** argv) {
     }
 
     const bool is_bf16 = (dtype_str == "bf16");
+    const bool is_fp8 = (dtype_str == "fp8");
+    const size_t in_elem_bytes = is_fp8 ? sizeof(uint8_t) : sizeof(uint16_t);
     const size_t q_elems = static_cast<size_t>(B) * H_q * S_q * D;
     const size_t kv_elems = static_cast<size_t>(B) * H_kv * S_kv * D;
     const size_t o_elems = q_elems;
 
-    std::vector<uint16_t> h_q(q_elems);
-    std::vector<uint16_t> h_k(kv_elems);
-    std::vector<uint16_t> h_v(kv_elems);
+    std::vector<uint8_t> h_q_raw(q_elems * in_elem_bytes);
+    std::vector<uint8_t> h_k_raw(kv_elems * in_elem_bytes);
+    std::vector<uint8_t> h_v_raw(kv_elems * in_elem_bytes);
     std::vector<uint16_t> h_o(o_elems, 0);
 
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
-    for (size_t i = 0; i < q_elems; ++i) h_q[i] = floatToElem(dist(rng), is_bf16);
-    for (size_t i = 0; i < kv_elems; ++i) h_k[i] = floatToElem(dist(rng), is_bf16);
-    for (size_t i = 0; i < kv_elems; ++i) h_v[i] = floatToElem(dist(rng), is_bf16);
+    auto fill_buf = [&](std::vector<uint8_t>& buf, size_t count) {
+        if (is_fp8) {
+            for (size_t i = 0; i < count; ++i) {
+                buf[i] = Fp8E4M3Fnuz::fromFloat(dist(rng)).bits;
+            }
+        } else {
+            uint16_t* ptr = reinterpret_cast<uint16_t*>(buf.data());
+            for (size_t i = 0; i < count; ++i) {
+                ptr[i] = floatToElem(dist(rng), is_bf16);
+            }
+        }
+    };
+    fill_buf(h_q_raw, q_elems);
+    fill_buf(h_k_raw, kv_elems);
+    fill_buf(h_v_raw, kv_elems);
 
     void *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_o = nullptr;
-    HIP_CHECK(hipMalloc(&d_q, q_elems * sizeof(uint16_t)));
-    HIP_CHECK(hipMalloc(&d_k, kv_elems * sizeof(uint16_t)));
-    HIP_CHECK(hipMalloc(&d_v, kv_elems * sizeof(uint16_t)));
+    HIP_CHECK(hipMalloc(&d_q, q_elems * in_elem_bytes));
+    HIP_CHECK(hipMalloc(&d_k, kv_elems * in_elem_bytes));
+    HIP_CHECK(hipMalloc(&d_v, kv_elems * in_elem_bytes));
     HIP_CHECK(hipMalloc(&d_o, o_elems * sizeof(uint16_t)));
 
-    HIP_CHECK(hipMemcpy(d_q, h_q.data(), q_elems * sizeof(uint16_t), hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(d_k, h_k.data(), kv_elems * sizeof(uint16_t), hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(d_v, h_v.data(), kv_elems * sizeof(uint16_t), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_q, h_q_raw.data(), q_elems * in_elem_bytes, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_k, h_k_raw.data(), kv_elems * in_elem_bytes, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_v, h_v_raw.data(), kv_elems * in_elem_bytes, hipMemcpyHostToDevice));
     HIP_CHECK(hipMemset(d_o, 0, o_elems * sizeof(uint16_t)));
 
     hipModule_t module = nullptr;
@@ -182,8 +237,16 @@ int main(int argc, char** argv) {
         HIP_CHECK(hipMemcpy(h_o.data(), d_o, o_elems * sizeof(uint16_t), hipMemcpyDeviceToHost));
 
         const uint32_t gqa_ratio = H_q / H_kv;
-        const float atol = is_bf16 ? 2e-2f : 5e-3f;
-        const float rtol = is_bf16 ? 2e-2f : 5e-3f;
+        const float atol = is_fp8 ? 5e-2f : (is_bf16 ? 2e-2f : 5e-3f);
+        const float rtol = is_fp8 ? 5e-2f : (is_bf16 ? 2e-2f : 5e-3f);
+
+        auto read_in = [&](const std::vector<uint8_t>& buf, size_t idx) -> float {
+            if (is_fp8) {
+                return static_cast<float>(Fp8E4M3Fnuz(buf[idx]));
+            }
+            const uint16_t* ptr = reinterpret_cast<const uint16_t*>(buf.data());
+            return elemToFloat(ptr[idx], is_bf16);
+        };
 
         std::vector<float> ref_o(o_elems, 0.0f);
 
@@ -205,8 +268,8 @@ int main(int argc, char** argv) {
                         const size_t k_base = kv_head_base + static_cast<size_t>(k_idx) * D;
                         float dot = 0.0f;
                         for (uint32_t d = 0; d < D; ++d) {
-                            dot += elemToFloat(h_q[q_base + d], is_bf16) *
-                                   elemToFloat(h_k[k_base + d], is_bf16);
+                            dot += read_in(h_q_raw, q_base + d) *
+                                   read_in(h_k_raw, k_base + d);
                         }
                         const float s = dot * scale;
                         scores[k_idx] = s;
@@ -226,7 +289,7 @@ int main(int argc, char** argv) {
                         for (uint32_t k_idx = 0; k_idx < max_k; ++k_idx) {
                             const size_t v_idx = kv_head_base + static_cast<size_t>(k_idx) * D + d;
                             acc += static_cast<double>(scores[k_idx] * inv_sum) *
-                                   static_cast<double>(elemToFloat(h_v[v_idx], is_bf16));
+                                   static_cast<double>(read_in(h_v_raw, v_idx));
                         }
                         ref_o[q_base + d] = static_cast<float>(acc);
                     }

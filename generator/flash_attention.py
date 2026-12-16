@@ -42,8 +42,10 @@ class FlashAttentionConfig:
             raise ValueError(f"block_r must be a positive multiple of 16, got {self.block_r}")
         if self.block_c % 16 != 0 or self.block_c <= 0:
             raise ValueError(f"block_c must be a positive multiple of 16, got {self.block_c}")
-        if self.dtype not in (DataType.FP16, DataType.BF16):
-            raise ValueError(f"Unsupported dtype={self.dtype}, expected FP16 or BF16")
+        if self.dtype not in (DataType.FP16, DataType.BF16, DataType.FP8):
+            raise ValueError(f"Unsupported dtype={self.dtype}, expected FP16, BF16, or FP8")
+        if self.dtype == DataType.FP8 and self.block_c % 32 != 0:
+            raise ValueError(f"FP8 requires block_c to be a multiple of 32, got {self.block_c}")
 
     @property
     def num_waves(self) -> int:
@@ -55,11 +57,16 @@ class FlashAttentionConfig:
 
     @property
     def lds_stride_bytes(self) -> int:
+        if self.dtype == DataType.FP8:
+            # +8 bytes (8-byte aligned) shifts every row by 1 bank -> 0 bank conflicts for ds_read_b64
+            return self.head_dim + 8
         # +4 elements (8 bytes) shifts every 4 rows by 32 bytes (8 LDS banks) -> 0 bank conflicts
         return (self.head_dim + 4) * 2
 
     @property
     def vt_lds_stride_bytes(self) -> int:
+        if self.dtype == DataType.FP8:
+            return self.block_c + 8
         # +4 elements (8 bytes) for transposed V_T[D, B_c] -> 0 bank conflicts
         return (self.block_c + 4) * 2
 
@@ -802,13 +809,660 @@ def flash_attention_fwd(
         context.s_endpgm()
         return context.materialize()
 
+    def implementation_fp8(cfg: FlashAttentionConfig):
+        lbl = lambda s: f".L_{name}_{s}"
+        num_d_blks_q = cfg.head_dim // 32
+        num_c_blks = cfg.block_c // 16
+        num_c_pairs = cfg.block_c // 32
+        num_d_blks_o = cfg.head_dim // 16
+        mfma_fn = context.v_mfma_f32_16x16x32_fp8_fp8
+
+        # Reserve system SGPRs: s[0:1]=kernarg, s[2]=wg_id_x, s[3]=wg_id_y, s[4]=wg_id_z
+        s_kv_start = 5
+        s_q_block_end = 6
+        s_h_kv = 7
+        s_q_block_start = 8
+        s_kv_limit = 9
+        s_kv_next = 10
+        s_kernargs = 12  # 4-aligned for s_load_dwordx4 / s_load_dwordx2
+        context.sgpr_counter = s_kernargs + 14  # 56 bytes = 14 dwords
+
+        s_seq_q = s_kernargs + 8
+        s_seq_kv = s_kernargs + 9
+        s_num_hq = s_kernargs + 10
+        s_num_hkv = s_kernargs + 11
+        s_scale_log2e = s_kernargs + 12
+        s_causal = s_kernargs + 13
+
+        s_srd_q = ((context.sgpr_counter + 3) // 4) * 4
+        context.sgpr_counter = s_srd_q + 4
+        s_srd_k = context.sgpr_counter; context.sgpr_counter += 4
+        s_srd_v = context.sgpr_counter; context.sgpr_counter += 4
+        s_srd_o = context.sgpr_counter; context.sgpr_counter += 4
+        s_neg_inf = context.sgpr_counter; context.sgpr_counter += 1
+        s_lds_stride = context.sgpr_counter; context.sgpr_counter += 1
+        s_head_dim = context.sgpr_counter; context.sgpr_counter += 1
+        s_seven = context.sgpr_counter; context.sgpr_counter += 1
+        context.max_sgpr = max(context.max_sgpr, context.sgpr_counter)
+
+        # VGPR allocations (v[0] = t_id)
+        context.vgpr_counter = 1
+        v_tid = 0
+        v_wid = context.vgpr_counter; context.vgpr_counter += 1
+        v_lane = context.vgpr_counter; context.vgpr_counter += 1
+        v_q_local = context.vgpr_counter; context.vgpr_counter += 1
+        v_k_grp = context.vgpr_counter; context.vgpr_counter += 1
+        v_q_global = context.vgpr_counter; context.vgpr_counter += 1
+        v_perm16 = context.vgpr_counter; context.vgpr_counter += 1
+        v_perm32 = context.vgpr_counter; context.vgpr_counter += 1
+        v_m = context.vgpr_counter; context.vgpr_counter += 1
+        v_l = context.vgpr_counter; context.vgpr_counter += 1
+        v_lds_k_read = context.vgpr_counter; context.vgpr_counter += 1
+        v_lds_v_base = context.vgpr_counter; context.vgpr_counter += 1
+
+        # Compact cooperative KV indexing (4 VGPRs -> v[0..15], naturally even-aligned)
+        v_kv_row0 = context.vgpr_counter; context.vgpr_counter += 1
+        v_kv_col_elem = context.vgpr_counter; context.vgpr_counter += 1
+        v_kv_lds_off = context.vgpr_counter; context.vgpr_counter += 1
+        v_vt_lds_off = context.vgpr_counter; context.vgpr_counter += 1
+
+        # Q resident in VGPRs: num_d_blks_q * 2 VGPRs (even-aligned)
+        if context.vgpr_counter % 2 != 0:
+            context.vgpr_counter += 1
+        v_q_reg = []
+        for _ in range(num_d_blks_q):
+            base = context.vgpr_counter
+            context.vgpr_counter += 2
+            v_q_reg.append(base)
+
+        # Packed P^T in VGPRs: num_c_pairs * 2 VGPRs
+        v_p_pack = []
+        for _ in range(num_c_pairs):
+            base = context.vgpr_counter
+            context.vgpr_counter += 2
+            v_p_pack.append(base)
+
+        # Cooperative K/V load buffer: chunks_per_thread * 2 VGPRs (even-aligned)
+        total_kv_chunks = (cfg.block_c * cfg.head_dim) // 8
+        chunks_per_thread = (total_kv_chunks + cfg.num_workitems - 1) // cfg.num_workitems
+        v_kv_buf = []
+        for _ in range(chunks_per_thread):
+            v_kv_buf.append(context.vgpr_counter)
+            context.vgpr_counter += 2
+
+        # Scratch for softmax S^T values: num_c_blks * 4 VGPRs
+        v_s_vals = []
+        for _ in range(num_c_blks):
+            base = context.vgpr_counter
+            context.vgpr_counter += 4
+            v_s_vals.append(base)
+
+        # AGPRs: O_acc (num_d_blks_o * 4) + S_acc (num_c_blks * 4)
+        a_o_acc = []
+        for _ in range(num_d_blks_o):
+            base = context.agpr_counter
+            context.agpr_counter += 4
+            a_o_acc.append(base)
+        a_s_acc = []
+        for _ in range(num_c_blks):
+            base = context.agpr_counter
+            context.agpr_counter += 4
+            a_s_acc.append(base)
+        context.max_agpr = max(context.max_agpr, context.agpr_counter)
+
+        # 1. Load kernargs
+        context.comment("Load FA2 FP8 kernargs (56 bytes)")
+        context.s_mov_b32(Sgpr(s_neg_inf), _float_bits(-1e30))
+        context.s_mov_b32(Sgpr(s_lds_stride), cfg.lds_stride_bytes)
+        context.s_mov_b32(Sgpr(s_head_dim), cfg.head_dim)
+        context.s_mov_b32(Sgpr(s_seven), _float_bits(7.0))
+        context.s_load_dwordx4(SgprRange(s_kernargs, 4), SgprRange(0, 2), 0)
+        context.s_load_dwordx4(SgprRange(s_kernargs + 4, 4), SgprRange(0, 2), 16)
+        context.s_load_dwordx4(SgprRange(s_kernargs + 8, 4), SgprRange(0, 2), 32)
+        context.s_load_dwordx2(SgprRange(s_kernargs + 12, 2), SgprRange(0, 2), 48)
+        context.s_waitcnt(lgkmcnt=0)
+
+        # 2. Setup SRDs: Q/K/V = FP8 (1 byte), O = FP16 (2 bytes)
+        context.comment("Setup SRDs for Q/K/V (FP8) and O (FP16)")
+        with alloc_tmp_sgpr(4) as stmp_q:
+            s_gqa_ratio, s_rem, s_lo, s_hi = stmp_q.split(1)
+            context.s_div_u32(s_gqa_ratio, s_rem, Sgpr(s_num_hq), Sgpr(s_num_hkv), label_prefix=lbl("gqa_ratio_"))
+            context.s_div_u32(Sgpr(s_h_kv), s_rem, Sgpr(3), s_gqa_ratio, label_prefix=lbl("gqa_hkv_"))
+
+            s_head_idx = s_gqa_ratio
+            s_head_bytes = s_rem
+            context.s_mul_i32(s_head_idx, Sgpr(4), Sgpr(s_num_hq))
+            context.s_add_i32(s_head_idx, s_head_idx, Sgpr(3))
+
+            # Q (FP8: seq_q * head_dim * 1)
+            context.s_mul_i32(s_head_bytes, Sgpr(s_seq_q), cfg.head_dim)
+            context.s_mul_i32(s_lo, s_head_idx, s_head_bytes)
+            context.s_mul_hi_u32(s_hi, s_head_idx, s_head_bytes)
+            context.s_add_u32(Sgpr(s_srd_q), Sgpr(s_kernargs), s_lo)
+            context.s_addc_u32(Sgpr(s_srd_q + 1), Sgpr(s_kernargs + 1), s_hi)
+            context.s_mov_b32(Sgpr(s_srd_q + 2), s_head_bytes)
+            context.s_mov_b32(Sgpr(s_srd_q + 3), 0x20000)
+
+            # O (FP16: seq_q * head_dim * 2)
+            context.s_mul_i32(s_head_bytes, Sgpr(s_seq_q), cfg.head_dim * 2)
+            context.s_mul_i32(s_lo, s_head_idx, s_head_bytes)
+            context.s_mul_hi_u32(s_hi, s_head_idx, s_head_bytes)
+            context.s_add_u32(Sgpr(s_srd_o), Sgpr(s_kernargs + 6), s_lo)
+            context.s_addc_u32(Sgpr(s_srd_o + 1), Sgpr(s_kernargs + 7), s_hi)
+            context.s_mov_b32(Sgpr(s_srd_o + 2), s_head_bytes)
+            context.s_mov_b32(Sgpr(s_srd_o + 3), 0x20000)
+
+            # K/V (FP8: seq_kv * head_dim * 1)
+            context.s_mul_i32(s_head_idx, Sgpr(4), Sgpr(s_num_hkv))
+            context.s_add_i32(s_head_idx, s_head_idx, Sgpr(s_h_kv))
+            context.s_mul_i32(s_head_bytes, Sgpr(s_seq_kv), cfg.head_dim)
+            context.s_mul_i32(s_lo, s_head_idx, s_head_bytes)
+            context.s_mul_hi_u32(s_hi, s_head_idx, s_head_bytes)
+            for srd_dst, ptr_src in ((s_srd_k, s_kernargs + 2), (s_srd_v, s_kernargs + 4)):
+                context.s_add_u32(Sgpr(srd_dst), Sgpr(ptr_src), s_lo)
+                context.s_addc_u32(Sgpr(srd_dst + 1), Sgpr(ptr_src + 1), s_hi)
+                context.s_mov_b32(Sgpr(srd_dst + 2), s_head_bytes)
+                context.s_mov_b32(Sgpr(srd_dst + 3), 0x20000)
+
+        # 3. Wave & lane coordinates
+        context.v_lshrrev_b32(Vgpr(v_wid), 6, Vgpr(v_tid))
+        context.v_and_b32(Vgpr(v_lane), 63, Vgpr(v_tid))
+        context.v_and_b32(Vgpr(v_q_local), 15, Vgpr(v_lane))
+        context.v_lshrrev_b32(Vgpr(v_k_grp), 4, Vgpr(v_lane))
+        context.v_lshlrev_b32(Vgpr(v_k_grp), 2, Vgpr(v_k_grp))  # 0, 4, 8, 12 (for Softmax & O epilogue)
+
+        # Reverse wg_id_x when causal != 0
+        with alloc_tmp_sgpr(2) as stmp_qblk:
+            s_q_blk_id, s_num_q_blks = stmp_qblk.split(1)
+            context.s_mov_b32(s_q_blk_id, Sgpr(2))
+            context.s_cmp_eq_u32(Sgpr(s_causal), 0)
+            context.s_cbranch_scc1(lbl("q_blk_linear"))
+            log2_br = int(math.log2(cfg.block_r))
+            context.s_add_i32(s_num_q_blks, Sgpr(s_seq_q), cfg.block_r - 1)
+            context.s_lshr_b32(s_num_q_blks, s_num_q_blks, log2_br)
+            context.s_sub_i32(s_num_q_blks, s_num_q_blks, 1)
+            context.s_sub_i32(s_q_blk_id, s_num_q_blks, Sgpr(2))
+            context.label(lbl("q_blk_linear"))
+            context.s_mul_i32(Sgpr(s_q_block_start), s_q_blk_id, cfg.block_r)
+        context.s_add_i32(Sgpr(s_q_block_end), Sgpr(s_q_block_start), cfg.block_r)
+        context.v_lshlrev_b32(Vgpr(v_q_global), 4, Vgpr(v_wid))
+        context.v_add_u32(Vgpr(v_q_global), Vgpr(v_q_global), Vgpr(v_q_local))
+        context.v_add_u32(Vgpr(v_q_global), Vgpr(v_q_global), Sgpr(s_q_block_start))
+
+        # Permute addresses for 4-way cross-lane reduction
+        context.v_xor_b32(Vgpr(v_perm16), Vgpr(v_lane), 16)
+        context.v_lshlrev_b32(Vgpr(v_perm16), 2, Vgpr(v_perm16))
+        context.v_xor_b32(Vgpr(v_perm32), Vgpr(v_lane), 32)
+        context.v_lshlrev_b32(Vgpr(v_perm32), 2, Vgpr(v_perm32))
+
+        # Precompute LDS read offsets for K (MFMA1) and V_T (MFMA2)
+        # k_grp_fp8 = v_k_grp * 2 = (lane // 16) * 8 bytes (0, 8, 16, 24)
+        with alloc_tmp_vgpr(1) as v_k_grp_fp8:
+            context.v_lshlrev_b32(v_k_grp_fp8, 1, Vgpr(v_k_grp))
+            context.v_mul_lo_u32(Vgpr(v_lds_k_read), Vgpr(v_q_local), Sgpr(s_lds_stride))
+            context.v_add_u32(Vgpr(v_lds_k_read), Vgpr(v_lds_k_read), v_k_grp_fp8)
+
+            with alloc_tmp_sgpr(1) as s_vt_stride:
+                context.s_mov_b32(s_vt_stride, cfg.vt_lds_stride_bytes)
+                context.v_mul_lo_u32(Vgpr(v_lds_v_base), Vgpr(v_q_local), s_vt_stride)
+            context.v_add_u32(Vgpr(v_lds_v_base), Vgpr(v_lds_v_base), v_k_grp_fp8)
+
+        # 4. Load Q into Q_reg[d_blk][0:1] (FP8, 8 bytes/lane per d_blk=32)
+        context.comment("Load Q FP8 tile into VGPRs")
+        with alloc_tmp_vgpr(3) as vtmp_tri:
+            v_off, v_oob, v_k_grp_fp8 = vtmp_tri.split(1)
+            context.v_mov_b32(v_oob, 0x7FFFFFFF)
+            context.v_lshlrev_b32(v_k_grp_fp8, 1, Vgpr(v_k_grp))
+            for d_blk in range(num_d_blks_q):
+                context.v_mul_lo_u32(v_off, Vgpr(v_q_global), Sgpr(s_head_dim))
+                context.v_add_u32(v_off, v_off, v_k_grp_fp8)
+                if d_blk > 0:
+                    d_off = d_blk * 32
+                    if d_off <= 64:
+                        context.v_add_u32(v_off, v_off, d_off)
+                    else:
+                        with alloc_tmp_sgpr(1) as s_d_off:
+                            context.s_mov_b32(s_d_off, d_off)
+                            context.v_add_u32(v_off, v_off, s_d_off)
+                context.v_cmp_gt_u32(Sgpr(s_seq_q), Vgpr(v_q_global))
+                context.v_cndmask_b32(v_off, v_oob, v_off)
+                context.buffer_load_dwordx2(
+                    VgprRange(v_q_reg[d_blk], 2),
+                    v_off,
+                    SgprRange(s_srd_q, 4),
+                    0,
+                    0,
+                )
+        context.s_waitcnt(vmcnt=0)
+
+        # Precompute quad-row cooperative K/V base coordinates (8 FP8 bytes per chunk)
+        chunks_per_row = cfg.head_dim // 8
+        log2_cpr = int(math.log2(chunks_per_row))
+        num_col_groups = cfg.num_workitems // chunks_per_row
+        num_row_quads = cfg.block_c // 4
+        assert num_row_quads % num_col_groups == 0
+        quads_per_thread = num_row_quads // num_col_groups
+        assert quads_per_thread * 4 == chunks_per_thread
+
+        context.v_lshrrev_b32(Vgpr(v_kv_row0), log2_cpr, Vgpr(v_tid))
+        context.v_lshlrev_b32(Vgpr(v_kv_row0), 2, Vgpr(v_kv_row0))  # grp_id * 4
+        context.v_and_b32(Vgpr(v_kv_col_elem), chunks_per_row - 1, Vgpr(v_tid))
+        context.v_lshlrev_b32(Vgpr(v_kv_col_elem), 3, Vgpr(v_kv_col_elem))  # col_byte (0, 8, 16, ...)
+
+        with alloc_tmp_vgpr(1) as v_tmp:
+            context.v_mul_lo_u32(Vgpr(v_kv_lds_off), Vgpr(v_kv_row0), Sgpr(s_lds_stride))
+            context.v_add_u32(Vgpr(v_kv_lds_off), Vgpr(v_kv_lds_off), Vgpr(v_kv_col_elem))
+            with alloc_tmp_sgpr(1) as s_vt_stride:
+                context.s_mov_b32(s_vt_stride, cfg.vt_lds_stride_bytes)
+                context.v_mul_lo_u32(Vgpr(v_vt_lds_off), Vgpr(v_kv_col_elem), s_vt_stride)
+
+        # 5. Initialize O_acc = 0, m = -1e20, l = 0
+        for base in a_o_acc:
+            for r in range(4):
+                context.v_accvgpr_write_b32(AccVgpr(base + r), 0)
+        context.v_mov_b32(Vgpr(v_m), _float_bits(-1e20))
+        context.v_mov_b32(Vgpr(v_l), 0)
+
+        def emit_global_load_kv(srd_base: int, s_kv_pos: int) -> None:
+            with alloc_tmp_vgpr(3) as vtmp_tri:
+                v_row, v_goff, v_oob = vtmp_tri.split(1)
+                context.v_mov_b32(v_oob, 0x7FFFFFFF)
+                for q in range(quads_per_thread):
+                    q_row_base = q * num_col_groups * 4
+                    context.v_add_u32(v_row, Vgpr(v_kv_row0), Sgpr(s_kv_pos))
+                    if q_row_base > 0:
+                        if q_row_base <= 64:
+                            context.v_add_u32(v_row, v_row, q_row_base)
+                        else:
+                            with alloc_tmp_sgpr(1) as s_qb:
+                                context.s_mov_b32(s_qb, q_row_base)
+                                context.v_add_u32(v_row, v_row, s_qb)
+                    for r in range(4):
+                        ch = q * 4 + r
+                        if r > 0:
+                            context.v_add_u32(v_row, v_row, 1)
+                        context.v_mul_lo_u32(v_goff, v_row, Sgpr(s_head_dim))
+                        context.v_add_u32(v_goff, v_goff, Vgpr(v_kv_col_elem))
+                        context.v_cmp_gt_u32(Sgpr(s_seq_kv), v_row)
+                        context.v_cndmask_b32(v_goff, v_oob, v_goff)
+                        context.buffer_load_dwordx2(
+                            VgprRange(v_kv_buf[ch], 2),
+                            v_goff,
+                            SgprRange(srd_base, 4),
+                            0,
+                            0,
+                        )
+
+        def emit_lds_write_k() -> None:
+            context.s_waitcnt(vmcnt=0)
+            for q in range(quads_per_thread):
+                for r in range(4):
+                    ch = q * 4 + r
+                    lds_const_off = (q * num_col_groups * 4 + r) * cfg.lds_stride_bytes
+                    context.ds_write_b64(
+                        Vgpr(v_kv_lds_off), VgprRange(v_kv_buf[ch], 2), lds_const_off
+                    )
+            context.s_waitcnt(lgkmcnt=0)
+            context.s_barrier()
+
+        def emit_lds_write_v_transposed() -> None:
+            context.s_waitcnt(vmcnt=0)
+            with alloc_tmp_sgpr(4) as stmp_perm:
+                s_p_b01, s_p_b23, s_p_w0, s_p_w1 = stmp_perm.split(1)
+                context.s_mov_b32(s_p_b01, 0x05010400)
+                context.s_mov_b32(s_p_b23, 0x07030602)
+                context.s_mov_b32(s_p_w0, 0x05040100)
+                context.s_mov_b32(s_p_w1, 0x07060302)
+                with alloc_tmp_vgpr(11) as vtmp_pool:
+                    v_all = vtmp_pool.split(1)
+                    t_pair = v_all[0:4]
+                    t_col = v_all[4:8]
+                    v_rbase = v_all[8]
+                    v_vt_col = v_all[9]
+                    v_vt_addr = v_all[10]
+                    for q in range(quads_per_thread):
+                        if q > 0:
+                            context.s_waitcnt(lgkmcnt=0)
+                        q_row_off = q * num_col_groups * 4
+                        if q_row_off == 0:
+                            context.v_mov_b32(v_rbase, Vgpr(v_kv_row0))
+                        elif q_row_off <= 64:
+                            context.v_add_u32(v_rbase, Vgpr(v_kv_row0), q_row_off)
+                        else:
+                            with alloc_tmp_sgpr(1) as s_qro:
+                                context.s_mov_b32(s_qro, q_row_off)
+                                context.v_add_u32(v_rbase, Vgpr(v_kv_row0), s_qro)
+
+                        # Interleaved V_T col offset matching v_mfma_f32_16x16x32_fp8_fp8 k_inner layout:
+                        # vt_col_byte = ((r_base >> 4) & 1)*4 + ((r_base >> 2) & 3)*8 + (r_base >> 5)*32
+                        context.v_lshrrev_b32(v_vt_col, 4, v_rbase)
+                        context.v_and_b32(v_vt_col, 1, v_vt_col)
+                        context.v_lshlrev_b32(v_vt_col, 2, v_vt_col)
+                        context.v_lshrrev_b32(v_vt_addr, 2, v_rbase)
+                        context.v_and_b32(v_vt_addr, 3, v_vt_addr)
+                        context.v_lshlrev_b32(v_vt_addr, 3, v_vt_addr)
+                        context.v_add_u32(v_vt_col, v_vt_col, v_vt_addr)
+                        context.v_lshrrev_b32(v_vt_addr, 5, v_rbase)
+                        context.v_lshlrev_b32(v_vt_addr, 5, v_vt_addr)
+                        context.v_add_u32(v_vt_col, v_vt_col, v_vt_addr)
+                        context.v_add_u32(v_vt_addr, Vgpr(v_vt_lds_off), v_vt_col)
+
+                        r0_lo, r0_hi = Vgpr(v_kv_buf[q * 4]), Vgpr(v_kv_buf[q * 4] + 1)
+                        r1_lo, r1_hi = Vgpr(v_kv_buf[q * 4 + 1]), Vgpr(v_kv_buf[q * 4 + 1] + 1)
+                        r2_lo, r2_hi = Vgpr(v_kv_buf[q * 4 + 2]), Vgpr(v_kv_buf[q * 4 + 2] + 1)
+                        r3_lo, r3_hi = Vgpr(v_kv_buf[q * 4 + 3]), Vgpr(v_kv_buf[q * 4 + 3] + 1)
+
+                        # Lower 4 cols (col 0..3)
+                        context.v_perm_b32(t_pair[0], r1_lo, r0_lo, s_p_b01)
+                        context.v_perm_b32(t_pair[1], r1_lo, r0_lo, s_p_b23)
+                        context.v_perm_b32(t_pair[2], r3_lo, r2_lo, s_p_b01)
+                        context.v_perm_b32(t_pair[3], r3_lo, r2_lo, s_p_b23)
+                        context.v_perm_b32(t_col[0], t_pair[2], t_pair[0], s_p_w0)
+                        context.v_perm_b32(t_col[1], t_pair[2], t_pair[0], s_p_w1)
+                        context.v_perm_b32(t_col[2], t_pair[3], t_pair[1], s_p_w0)
+                        context.v_perm_b32(t_col[3], t_pair[3], t_pair[1], s_p_w1)
+                        for c in range(4):
+                            context.ds_write_b32(v_vt_addr, t_col[c], c * cfg.vt_lds_stride_bytes)
+
+                        # Upper 4 cols (col 4..7)
+                        context.v_perm_b32(t_pair[0], r1_hi, r0_hi, s_p_b01)
+                        context.v_perm_b32(t_pair[1], r1_hi, r0_hi, s_p_b23)
+                        context.v_perm_b32(t_pair[2], r3_hi, r2_hi, s_p_b01)
+                        context.v_perm_b32(t_pair[3], r3_hi, r2_hi, s_p_b23)
+                        context.v_perm_b32(t_col[0], t_pair[2], t_pair[0], s_p_w0)
+                        context.v_perm_b32(t_col[1], t_pair[2], t_pair[0], s_p_w1)
+                        context.v_perm_b32(t_col[2], t_pair[3], t_pair[1], s_p_w0)
+                        context.v_perm_b32(t_col[3], t_pair[3], t_pair[1], s_p_w1)
+                        for c in range(4):
+                            context.ds_write_b32(v_vt_addr, t_col[c], (4 + c) * cfg.vt_lds_stride_bytes)
+            context.s_waitcnt(lgkmcnt=0)
+            context.s_barrier()
+
+        # 6. KV Block Loop
+        context.s_mov_b32(Sgpr(s_kv_limit), Sgpr(s_seq_kv))
+        context.s_cmp_eq_u32(Sgpr(s_causal), 0)
+        context.s_cbranch_scc1(lbl("kv_limit_ready"))
+        context.s_cmp_lt_u32(Sgpr(s_seq_kv), Sgpr(s_q_block_end))
+        context.s_cselect_b32(Sgpr(s_kv_limit), Sgpr(s_seq_kv), Sgpr(s_q_block_end))
+        context.label(lbl("kv_limit_ready"))
+
+        context.s_mov_b32(Sgpr(s_kv_start), 0)
+        context.s_cmp_lt_u32(Sgpr(s_kv_start), Sgpr(s_kv_limit))
+        context.s_cbranch_scc0(lbl("kv_loop_end"))
+
+        emit_global_load_kv(s_srd_k, s_kv_start)
+        context.label(lbl("kv_loop"))
+
+        emit_lds_write_k()
+        emit_global_load_kv(s_srd_v, s_kv_start)
+
+        # MFMA1: S^T = K @ Q^T (FP8 16x16x32)
+        context.comment("MFMA1 FP8: S^T = K @ Q^T")
+        for c_blk in range(num_c_blks):
+            for r in range(4):
+                context.v_accvgpr_write_b32(AccVgpr(a_s_acc[c_blk] + r), 0)
+        mfma1_steps = [
+            (d_blk, c_blk)
+            for d_blk in range(num_d_blks_q)
+            for c_blk in range(num_c_blks)
+        ]
+        with alloc_tmp_vgpr(4) as v_k_pool:
+            v_k_frags = [
+                VgprRange(v_k_pool.index, 2),
+                VgprRange(v_k_pool.index + 2, 2),
+            ]
+            d0, c0 = mfma1_steps[0]
+            off0 = c0 * 16 * cfg.lds_stride_bytes + d0 * 32
+            context.ds_read_b64(v_k_frags[0], Vgpr(v_lds_k_read), off0)
+            for s_idx, (d_blk, c_blk) in enumerate(mfma1_steps):
+                cur_buf = s_idx & 1
+                if s_idx + 1 < len(mfma1_steps):
+                    nd, nc = mfma1_steps[s_idx + 1]
+                    noff = nc * 16 * cfg.lds_stride_bytes + nd * 32
+                    context.ds_read_b64(v_k_frags[cur_buf ^ 1], Vgpr(v_lds_k_read), noff)
+                    context.s_waitcnt(lgkmcnt=1)
+                else:
+                    context.s_waitcnt(lgkmcnt=0)
+                mfma_fn(
+                    AccVgprRange(a_s_acc[c_blk], 4),
+                    v_k_frags[cur_buf],
+                    VgprRange(v_q_reg[d_blk], 2),
+                    AccVgprRange(a_s_acc[c_blk], 4),
+                )
+        context.s_nop(6)
+
+        # Online Softmax + P_SCALE=128.0 (+7.0 shift)
+        context.comment("Online Softmax + P_SCALE=128.0 FP8 pack")
+        for c_blk in range(num_c_blks):
+            for r in range(4):
+                v_s = Vgpr(v_s_vals[c_blk] + r)
+                context.v_accvgpr_read_b32(v_s, AccVgpr(a_s_acc[c_blk] + r))
+                context.v_mul_f32(v_s, v_s, Sgpr(s_scale_log2e))
+
+        with alloc_tmp_vgpr(5) as vtmp_pool:
+            v_k_glob, v_m_blk, v_m_new, v_alpha, v_neg_inf = vtmp_pool.split(1)
+            context.v_mov_b32(v_neg_inf, Sgpr(s_neg_inf))
+
+            with alloc_tmp_sgpr(1) as s_kv_end:
+                context.s_add_i32(s_kv_end, Sgpr(s_kv_start), cfg.block_c)
+                context.s_cmp_le_u32(s_kv_end, Sgpr(s_seq_kv))
+                context.s_cbranch_scc0(lbl("do_masks"))
+                context.s_cmp_eq_u32(Sgpr(s_causal), 0)
+                context.s_cbranch_scc1(lbl("skip_masks"))
+                context.s_cmp_le_u32(s_kv_end, Sgpr(s_q_block_start))
+                context.s_cbranch_scc1(lbl("skip_masks"))
+
+            context.label(lbl("do_masks"))
+            for c_blk in range(num_c_blks):
+                for r in range(4):
+                    v_s = Vgpr(v_s_vals[c_blk] + r)
+                    c_off = c_blk * 16 + r
+                    if c_off <= 64:
+                        context.v_add_u32(v_k_glob, Vgpr(v_k_grp), c_off)
+                    else:
+                        with alloc_tmp_sgpr(1) as s_coff:
+                            context.s_mov_b32(s_coff, c_off)
+                            context.v_add_u32(v_k_glob, Vgpr(v_k_grp), s_coff)
+                    context.v_add_u32(v_k_glob, v_k_glob, Sgpr(s_kv_start))
+                    context.v_cmp_gt_u32(Sgpr(s_seq_kv), v_k_glob)
+                    context.v_cndmask_b32(v_s, v_neg_inf, v_s)
+
+                    context.s_cmp_eq_u32(Sgpr(s_causal), 1)
+                    context.s_cbranch_scc0(lbl(f"no_cmask_{c_blk}_{r}"))
+                    context.v_cmp_gt_u32(v_k_glob, Vgpr(v_q_global))
+                    context.v_cndmask_b32(v_s, v_s, v_neg_inf)
+                    context.label(lbl(f"no_cmask_{c_blk}_{r}"))
+            context.label(lbl("skip_masks"))
+
+            context.v_mov_b32(v_m_blk, Vgpr(v_s_vals[0]))
+            for c_blk in range(num_c_blks):
+                for r in range(4):
+                    if c_blk == 0 and r == 0:
+                        continue
+                    context.v_max_f32(v_m_blk, v_m_blk, Vgpr(v_s_vals[c_blk] + r))
+
+            v_tmp_perm = v_k_glob
+            context.ds_bpermute_b32(v_tmp_perm, Vgpr(v_perm16), v_m_blk)
+            context.s_waitcnt(lgkmcnt=0)
+            context.v_max_f32(v_m_blk, v_m_blk, v_tmp_perm)
+            context.ds_bpermute_b32(v_tmp_perm, Vgpr(v_perm32), v_m_blk)
+            context.s_waitcnt(lgkmcnt=0)
+            context.v_max_f32(v_m_blk, v_m_blk, v_tmp_perm)
+
+            context.v_max_f32(v_m_new, Vgpr(v_m), v_m_blk)
+
+            context.v_sub_f32(v_alpha, Vgpr(v_m), v_m_new)
+            context.v_exp_f32(v_alpha, v_alpha)
+            context.s_nop(0)
+
+            context.v_mul_f32(Vgpr(v_l), Vgpr(v_l), v_alpha)
+            context.s_cmp_eq_u32(Sgpr(s_kv_start), 0)
+            context.s_cbranch_scc1(lbl("skip_o_rescale"))
+            with alloc_tmp_vgpr(2) as v_o_extra:
+                o_tmps = (v_k_glob, v_neg_inf, *v_o_extra.split(1))
+                for d_blk in range(num_d_blks_o):
+                    for r in range(4):
+                        context.v_accvgpr_read_b32(o_tmps[r], AccVgpr(a_o_acc[d_blk] + r))
+                    for r in range(4):
+                        context.v_mul_f32(o_tmps[r], o_tmps[r], v_alpha)
+                    for r in range(4):
+                        context.v_accvgpr_write_b32(AccVgpr(a_o_acc[d_blk] + r), o_tmps[r])
+            context.label(lbl("skip_o_rescale"))
+
+            context.v_mov_b32(Vgpr(v_m), v_m_new)
+            # Shift m_new by -7.0 so exp2(S - (m_new - 7.0)) = 128.0 * P in [0, 128.0]
+            context.v_sub_f32(v_m_new, v_m_new, Sgpr(s_seven))
+
+            for c_blk in range(num_c_blks):
+                for r in range(4):
+                    v_s = Vgpr(v_s_vals[c_blk] + r)
+                    context.v_sub_f32(v_s, v_s, v_m_new)
+                for r in range(4):
+                    v_s = Vgpr(v_s_vals[c_blk] + r)
+                    context.v_exp_f32(v_s, v_s)
+                context.s_nop(0)
+
+            v_l_blk = v_alpha
+            context.v_mov_b32(v_l_blk, Vgpr(v_s_vals[0]))
+            for c_blk in range(num_c_blks):
+                for r in range(4):
+                    if c_blk == 0 and r == 0:
+                        continue
+                    context.v_add_f32(v_l_blk, v_l_blk, Vgpr(v_s_vals[c_blk] + r))
+
+            context.ds_bpermute_b32(v_tmp_perm, Vgpr(v_perm16), v_l_blk)
+            context.s_waitcnt(lgkmcnt=0)
+            context.v_add_f32(v_l_blk, v_l_blk, v_tmp_perm)
+            context.ds_bpermute_b32(v_tmp_perm, Vgpr(v_perm32), v_l_blk)
+            context.s_waitcnt(lgkmcnt=0)
+            context.v_add_f32(v_l_blk, v_l_blk, v_tmp_perm)
+
+            context.v_add_f32(Vgpr(v_l), Vgpr(v_l), v_l_blk)
+
+        # Pack P_scaled into v_p_pack[c_pair][0:1] (FP8 E4M3FNUZ)
+        for c_pair in range(num_c_pairs):
+            cb0 = c_pair * 2
+            cb1 = c_pair * 2 + 1
+            context.v_cvt_pk_fp8_f32(
+                Vgpr(v_p_pack[c_pair]), Vgpr(v_s_vals[cb0]), Vgpr(v_s_vals[cb0] + 1), word_sel=0
+            )
+            context.v_cvt_pk_fp8_f32(
+                Vgpr(v_p_pack[c_pair]), Vgpr(v_s_vals[cb0] + 2), Vgpr(v_s_vals[cb0] + 3), word_sel=1
+            )
+            context.v_cvt_pk_fp8_f32(
+                Vgpr(v_p_pack[c_pair] + 1), Vgpr(v_s_vals[cb1]), Vgpr(v_s_vals[cb1] + 1), word_sel=0
+            )
+            context.v_cvt_pk_fp8_f32(
+                Vgpr(v_p_pack[c_pair] + 1), Vgpr(v_s_vals[cb1] + 2), Vgpr(v_s_vals[cb1] + 3), word_sel=1
+            )
+
+        context.s_barrier()
+        emit_lds_write_v_transposed()
+
+        context.s_add_i32(Sgpr(s_kv_next), Sgpr(s_kv_start), cfg.block_c)
+        context.s_cmp_lt_u32(Sgpr(s_kv_next), Sgpr(s_kv_limit))
+        context.s_cbranch_scc0(lbl("skip_next_k"))
+        emit_global_load_kv(s_srd_k, s_kv_next)
+        context.label(lbl("skip_next_k"))
+
+        # MFMA2: O^T += V^T @ P^T (FP8 16x16x32, double-buffered ds_read_b64)
+        context.comment("MFMA2 FP8: O^T += V^T @ P^T")
+        mfma2_steps = [
+            (c_pair, d_blk)
+            for c_pair in range(num_c_pairs)
+            for d_blk in range(num_d_blks_o)
+        ]
+        with alloc_tmp_vgpr(4) as v_v_pool:
+            v_v_frags = [
+                VgprRange(v_v_pool.index, 2),
+                VgprRange(v_v_pool.index + 2, 2),
+            ]
+            c0, d0 = mfma2_steps[0]
+            off0 = d0 * 16 * cfg.vt_lds_stride_bytes + c0 * 32
+            context.ds_read_b64(v_v_frags[0], Vgpr(v_lds_v_base), off0)
+            for s_idx, (c_pair, d_blk) in enumerate(mfma2_steps):
+                cur_buf = s_idx & 1
+                if s_idx + 1 < len(mfma2_steps):
+                    nc, nd = mfma2_steps[s_idx + 1]
+                    noff = nd * 16 * cfg.vt_lds_stride_bytes + nc * 32
+                    context.ds_read_b64(v_v_frags[cur_buf ^ 1], Vgpr(v_lds_v_base), noff)
+                    context.s_waitcnt(lgkmcnt=1)
+                else:
+                    context.s_waitcnt(lgkmcnt=0)
+                mfma_fn(
+                    AccVgprRange(a_o_acc[d_blk], 4),
+                    v_v_frags[cur_buf],
+                    VgprRange(v_p_pack[c_pair], 2),
+                    AccVgprRange(a_o_acc[d_blk], 4),
+                )
+
+        context.s_barrier()
+        context.s_mov_b32(Sgpr(s_kv_start), Sgpr(s_kv_next))
+        context.s_cmp_lt_u32(Sgpr(s_kv_start), Sgpr(s_kv_limit))
+        context.s_cbranch_scc1(lbl("kv_loop"))
+        context.label(lbl("kv_loop_end"))
+
+        # 7. Normalize O_acc *= 1 / v_l and store FP16 O
+        context.comment("Normalize O and store FP16 to global memory")
+        context.vgpr_counter = v_s_vals[0]
+        if context.vgpr_counter % 2 != 0:
+            context.vgpr_counter += 1
+        with alloc_tmp_vgpr(7) as vtmp_pool:
+            v_o0, v_o1, v_o2, v_o3, v_inv_l, v_off, v_oob = vtmp_pool.split(1)
+            context.v_mov_b32(v_oob, 0x7FFFFFFF)
+            context.v_rcp_f32(v_inv_l, Vgpr(v_l))
+            context.s_nop(0)
+            context.v_mov_b32(v_off, 0)
+            context.v_cmp_gt_u32(Vgpr(v_l), v_off)
+            context.v_cndmask_b32(v_inv_l, 0, v_inv_l)
+
+            for d_blk in range(num_d_blks_o):
+                for idx, vr in enumerate((v_o0, v_o1, v_o2, v_o3)):
+                    context.v_accvgpr_read_b32(vr, AccVgpr(a_o_acc[d_blk] + idx))
+                    context.v_mul_f32(vr, vr, v_inv_l)
+
+                v_out0 = Vgpr(v_q_reg[0] + d_blk * 2)
+                v_out1 = Vgpr(v_q_reg[0] + d_blk * 2 + 1)
+                context.v_cvt_pkrtz_f16_f32(v_out0, v_o0, v_o1)
+                context.v_cvt_pkrtz_f16_f32(v_out1, v_o2, v_o3)
+
+                context.v_mul_lo_u32(v_off, Vgpr(v_q_global), Sgpr(s_head_dim))
+                context.v_add_u32(v_off, v_off, Vgpr(v_k_grp))
+                if d_blk > 0:
+                    d_off = d_blk * 16
+                    if d_off <= 64:
+                        context.v_add_u32(v_off, v_off, d_off)
+                    else:
+                        with alloc_tmp_sgpr(1) as s_d_off:
+                            context.s_mov_b32(s_d_off, d_off)
+                            context.v_add_u32(v_off, v_off, s_d_off)
+                context.v_lshlrev_b32(v_off, 1, v_off)
+                context.v_cmp_gt_u32(Sgpr(s_seq_q), Vgpr(v_q_global))
+                context.v_cndmask_b32(v_off, v_oob, v_off)
+                context.buffer_store_dwordx2(
+                    VgprRange(v_out0.index, 2),
+                    v_off,
+                    SgprRange(s_srd_o, 4),
+                    0,
+                    0,
+                )
+
+        context.s_waitcnt(vmcnt=0)
+        context.s_endpgm()
+        return context.materialize()
+
     def body():
+        impl_str = (
+            implementation_fp8(config)
+            if config.dtype == DataType.FP8
+            else implementation(config)
+        )
         return f"""
 .globl {name}
 .p2align 8
 .type {name},@function
 {name}:
-{implementation(config)}
+{impl_str}
 .L{name}_end:
     .size {name}, .L{name}_end - {name}
 """
