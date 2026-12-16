@@ -2,7 +2,7 @@
 
 ![Arch](https://img.shields.io/badge/AMD_CDNA-CDNA_2_(gfx90a)_%7C_CDNA_3_(gfx942)-ED1C24?style=flat-square)
 ![Precision](https://img.shields.io/badge/Precision-INT8_%7C_FP8%2FBF8_%7C_BF16_%7C_FP16_%7C_TF32_%7C_FP32-0071C5?style=flat-square)
-![Tests](https://img.shields.io/badge/Unit_Tests-254_Passed-2EA44F?style=flat-square)
+![Tests](https://img.shields.io/badge/Unit_Tests-264_Passed-2EA44F?style=flat-square)
 ![Simulator](https://img.shields.io/badge/Verification-Zero--GPU_Python_VM-8A2BE2?style=flat-square)
 
 An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and PyTorch `TORCH_LIBRARY` custom op suite for high-performance **GEMM** and **LLM Attention** kernels on **AMD Instinct** GPUs (`gfx90a` and `gfx942`), supporting **INT8**, **FP8 (`E4M3FNUZ`)**, **BF8 (`E5M2FNUZ`)**, **mixed FP8/BF8**, **BF16**, **FP16**, **TF32 (`XF32`)**, **FP32**, **fused activations (`ReLU`, `SiLU`, `GELU`)**, **FP8/BF16/FP16 FlashAttention-2**, and **Two-Pass Split-KV + FP8 KV-Cache FlashDecoding**.
@@ -13,12 +13,12 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 
 | Architecture & Workload | Peak Throughput / Speedup | vs. Vendor Baseline | Numerical Verification |
 | :--- | :---: | :---: | :---: |
-| **MI300X (`gfx942`) Llama-3-8B `FusedLlamaModel` (BF16)** | **157.7 / 754.9 tok/s** (`B=1 / B=8`) | **3.29x – 4.31x** (Eager) / **4.37x** (Graph) vs. SDPA | Exact (`83/83` greedy tokens) |
-| **MI300X (`gfx942`) Llama-3-8B `FusedLlamaModel` (Full FP8 W8A8+FP8KV)** | **188.1 / 902.1 tok/s** (`B=1 / B=8`) | **3.74x – 5.15x** (Eager) / **5.33x** (Graph) vs. SDPA | Verified (`max_diff <= 0.031` per-layer) |
-| **MI300X (`gfx942`) Llama-3-8B Prefill (TTFT)** (`BF16 / FP8`) | **27,693 / 36,459 tok/s** (`S=4096`) | **1.20x** (BF16) / **1.58x–2.06x** (FP8) vs. SDPA | Verified |
-| **MI300X (`gfx942`) Llama-3-8B Eager Decode** (`C++ TORCH_LIBRARY`) | **51.6 / 416.3 tok/s** (`B=1 / B=8`) | **1.01x – 1.19x** vs. PyTorch SDPA | Exact (`top1` match) |
-| **MI300X (`gfx942`) 32-Layer PagedAttention Decode** (`block_size=16, varlen`) | **1.10 / 0.99 ms** (`B=1, BF16 / FP8`) | **10.79x / 12.01x** (`B=1`), **1.76x / 2.15x** (`B=8`) vs. SDPA | Exact (`max_diff <= 6.1e-5`) |
-| **MI300X (`gfx942`) FlashAttention-2 Forward** (`FP8 / FP16 / BF16`) | **519.4 / 325.6 / 325.1 TFLOPS** | **1.48x – 3.07x** (FP8) / **96% – 198%** (FP16) vs. SDPA | Exact (`0` mismatches) |
+| **MI300X (`gfx942`) Llama-3-8B `FusedLlamaModel` (BF16)** | **160.1 / 924.4 tok/s** (`B=1 / B=8`) | **3.55x – 4.39x** (Eager) / **4.30x** (Graph) vs. SDPA | Exact (`83/83` greedy tokens) |
+| **MI300X (`gfx942`) Llama-3-8B `FusedLlamaModel` (Full FP8 W8A8+FP8KV)** | **191.6 / 1,095.0 tok/s** (`B=1 / B=8`) | **4.23x – 5.28x** (`B=1`) / **2.93x–3.30x** (`B=8`) vs. SDPA | Verified (`max_diff <= 0.031` per-layer) |
+| **MI300X (`gfx942`) Llama-3-8B Prefill (TTFT)** (`BF16 / FP8`) | **27,810 / 39,816 tok/s** (`S=4096`) | **1.19x–1.24x** (BF16) / **1.71x–1.76x** (FP8) vs. SDPA | Verified |
+| **MI300X (`gfx942`) Skinny-M FP8 MFMA Linear** (`M=1..16`, `W_qkv`/`W_o`) | **7.9 – 11.2 µs** | **1.74x – 2.52x** vs. `torch._scaled_mm` (`hipBLASLt`) | Verified (`0.000`–`0.250` ULP) |
+| **MI300X (`gfx942`) 32-Layer PagedAttention Decode** (`block_size=16, varlen`) | **0.96 / 0.93 ms** (`B=1, BF16 / FP8`) | **15.85x / 16.37x** (`B=1`), **11.11x / 11.85x** (`B=8`, `3.82 / 3.58 ms`) vs. SDPA | Exact (`max_diff <= 1.95e-3`) |
+| **MI300X (`gfx942`) FlashAttention-2 Forward** (`FP8 / BF16`, `S=8192`) | **517.5 / 375.0 TFLOPS** | **1.69x – 1.85x** (FP8) / **1.19x – 1.36x** (BF16) vs. SDPA | Exact (`0` mismatches) |
 | **MI300X (`gfx942`) INT8 GEMM TN** (`I8 -> FP32/I32/BF16`) | **1,472.2 / 1,128.9 TOPS** | — | Exact (`0 / 16,777,216` mismatches) |
 | **MI300X (`gfx942`) FP8 GEMM TN** (`init-const`, `0x3c`) | **1,513.8 TFLOPS** | **90.8% – 102.0%** vs. `hipBLASLt` (Best of 256, >=4K) | Exact (`0 / 67,108,864` mismatches) |
 | **MI300X (`gfx942`) FP8 GEMM TN** (`init-random`, `E4M3FNUZ`) | **1,130.0 TFLOPS** | **97.4% – 104.9%** vs. `hipBLASLt` (Best of 256, >=4K) | Exact (`0 / 67,108,864` mismatches) |
@@ -46,7 +46,7 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 ```mermaid
 graph LR
     DSL["GemmKernel / Attention Codegen (GEMM + FA2 + FlashDecoding)"] -->|"AST & Scheduler"| GEN["AMDGPU Codegen (DP / Split-K / Stream-K / FP8-KV)"]
-    GEN -->|"Instructions"| VM["Python GCN VM Simulator (249 Tests)"]
+    GEN -->|"Instructions"| VM["Python GCN VM Simulator (264 Tests)"]
     GEN -->|"Single-Pass clang++"| CO["Code Object (.co) + TOML"]
     CO -->|"C++ TORCH_LIBRARY / torch.compile"| PT["PyTorch & Llama-3-8B (Eager / HIP Graph)"]
     CO -->|"--auto / KernelSelector"| RUN["GeneratorRunner (HIP)"]
@@ -63,25 +63,26 @@ Evaluated end-to-end on **AMD Instinct MI300X (`gfx942`)** inside PyTorch `2.9.1
 ![MI300X Meta-Llama-3-8B End-to-End Decode Performance](docs/assets/mi300x_llama3_decode.svg)
 
 ### Full-Stack Llama-3-8B & PagedAttention Highlights
-- **Phase 1 — Lossless BF16 `FusedLlamaModel` (`158.3 tok/s` `B=1`, `756.2 tok/s` `B=8`)**: Fuses `RMSNorm + Residual`, packed `W_qkv` / `W_gate_up`, `SwiGLU`, and `RoPE + StaticCache Write` in [fused_llama_kernels.hip](pytorch_ext/csrc/fused_llama_kernels.hip) alongside our Split-KV FlashDecoding—crushing HuggingFace SDPA by **3.29x–4.37x** even in Eager mode (`83/83` exact greedy token match).
-- **Phase 2 — Full-Stack FP8 `W8A8 + FP8 KV` (`188.1 tok/s` `B=1`, `902.1 tok/s` `B=8`, `37,265 tok/s` Prefill)**: Halves both weight and KV-Cache VRAM via `fused_dynamic_fp8_quant` + `_scaled_mm` and in-register FP8 `RoPE + KV-Write`, achieving **5.33x** (`B=1, 8K` Decode) and **1.58x–2.06x** (Prefill) over HuggingFace SDPA.
-- **Phase 3 — Serving-Ready PagedAttention (`12.01x` at `B=1`, `2.15x` at `B=8`)**: `pytorch_ext.flash_decoding_paged` supports `[num_blocks, H_kv, 16, D]` paged KV pools, per-request `varlen seq_lens`, `block_table` indirection, BF16/FP16/FP8 KV, and `torch.compile(fullgraph=True)` (`max_diff <= 6.1e-5`).
+- **Lossless BF16 `FusedLlamaModel` (`160.1 tok/s` `B=1`, `924.4 tok/s` `B=8`)**: Fuses `RMSNorm + Residual`, packed `W_qkv` / `W_gate_up`, `SwiGLU`, and `RoPE + StaticCache Write` in [fused_llama_kernels.hip](pytorch_ext/csrc/fused_llama_kernels.hip) alongside our double-buffered GQA-4 Split-KV FlashDecoding—crushing HuggingFace SDPA by **3.55x–4.39x** (`83/83` exact greedy token match).
+- **Full-Stack FP8 `W8A8 + FP8 KV` & Skinny-M / Split-K MFMA (`191.6 tok/s` `B=1`, `1,095.0 tok/s` `B=8`, `39,816 tok/s` Prefill)**: Fuses `RMSNorm / SwiGLU + Dynamic FP8 Quant` in FP32 registers, replaces `_scaled_mm` with custom Skinny-M (`7.9–11.2 µs`, **1.74x–2.52x**) and `Split-K=4 + Reduce+Norm+Quant` (`1.43x`) MFMA kernels plus FP8 `lm_head` (`1.78x`), achieving **5.28x** (`B=1, 8K` Decode) and **1.71x–1.72x** (Prefill) over HuggingFace SDPA.
+- **Serving-Ready Double-Buffered GQA-4 PagedAttention (`0.93 ms` `B=1`, `3.58 ms` `B=8` at `8K`)**: `pytorch_ext.flash_decoding_paged` combines adaptive GQA-4 packing (4x less KV traffic for `B >= 2`) and 2-stage software-pipelined KV prefetch for `[num_blocks, H_kv, 16, D]` paged KV pools, `varlen seq_lens`, `block_table`, and `torch.compile(fullgraph=True)` (**16.37x** `B=1`, **11.85x** `B=8` vs. SDPA).
+- **4-Deep LDS Ring & `s_setprio` FA2 Prefill (`375.0 TFLOPS` BF16 / `517.5 TFLOPS` FP8)**: 4-deep `ds_read_b64` prefetch ring (`lgkmcnt=3`) + `s_setprio(1/0)` MFMA priority scheduling + `128x64` BF16 tile (**1.19x–1.36x** BF16, **1.69x–1.85x** FP8 vs. SDPA).
 
 ![MI300X FlashAttention-2 and FlashDecoding Suite](docs/assets/mi300x_attention_suite.svg)
 
 | Llama-3-8B Workload (`32 Layers`) | Mode | PyTorch HF SDPA (`AOTriton`) | `FusedLlamaModel` (`BF16`) | `FusedLlamaModel` (`FP8 W8A8 + FP8 KV`) | End-to-End Speedup |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Prefill** (`B=1, S=2048`) | Eager | `92.19 – 117.16 ms` | `74.33 ms` (`27,553 tok/s`) | **`56.84 ms` (`36,031 tok/s`)** | **1.24x** / **1.52x – 2.06x** |
-| **Prefill** (`B=1, S=4096`) | Eager | `172.25 – 176.95 ms` | `151.06 ms` (`27,115 tok/s`) | **`109.92 ms` (`37,265 tok/s`)** | **1.14x** / **1.58x** |
-| **Decode** (`B=1, S_kv=4096`) | Eager | `21.75 ms` (`46.0 tok/s`) | `6.34 ms` (`157.7 tok/s`) | **`5.82 ms` (`171.9 tok/s`)** | **3.43x** / **3.74x** |
-| **Decode** (`B=1, S_kv=8192`) | Eager | `30.08 ms` (`33.2 tok/s`) | `6.98 ms` (`143.3 tok/s`) | **`5.84 ms` (`171.3 tok/s`)** | **4.31x** / **5.15x** |
-| **Decode** (`B=8, S_kv=4096`) | Eager | `21.02 ms` (`380.6 tok/s`) | `10.62 ms` (`753.4 tok/s`) | **`8.87 ms` (`902.1 tok/s`)** | **1.98x** / **2.37x** |
-| **Decode** (`B=1, S_kv=4096`) | **HIP Graph** | `22.07 ms` (`45.3 tok/s`) | `6.32 ms` (`158.3 tok/s`) | **`5.32 ms` (`188.1 tok/s`)** | **3.34x** / **4.15x** |
-| **Decode** (`B=1, S_kv=8192`) | **HIP Graph** | `31.02 ms` (`32.2 tok/s`) | `6.93 ms` (`144.4 tok/s`) | **`5.82 ms` (`171.8 tok/s`)** | **4.37x** / **5.33x** |
-| **Decode** (`B=8, S_kv=4096`) | **HIP Graph** | `21.75 ms` (`367.8 tok/s`) | `10.58 ms` (`756.2 tok/s`) | **`9.34 ms` (`856.8 tok/s`)** | **2.02x** / **2.33x** |
-| **Decode** (`B=8, S_kv=8192`) | **HIP Graph** | `30.18 ms` (`265.1 tok/s`) | `14.12 ms` (`566.6 tok/s`) | **`13.08 ms` (`611.7 tok/s`)** | **2.14x** / **2.31x** |
-| **PagedAttention Decode** (`B=1, S_kv=8192`, 32L) | `block_table` | `11.89 ms` | `1.10 ms` (`BF16 Paged`) | **`0.99 ms` (`FP8 Paged`)** | **10.79x** / **12.01x** |
-| **PagedAttention Decode** (`B=8, S_kv=8192`, 32L) | `block_table` | `12.60 ms` | `7.17 ms` (`BF16 Paged`) | **`5.86 ms` (`FP8 Paged`)** | **1.76x** / **2.15x** |
+| **Prefill** (`B=1, S=2048`) | Eager | `92.01 ms` | `74.15 ms` (`27,619 tok/s`) | **`53.63 ms` (`38,185 tok/s`)** | **1.24x** / **1.72x** |
+| **Prefill** (`B=1, S=4096`) | Eager | `175.74 ms` | `147.28 ms` (`27,810 tok/s`) | **`102.87 ms` (`39,816 tok/s`)** | **1.19x** / **1.71x** |
+| **Decode** (`B=1, S_kv=4096`) | Eager | `22.17 ms` (`45.1 tok/s`) | `6.25 ms` (`160.1 tok/s`) | **`5.24 ms` (`190.9 tok/s`)** | **3.55x** / **4.23x** |
+| **Decode** (`B=1, S_kv=8192`) | Eager | `29.65 ms` (`33.7 tok/s`) | `6.75 ms` (`148.1 tok/s`) | **`5.71 ms` (`175.1 tok/s`)** | **4.39x** / **5.19x** |
+| **Decode** (`B=8, S_kv=4096`) | Eager | `21.57 ms` (`370.9 tok/s`) | `9.00 ms` (`888.8 tok/s`) | **`7.37 ms` (`1,085.6 tok/s`)** | **2.40x** / **2.93x** |
+| **Decode** (`B=1, S_kv=4096`) | **HIP Graph** | `21.22 ms` (`47.1 tok/s`) | `6.41 ms` (`155.9 tok/s`) | **`5.22 ms` (`191.6 tok/s`)** | **3.31x** / **4.07x** |
+| **Decode** (`B=1, S_kv=8192`) | **HIP Graph** | `30.17 ms` (`33.1 tok/s`) | `7.02 ms` (`142.4 tok/s`) | **`5.71 ms` (`175.1 tok/s`)** | **4.30x** / **5.28x** |
+| **Decode** (`B=8, S_kv=4096`) | **HIP Graph** | `21.22 ms` (`377.0 tok/s`) | `8.92 ms` (`896.4 tok/s`) | **`7.35 ms` (`1,087.7 tok/s`)** | **2.38x** / **2.89x** |
+| **Decode** (`B=8, S_kv=8192`) | **HIP Graph** | `30.69 ms` (`260.7 tok/s`) | `11.42 ms` (`700.6 tok/s`) | **`9.58 ms` (`835.4 tok/s`)** | **2.69x** / **3.20x** |
+| **PagedAttention Decode** (`B=1, S_kv=8192`, 32L) | `block_table` | `15.22 ms` | `0.96 ms` (`BF16 Paged`) | **`0.93 ms` (`FP8 Paged`)** | **15.85x** / **16.37x** |
+| **PagedAttention Decode** (`B=8, S_kv=8192`, 32L) | `block_table` | `42.43 ms` | `3.82 ms` (`BF16 Paged`) | **`3.58 ms` (`FP8 Paged`)** | **11.11x** / **11.85x** |
 
 ---
 
@@ -489,10 +490,10 @@ fused_model = FusedLlamaModel.from_hf(hf_model, fp8_weights=True, fp8_kv=True)
 ```
 
 End-to-end PyTorch MI300X (`torch.cuda.Event`) vs. `F.scaled_dot_product_attention`:
-- **Prefill BF16** (`B=2, H_q=32, H_kv=8, S=4096, D=128, causal`): `1.090 ms` (**252.1 TFLOPS**, `0.98x` vs. native C++ SDPA)
-- **Prefill FP8** (`B=2, H_q=32, H_kv=8, S=4096, D=128, causal`): `0.688 ms` (**399.6 TFLOPS**, **1.56x** faster than BF16 SDPA)
+- **Prefill BF16** (`B=2, H_q=32, H_kv=8, S=4096 / 8192, D=128, causal`): `1.057 / 3.502 ms` (**260.0 / 314.0 TFLOPS**, **1.19x–1.21x** vs. SDPA; `375.0 TFLOPS` non-causal)
+- **Prefill FP8** (`B=2, H_q=32, H_kv=8, S=4096 / 8192, D=128, causal`): `0.678 / 2.383 ms` (**405.5 / 461.5 TFLOPS**, **1.78x–1.85x** faster than BF16 SDPA; `517.5 TFLOPS` non-causal)
 - **Decode BF16** (`B=1, H_q=32, H_kv=8, S_kv=8192, D=128`): `0.056 ms` (**602.4 GB/s**, **6.65x** faster than SDPA)
-- **PagedAttention 32-Layer Decode (`S_kv=8192`, `block_size=16`)**: `B=1` `1.10 ms` BF16 (**10.79x**) / `0.99 ms` FP8 (**12.01x**); `B=8` `7.17 ms` BF16 (**1.76x**) / `5.86 ms` FP8 (**2.15x**)
+- **PagedAttention 32-Layer Decode (`S_kv=8192`, `block_size=16`)**: `B=1` `0.96 ms` BF16 (**15.85x**) / `0.93 ms` FP8 (**16.37x**); `B=8` `3.82 ms` BF16 (**11.11x**) / `3.58 ms` FP8 (**11.85x**)
 - **End-to-End Llama-3-8B Full-Fusion (`FusedLlamaModel`, `S_kv=4096 / 8192`)**:
-  - **BF16 (`W16A16`)**: Eager **157.7 / 753.4 tok/s** (`3.29x–4.31x`), HIP Graph **158.3 / 754.9 tok/s** (`4.37x` at `B=1, 8K`), **83/83 (`100%`)** greedy token match
-  - **Full FP8 (`W8A8` + `FP8 KV`, 50% Weight & KV VRAM)**: Eager **171.9 / 902.1 tok/s** (`3.74x–5.15x`), HIP Graph **188.1 / 856.8 tok/s** (`5.33x` at `B=1, 8K`), Prefill **36,459 tok/s** (`1.58x–2.06x`)
+  - **BF16 (`W16A16`)**: `B=1` **160.1 tok/s** (`3.55x` Eager) / **148.1 tok/s** (`4.39x` at 8K), `B=8` **924.4 tok/s**, **83/83 (`100%`)** greedy token match
+  - **Full FP8 (`W8A8` + `FP8 KV`, 50% Weight & KV VRAM)**: `B=1` **191.6 tok/s** (`4.07x–4.23x`) / **175.1 tok/s** (`5.28x` at 8K), `B=8` **1,095.0 tok/s** (`2.93x`), Prefill **39,816 tok/s** (`1.71x–1.72x`)
