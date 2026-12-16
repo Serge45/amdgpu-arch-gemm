@@ -1,0 +1,383 @@
+#include <torch/extension.h>
+#include <ATen/hip/HIPContext.h>
+#include <hip/hip_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+
+namespace {
+
+constexpr int kMaxDevices = 16;
+constexpr float kLog2E = 1.4426950408889634f;
+
+#define HIP_DRV_CHECK(call)                                                   \
+    do {                                                                      \
+        hipError_t err__ = (call);                                            \
+        TORCH_CHECK(                                                          \
+            err__ == hipSuccess,                                              \
+            "HIP error in amdgpu_arch_cpp_ops: ",                             \
+            hipGetErrorString(err__),                                         \
+            " (", static_cast<int>(err__), ")"                                \
+        );                                                                    \
+    } while (0)
+
+struct Fa2KernArgs {
+    uint64_t q;
+    uint64_t k;
+    uint64_t v;
+    uint64_t o;
+    uint32_t seq_q;
+    uint32_t seq_kv;
+    uint32_t num_heads_q;
+    uint32_t num_heads_kv;
+    float scale_log2e;
+    uint32_t causal;
+};
+static_assert(sizeof(Fa2KernArgs) == 56, "Fa2KernArgs must be 56 bytes");
+
+struct FdSplitKernArgs {
+    uint64_t q;
+    uint64_t k;
+    uint64_t v;
+    uint64_t po;
+    uint64_t pm;
+    uint64_t pl;
+    uint32_t seq_kv;
+    uint32_t num_heads_q;
+    uint32_t num_heads_kv;
+    uint32_t num_splits;
+    float scale_log2e;
+    float v_scale;
+};
+static_assert(sizeof(FdSplitKernArgs) == 72, "FdSplitKernArgs must be 72 bytes");
+
+struct FdReduceKernArgs {
+    uint64_t po;
+    uint64_t pm;
+    uint64_t pl;
+    uint64_t o;
+    uint32_t num_heads_q;
+    uint32_t num_splits;
+    uint32_t head_dim;
+    uint32_t pad;
+};
+static_assert(sizeof(FdReduceKernArgs) == 48, "FdReduceKernArgs must be 48 bytes");
+
+struct FdWorkspace {
+    at::Tensor po;
+    at::Tensor pm;
+    at::Tensor pl;
+};
+
+std::unordered_map<std::string, hipModule_t> g_modules;
+hipFunction_t g_fa2_funcs[kMaxDevices][2][3] = {};
+hipFunction_t g_fd_split_funcs[kMaxDevices][2][2][3] = {};
+hipFunction_t g_fd_reduce_funcs[kMaxDevices][2][2][3] = {};
+std::unordered_map<uint64_t, FdWorkspace> g_fd_workspaces;
+
+inline int head_dim_to_idx(int64_t head_dim) {
+    if (head_dim == 64) return 0;
+    if (head_dim == 128) return 1;
+    TORCH_CHECK(false, "Unsupported head_dim=", head_dim, ", expected 64 or 128");
+}
+
+inline int scalar_type_to_idx(at::ScalarType st) {
+    if (st == at::kHalf) return 0;
+    if (st == at::kBFloat16) return 1;
+    if (st == at::kFloat8_e4m3fnuz) return 2;
+    TORCH_CHECK(false, "Unsupported dtype ", st, " for amdgpu_arch ops");
+}
+
+hipModule_t load_module_cached(int dev_idx, const std::string& co_path) {
+    std::string key = std::to_string(dev_idx) + ":" + co_path;
+    auto it = g_modules.find(key);
+    if (it != g_modules.end()) {
+        return it->second;
+    }
+    hipModule_t mod = nullptr;
+    HIP_DRV_CHECK(hipModuleLoad(&mod, co_path.c_str()));
+    g_modules.emplace(std::move(key), mod);
+    return mod;
+}
+
+inline void launch_hip_func(
+    hipFunction_t fn,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t bx, uint32_t by, uint32_t bz,
+    void* args_ptr,
+    size_t args_size,
+    hipStream_t stream
+) {
+    void* extra[] = {
+        HIP_LAUNCH_PARAM_BUFFER_POINTER, args_ptr,
+        HIP_LAUNCH_PARAM_BUFFER_SIZE, &args_size,
+        HIP_LAUNCH_PARAM_END
+    };
+    HIP_DRV_CHECK(hipModuleLaunchKernel(
+        fn, gx, gy, gz, bx, by, bz, 0, stream, nullptr, extra
+    ));
+}
+
+inline int64_t choose_num_splits_cpp(int64_t batch, int64_t num_heads_q, int64_t seq_kv) {
+    constexpr int64_t candidates[] = {32, 16, 8, 4, 2, 1};
+    for (int64_t s : candidates) {
+        if ((seq_kv / s) >= 64 && (batch * num_heads_q * (s / 2)) < 512) {
+            return s;
+        }
+    }
+    return 1;
+}
+
+inline uint64_t pack_ws_key(
+    int64_t dev_idx, int64_t batch, int64_t num_heads_q, int64_t splits, int64_t head_dim
+) {
+    return (static_cast<uint64_t>(dev_idx & 0xF) << 56)
+         | (static_cast<uint64_t>(batch & 0xFFFF) << 40)
+         | (static_cast<uint64_t>(num_heads_q & 0xFFF) << 28)
+         | (static_cast<uint64_t>(splits & 0xFF) << 20)
+         | static_cast<uint64_t>(head_dim & 0xFFFFF);
+}
+
+void register_fa2_kernel(
+    int64_t dev_idx,
+    int64_t head_dim,
+    int64_t dtype_idx,
+    const std::string& co_path,
+    const std::string& kernel_name
+) {
+    TORCH_CHECK(dev_idx >= 0 && dev_idx < kMaxDevices, "Invalid dev_idx=", dev_idx);
+    TORCH_CHECK(dtype_idx >= 0 && dtype_idx < 3, "Invalid dtype_idx=", dtype_idx);
+    int d_idx = head_dim_to_idx(head_dim);
+    hipModule_t mod = load_module_cached(static_cast<int>(dev_idx), co_path);
+    hipFunction_t fn = nullptr;
+    HIP_DRV_CHECK(hipModuleGetFunction(&fn, mod, kernel_name.c_str()));
+    g_fa2_funcs[dev_idx][d_idx][dtype_idx] = fn;
+}
+
+void register_fd_kernel(
+    int64_t dev_idx,
+    int64_t head_dim,
+    int64_t q_dtype_idx,
+    int64_t kv_dtype_idx,
+    const std::string& co_path,
+    const std::string& split_name,
+    const std::string& reduce_name
+) {
+    TORCH_CHECK(dev_idx >= 0 && dev_idx < kMaxDevices, "Invalid dev_idx=", dev_idx);
+    TORCH_CHECK(q_dtype_idx >= 0 && q_dtype_idx < 2, "Invalid q_dtype_idx=", q_dtype_idx);
+    TORCH_CHECK(kv_dtype_idx >= 0 && kv_dtype_idx < 3, "Invalid kv_dtype_idx=", kv_dtype_idx);
+    int d_idx = head_dim_to_idx(head_dim);
+    hipModule_t mod = load_module_cached(static_cast<int>(dev_idx), co_path);
+    hipFunction_t fn_split = nullptr;
+    hipFunction_t fn_reduce = nullptr;
+    HIP_DRV_CHECK(hipModuleGetFunction(&fn_split, mod, split_name.c_str()));
+    HIP_DRV_CHECK(hipModuleGetFunction(&fn_reduce, mod, reduce_name.c_str()));
+    g_fd_split_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx] = fn_split;
+    g_fd_reduce_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx] = fn_reduce;
+}
+
+at::Tensor flash_attention_cuda(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    bool causal
+) {
+    TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, "Expected 4D [B, H, S, D] tensors");
+    TORCH_CHECK(q.is_cuda() && k.device() == q.device() && v.device() == q.device(),
+                "Q, K, V must be on the same GPU device");
+    TORCH_CHECK(k.scalar_type() == q.scalar_type() && v.scalar_type() == q.scalar_type(),
+                "Q, K, V dtypes must match");
+
+    const int64_t batch = q.size(0);
+    const int64_t num_heads_q = q.size(1);
+    const int64_t seq_q = q.size(2);
+    const int64_t head_dim = q.size(3);
+    const int64_t num_heads_kv = k.size(1);
+    const int64_t seq_kv = k.size(2);
+    TORCH_CHECK(k.size(0) == batch && v.size(0) == batch, "Batch mismatch");
+    TORCH_CHECK(v.size(1) == num_heads_kv && v.size(2) == seq_kv, "K/V shape mismatch");
+    TORCH_CHECK(k.size(3) == head_dim && v.size(3) == head_dim, "Head dim mismatch");
+    TORCH_CHECK(num_heads_q % num_heads_kv == 0, "num_heads_q must be divisible by num_heads_kv");
+
+    const int dev_idx = q.get_device();
+    TORCH_CHECK(dev_idx >= 0 && dev_idx < kMaxDevices, "Invalid device index");
+    const int d_idx = head_dim_to_idx(head_dim);
+    const int dt_idx = scalar_type_to_idx(q.scalar_type());
+    hipFunction_t fn = g_fa2_funcs[dev_idx][d_idx][dt_idx];
+    TORCH_CHECK(fn != nullptr, "FA2 kernel not registered for dev=", dev_idx,
+                " head_dim=", head_dim, " dtype_idx=", dt_idx);
+
+    at::Tensor q_c = q.is_contiguous() ? q : q.contiguous();
+    at::Tensor k_c = k.is_contiguous() ? k : k.contiguous();
+    at::Tensor v_c = v.is_contiguous() ? v : v.contiguous();
+    at::ScalarType out_st = (dt_idx == 2) ? at::kHalf : q.scalar_type();
+    at::Tensor o = at::empty({batch, num_heads_q, seq_q, head_dim}, q.options().dtype(out_st));
+
+    Fa2KernArgs args{
+        reinterpret_cast<uint64_t>(q_c.data_ptr()),
+        reinterpret_cast<uint64_t>(k_c.data_ptr()),
+        reinterpret_cast<uint64_t>(v_c.data_ptr()),
+        reinterpret_cast<uint64_t>(o.data_ptr()),
+        static_cast<uint32_t>(seq_q),
+        static_cast<uint32_t>(seq_kv),
+        static_cast<uint32_t>(num_heads_q),
+        static_cast<uint32_t>(num_heads_kv),
+        (1.0f / std::sqrt(static_cast<float>(head_dim))) * kLog2E,
+        static_cast<uint32_t>(causal ? 1 : 0)
+    };
+
+    hipStream_t stream = at::hip::getCurrentHIPStream(dev_idx).stream();
+    const uint32_t grid_x = static_cast<uint32_t>((seq_q + 63) / 64);
+    launch_hip_func(
+        fn,
+        grid_x, static_cast<uint32_t>(num_heads_q), static_cast<uint32_t>(batch),
+        256, 1, 1,
+        &args, sizeof(args), stream
+    );
+    return o;
+}
+
+at::Tensor launch_flash_decoding_impl(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    int kv_dtype_idx,
+    double k_scale,
+    double v_scale,
+    int64_t num_splits
+) {
+    TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, "Expected 4D [B, H, S, D] tensors");
+    TORCH_CHECK(q.is_cuda() && k.device() == q.device() && v.device() == q.device(),
+                "Q, K, V must be on the same GPU device");
+
+    const int64_t batch = q.size(0);
+    const int64_t num_heads_q = q.size(1);
+    const int64_t seq_q = q.size(2);
+    const int64_t head_dim = q.size(3);
+    const int64_t num_heads_kv = k.size(1);
+    const int64_t seq_kv = k.size(2);
+    TORCH_CHECK(seq_q == 1, "flash_decoding requires seq_q == 1");
+    TORCH_CHECK(k.size(0) == batch && v.size(0) == batch, "Batch mismatch");
+    TORCH_CHECK(v.size(1) == num_heads_kv && v.size(2) == seq_kv, "K/V shape mismatch");
+    TORCH_CHECK(k.size(3) == head_dim && v.size(3) == head_dim, "Head dim mismatch");
+    TORCH_CHECK(num_heads_q % num_heads_kv == 0, "num_heads_q must be divisible by num_heads_kv");
+
+    const int q_dt_idx = scalar_type_to_idx(q.scalar_type());
+    TORCH_CHECK(q_dt_idx == 0 || q_dt_idx == 1, "flash_decoding requires FP16 or BF16 Q");
+    if (kv_dtype_idx == 2) {
+        TORCH_CHECK(k.scalar_type() == at::kFloat8_e4m3fnuz && v.scalar_type() == at::kFloat8_e4m3fnuz,
+                    "FP8 KV flash_decoding requires float8_e4m3fnuz K/V");
+    } else {
+        TORCH_CHECK(k.scalar_type() == q.scalar_type() && v.scalar_type() == q.scalar_type(),
+                    "Q, K, V dtypes must match");
+    }
+
+    const int dev_idx = q.get_device();
+    TORCH_CHECK(dev_idx >= 0 && dev_idx < kMaxDevices, "Invalid device index");
+    const int d_idx = head_dim_to_idx(head_dim);
+    hipFunction_t fn_split = g_fd_split_funcs[dev_idx][d_idx][q_dt_idx][kv_dtype_idx];
+    hipFunction_t fn_reduce = g_fd_reduce_funcs[dev_idx][d_idx][q_dt_idx][kv_dtype_idx];
+    TORCH_CHECK(fn_split != nullptr && fn_reduce != nullptr,
+                "FlashDecoding kernel not registered for dev=", dev_idx);
+
+    const int64_t splits = (num_splits > 0) ? num_splits : choose_num_splits_cpp(batch, num_heads_q, seq_kv);
+    at::Tensor q_c = q.is_contiguous() ? q : q.contiguous();
+    at::Tensor k_c = k.is_contiguous() ? k : k.contiguous();
+    at::Tensor v_c = v.is_contiguous() ? v : v.contiguous();
+
+    uint64_t ws_key = pack_ws_key(dev_idx, batch, num_heads_q, splits, head_dim);
+    auto ws_it = g_fd_workspaces.find(ws_key);
+    if (ws_it == g_fd_workspaces.end()) {
+        auto f32_opts = q.options().dtype(at::kFloat);
+        FdWorkspace ws{
+            at::empty({batch, num_heads_q, splits, head_dim}, f32_opts),
+            at::empty({batch, num_heads_q, splits}, f32_opts),
+            at::empty({batch, num_heads_q, splits}, f32_opts)
+        };
+        ws_it = g_fd_workspaces.emplace(ws_key, std::move(ws)).first;
+    }
+    const FdWorkspace& ws = ws_it->second;
+    at::Tensor o = at::empty({batch, num_heads_q, 1, head_dim}, q.options());
+
+    hipStream_t stream = at::hip::getCurrentHIPStream(dev_idx).stream();
+    FdSplitKernArgs split_args{
+        reinterpret_cast<uint64_t>(q_c.data_ptr()),
+        reinterpret_cast<uint64_t>(k_c.data_ptr()),
+        reinterpret_cast<uint64_t>(v_c.data_ptr()),
+        reinterpret_cast<uint64_t>(ws.po.data_ptr()),
+        reinterpret_cast<uint64_t>(ws.pm.data_ptr()),
+        reinterpret_cast<uint64_t>(ws.pl.data_ptr()),
+        static_cast<uint32_t>(seq_kv),
+        static_cast<uint32_t>(num_heads_q),
+        static_cast<uint32_t>(num_heads_kv),
+        static_cast<uint32_t>(splits),
+        (1.0f / std::sqrt(static_cast<float>(head_dim))) * kLog2E * static_cast<float>(k_scale),
+        static_cast<float>(v_scale)
+    };
+    launch_hip_func(
+        fn_split,
+        static_cast<uint32_t>(splits), static_cast<uint32_t>(num_heads_q), static_cast<uint32_t>(batch),
+        256, 1, 1,
+        &split_args, sizeof(split_args), stream
+    );
+
+    FdReduceKernArgs reduce_args{
+        reinterpret_cast<uint64_t>(ws.po.data_ptr()),
+        reinterpret_cast<uint64_t>(ws.pm.data_ptr()),
+        reinterpret_cast<uint64_t>(ws.pl.data_ptr()),
+        reinterpret_cast<uint64_t>(o.data_ptr()),
+        static_cast<uint32_t>(num_heads_q),
+        static_cast<uint32_t>(splits),
+        static_cast<uint32_t>(head_dim),
+        0
+    };
+    launch_hip_func(
+        fn_reduce,
+        1, static_cast<uint32_t>(num_heads_q), static_cast<uint32_t>(batch),
+        64, 1, 1,
+        &reduce_args, sizeof(reduce_args), stream
+    );
+    return o;
+}
+
+at::Tensor flash_decoding_cuda(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    int64_t num_splits
+) {
+    int kv_dt_idx = scalar_type_to_idx(q.scalar_type());
+    return launch_flash_decoding_impl(q, k, v, kv_dt_idx, 1.0, 1.0, num_splits);
+}
+
+at::Tensor flash_decoding_fp8_kv_cuda(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    double k_scale,
+    double v_scale,
+    int64_t num_splits
+) {
+    return launch_flash_decoding_impl(q, k, v, 2, k_scale, v_scale, num_splits);
+}
+
+}  // namespace
+
+TORCH_LIBRARY(amdgpu_arch, m) {
+    m.def("flash_attention(Tensor q, Tensor k, Tensor v, bool causal=False) -> Tensor");
+    m.def("flash_decoding(Tensor q, Tensor k, Tensor v, int num_splits=0) -> Tensor");
+    m.def("flash_decoding_fp8_kv(Tensor q, Tensor k, Tensor v, float k_scale=1.0, float v_scale=1.0, int num_splits=0) -> Tensor");
+}
+
+TORCH_LIBRARY_IMPL(amdgpu_arch, CUDA, m) {
+    m.impl("flash_attention", &flash_attention_cuda);
+    m.impl("flash_decoding", &flash_decoding_cuda);
+    m.impl("flash_decoding_fp8_kv", &flash_decoding_fp8_kv_cuda);
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("register_fa2_kernel", &register_fa2_kernel, "Register compiled FA2 .co kernel");
+    m.def("register_fd_kernel", &register_fd_kernel, "Register compiled FlashDecoding .co kernels");
+}

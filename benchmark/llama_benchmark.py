@@ -28,6 +28,8 @@ def amdgpu_arch_attention_forward(
     seq_q = query.shape[2]
     causal = (seq_q > 1) if is_causal is None else bool(is_causal)
     attn_output = pytorch_ext.attention(query, key, value, causal=causal)
+    if seq_q == 1:
+        return attn_output.view(query.shape[0], 1, query.shape[1], query.shape[3]), None
     return attn_output.transpose(1, 2).contiguous(), None
 
 
@@ -47,7 +49,7 @@ def amdgpu_arch_fp8_kv_attention_forward(
     attn_output = pytorch_ext.flash_decoding_fp8_kv(
         query, key, value, k_scale=k_scale, v_scale=v_scale
     )
-    return attn_output.transpose(1, 2).contiguous(), None
+    return attn_output.view(query.shape[0], 1, query.shape[1], query.shape[3]), None
 
 
 def set_attn_impl(model: torch.nn.Module, impl: str) -> None:

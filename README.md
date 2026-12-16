@@ -307,7 +307,9 @@ amdgpu-arch-gemm/
 │   └── gcn_virtual_machine.py # Python-based GCN instruction emulator & simulator
 ├── pytorch_ext/
 │   ├── __init__.py            # Public PyTorch attention API exports
-│   ├── hip_driver.py          # Zero-build ctypes libamdhip64.so module/launch wrapper
+│   ├── csrc/
+│   │   └── amdgpu_arch_ops.cpp # Thin C++ TORCH_LIBRARY dispatch & workspace cache
+│   ├── hip_driver.py          # Zero-build ctypes libamdhip64.so fallback wrapper
 │   └── ops.py                 # torch.library custom ops, FakeTensor & .co disk cache
 ├── runner/
 │   ├── Utils/                 # TOML and buffer helper headers for HIP
@@ -434,6 +436,7 @@ End-to-end PyTorch MI300X (`torch.cuda.Event`) vs. `F.scaled_dot_product_attenti
 - **Prefill BF16** (`B=2, H_q=32, H_kv=8, S=4096, D=128, causal`): `1.090 ms` (**252.1 TFLOPS**, `0.98x` vs. native C++ SDPA)
 - **Prefill FP8** (`B=2, H_q=32, H_kv=8, S=4096, D=128, causal`): `0.688 ms` (**399.6 TFLOPS**, **1.56x** faster than BF16 SDPA)
 - **Decode BF16** (`B=1, H_q=32, H_kv=8, S_kv=8192, D=128`): `0.056 ms` (**602.4 GB/s**, **6.65x** faster than SDPA)
-- **End-to-End Llama-3-8B HIP Graph Decode** (`StaticCache`, `S_kv=8192`):
-  - **BF16 KV (`B=1 / B=8`)**: **3.09x** (`117.0 tok/s` vs `37.9 tok/s`) / **1.58x** (`473.0 tok/s` vs `299.6 tok/s`)
-  - **FP8 `E4M3FNUZ` KV (`B=1 / B=8`, 50% KV-Cache VRAM)**: **2.71x** (`102.0 tok/s`) / **1.57x** (`474.0 tok/s`, **1.34x** faster isolated attention vs BF16 KV)
+- **End-to-End Llama-3-8B Decode (`S_kv=4096 / 8192`)**:
+  - **Eager Mode (C++ `TORCH_LIBRARY`)**: **1.01x – 1.07x** (`B=1`, `50.6 – 51.6 tok/s`) / **1.05x – 1.19x** (`B=8`, `416.3 – 279.9 tok/s`) vs. PyTorch SDPA
+  - **HIP Graph BF16 KV (`B=1 / B=8`, `S_kv=8192`)**: **2.97x–3.09x** (`110–117 tok/s` vs `37–38 tok/s`) / **1.53x–1.58x** (`464–473 tok/s` vs `300–302 tok/s`)
+  - **HIP Graph FP8 `E4M3FNUZ` KV (`B=1 / B=8`, `S_kv=8192`, 50% KV-Cache VRAM)**: **2.69x–2.71x** (`102 tok/s`) / **1.57x** (`474.5 tok/s`, **1.26x–1.34x** faster isolated attention vs BF16 KV)

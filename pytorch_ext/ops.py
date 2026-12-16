@@ -209,6 +209,44 @@ if torch is not None:
         torch.float16: DataType.FP16,
         torch.bfloat16: DataType.BF16,
     }
+    _CPP_DTYPE_IDX: dict[torch.dtype, int] = {
+        torch.float16: 0,
+        torch.bfloat16: 1,
+    }
+    if hasattr(torch, "float8_e4m3fnuz"):
+        _CPP_DTYPE_IDX[torch.float8_e4m3fnuz] = 2
+
+    _CPP_EXT = None
+    _CPP_REGISTERED_FA2: set[tuple[int, int, torch.dtype]] = set()
+    _CPP_REGISTERED_FD: set[tuple[int, int, torch.dtype, torch.dtype]] = set()
+    if (
+        os.environ.get("AMDGPU_ARCH_DISABLE_CPP_EXT") != "1"
+        and os.path.isfile("/opt/rocm/include/hip/hip_runtime.h")
+        and torch.cuda.is_available()
+    ):
+        from torch.utils.cpp_extension import load as _load_cpp_ext
+
+        _cpp_src = os.path.join(os.path.dirname(__file__), "csrc", "amdgpu_arch_ops.cpp")
+        _cpp_build_dir = os.path.join(get_cache_dir(), "cpp_ext")
+        os.makedirs(_cpp_build_dir, exist_ok=True)
+        _torch_lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
+        _CPP_EXT = _load_cpp_ext(
+            name="amdgpu_arch_cpp_ops",
+            sources=[_cpp_src],
+            build_directory=_cpp_build_dir,
+            extra_cflags=["-O3", "-D__HIP_PLATFORM_AMD__"],
+            extra_include_paths=["/opt/rocm/include"],
+            extra_ldflags=[
+                "-L/opt/rocm/lib",
+                "-lamdhip64",
+                f"-L{_torch_lib_dir}",
+                "-lc10_hip",
+                "-ltorch_hip",
+            ],
+            with_cuda=False,
+            verbose=False,
+        )
+
     _FD_WORKSPACE_CACHE: dict[
         tuple[int, int, int, int, int],
         Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
@@ -258,198 +296,28 @@ if torch is not None:
             raise ValueError(f"flash_decoding requires seq_q == 1, got {seq_q}")
         return batch, num_heads_q, num_heads_kv, seq_q, seq_kv, head_dim
 
-    @torch.library.custom_op("amdgpu_arch::flash_attention", mutates_args=())
-    def _flash_attention_op(
-        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bool = False
-    ) -> torch.Tensor:
-        if q.dtype not in _FA2_DTYPE_MAP:
-            raise ValueError(
-                f"Unsupported dtype={q.dtype} for flash_attention; expected FP16, BF16, or FP8 E4M3FNUZ"
-            )
-        if not q.is_cuda:
-            raise ValueError(f"flash_attention requires a GPU tensor, got {q.device}")
-        batch, num_heads_q, num_heads_kv, seq_q, seq_kv, head_dim = (
-            _validate_attention_tensors(q, k, v, require_decode=False)
-        )
-        data_type, out_dtype = _FA2_DTYPE_MAP[q.dtype]
-
-        q_c = q.contiguous()
-        k_c = k.contiguous()
-        v_c = v.contiguous()
-        o = torch.empty((batch, num_heads_q, seq_q, head_dim), device=q.device, dtype=out_dtype)
-
-        block_r = 64
-        block_c = 64
-        co_path, kernel_name = get_or_compile_fa2_co(
-            head_dim=head_dim, dtype=data_type, block_r=block_r, block_c=block_c
-        )
-        dev_idx = q.device.index if q.device.index is not None else 0
-        fn = get_kernel_function(co_path, kernel_name, device_idx=dev_idx)
-
-        scale_log2e = (1.0 / math.sqrt(head_dim)) * math.log2(math.e)
-        kernargs = pack_fa2_kernargs(
-            q_c.data_ptr(),
-            k_c.data_ptr(),
-            v_c.data_ptr(),
-            o.data_ptr(),
-            seq_q,
-            seq_kv,
-            num_heads_q,
-            num_heads_kv,
-            scale_log2e,
-            causal,
-        )
-        stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
-        grid = ((seq_q + block_r - 1) // block_r, num_heads_q, batch)
-        block = ((block_r // 16) * 64, 1, 1)
-        launch_kernel(fn, grid=grid, block=block, kernargs=kernargs, stream_ptr=stream_ptr)
-        return o
-
-    @_flash_attention_op.register_fake
-    def _(
+    def _fake_flash_attention(
         q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bool = False
     ) -> torch.Tensor:
         if q.dtype not in _FA2_DTYPE_MAP:
             raise ValueError(f"Unsupported dtype={q.dtype} for flash_attention")
         _validate_attention_tensors(q, k, v, require_decode=False)
+        if _CPP_EXT is not None and q.device.type == "cuda":
+            _ensure_cpp_fa2_registered(q)
         _, out_dtype = _FA2_DTYPE_MAP[q.dtype]
         return torch.empty_like(q, dtype=out_dtype)
 
-    def _launch_flash_decoding(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        kv_data_type: DataType,
-        k_scale: float,
-        v_scale: float,
-        num_splits: int,
-    ) -> torch.Tensor:
-        if q.dtype not in _FD_DTYPE_MAP:
-            raise ValueError(
-                f"Unsupported dtype={q.dtype} for flash_decoding; expected FP16 or BF16"
-            )
-        if not q.is_cuda:
-            raise ValueError(f"flash_decoding requires a GPU tensor, got {q.device}")
-        batch, num_heads_q, num_heads_kv, _, seq_kv, head_dim = (
-            _validate_attention_tensors(
-                q, k, v, require_decode=True, allow_kv_fp8=(kv_data_type == DataType.FP8)
-            )
-        )
-        data_type = _FD_DTYPE_MAP[q.dtype]
-
-        splits = num_splits if num_splits > 0 else choose_num_splits(batch, num_heads_q, seq_kv)
-        q_c = q.contiguous()
-        k_c = k.contiguous()
-        v_c = v.contiguous()
-
-        dev_idx = q.device.index if q.device.index is not None else 0
-        ws_key = (dev_idx, batch, num_heads_q, splits, head_dim)
-        ws = _FD_WORKSPACE_CACHE.get(ws_key)
-        if ws is None:
-            partial_o = torch.empty(
-                (batch, num_heads_q, splits, head_dim), device=q.device, dtype=torch.float32
-            )
-            partial_m = torch.empty(
-                (batch, num_heads_q, splits), device=q.device, dtype=torch.float32
-            )
-            partial_l = torch.empty(
-                (batch, num_heads_q, splits), device=q.device, dtype=torch.float32
-            )
-            ws = (partial_o, partial_m, partial_l)
-            _FD_WORKSPACE_CACHE[ws_key] = ws
-        else:
-            partial_o, partial_m, partial_l = ws
-        o = torch.empty((batch, num_heads_q, 1, head_dim), device=q.device, dtype=q.dtype)
-
-        num_waves = 4
-        co_path, split_name, reduce_name = get_or_compile_fd_co(
-            head_dim=head_dim,
-            dtype=data_type,
-            kv_dtype=kv_data_type,
-            num_waves=num_waves,
-        )
-        fn_split = get_kernel_function(co_path, split_name, device_idx=dev_idx)
-        fn_reduce = get_kernel_function(co_path, reduce_name, device_idx=dev_idx)
-
-        scale_log2e = (1.0 / math.sqrt(head_dim)) * math.log2(math.e) * k_scale
-        stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
-
-        split_args = pack_fd_split_kernargs(
-            q_c.data_ptr(),
-            k_c.data_ptr(),
-            v_c.data_ptr(),
-            partial_o.data_ptr(),
-            partial_m.data_ptr(),
-            partial_l.data_ptr(),
-            seq_kv,
-            num_heads_q,
-            num_heads_kv,
-            splits,
-            scale_log2e,
-            v_scale=v_scale,
-        )
-        launch_kernel(
-            fn_split,
-            grid=(splits, num_heads_q, batch),
-            block=(num_waves * 64, 1, 1),
-            kernargs=split_args,
-            stream_ptr=stream_ptr,
-        )
-
-        reduce_args = pack_fd_reduce_kernargs(
-            partial_o.data_ptr(),
-            partial_m.data_ptr(),
-            partial_l.data_ptr(),
-            o.data_ptr(),
-            num_heads_q,
-            splits,
-            head_dim,
-        )
-        launch_kernel(
-            fn_reduce,
-            grid=(1, num_heads_q, batch),
-            block=(64, 1, 1),
-            kernargs=reduce_args,
-            stream_ptr=stream_ptr,
-        )
-        return o
-
-    @torch.library.custom_op("amdgpu_arch::flash_decoding", mutates_args=())
-    def _flash_decoding_op(
-        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_splits: int = 0
-    ) -> torch.Tensor:
-        if q.dtype not in _FD_DTYPE_MAP:
-            raise ValueError(
-                f"Unsupported dtype={q.dtype} for flash_decoding; expected FP16 or BF16"
-            )
-        return _launch_flash_decoding(
-            q, k, v, kv_data_type=_FD_DTYPE_MAP[q.dtype], k_scale=1.0, v_scale=1.0, num_splits=num_splits
-        )
-
-    @_flash_decoding_op.register_fake
-    def _(
+    def _fake_flash_decoding(
         q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_splits: int = 0
     ) -> torch.Tensor:
         if q.dtype not in _FD_DTYPE_MAP:
             raise ValueError(f"Unsupported dtype={q.dtype} for flash_decoding")
         _validate_attention_tensors(q, k, v, require_decode=True)
+        if _CPP_EXT is not None and q.device.type == "cuda":
+            _ensure_cpp_fd_registered(q, q.dtype, _FD_DTYPE_MAP[q.dtype])
         return torch.empty_like(q)
 
-    @torch.library.custom_op("amdgpu_arch::flash_decoding_fp8_kv", mutates_args=())
-    def _flash_decoding_fp8_kv_op(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        k_scale: float = 1.0,
-        v_scale: float = 1.0,
-        num_splits: int = 0,
-    ) -> torch.Tensor:
-        return _launch_flash_decoding(
-            q, k, v, kv_data_type=DataType.FP8, k_scale=k_scale, v_scale=v_scale, num_splits=num_splits
-        )
-
-    @_flash_decoding_fp8_kv_op.register_fake
-    def _(
+    def _fake_flash_decoding_fp8_kv(
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
@@ -460,18 +328,258 @@ if torch is not None:
         if q.dtype not in _FD_DTYPE_MAP:
             raise ValueError(f"Unsupported Q dtype={q.dtype} for flash_decoding_fp8_kv")
         _validate_attention_tensors(q, k, v, require_decode=True, allow_kv_fp8=True)
+        if _CPP_EXT is not None and q.device.type == "cuda":
+            _ensure_cpp_fd_registered(q, k.dtype, DataType.FP8)
         return torch.empty_like(q)
+
+    if _CPP_EXT is not None:
+        torch.library.register_fake("amdgpu_arch::flash_attention", _fake_flash_attention)
+        torch.library.register_fake("amdgpu_arch::flash_decoding", _fake_flash_decoding)
+        torch.library.register_fake(
+            "amdgpu_arch::flash_decoding_fp8_kv", _fake_flash_decoding_fp8_kv
+        )
+    else:
+
+        @torch.library.custom_op("amdgpu_arch::flash_attention", mutates_args=())
+        def _flash_attention_op(
+            q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bool = False
+        ) -> torch.Tensor:
+            if q.dtype not in _FA2_DTYPE_MAP:
+                raise ValueError(
+                    f"Unsupported dtype={q.dtype} for flash_attention; expected FP16, BF16, or FP8 E4M3FNUZ"
+                )
+            if not q.is_cuda:
+                raise ValueError(f"flash_attention requires a GPU tensor, got {q.device}")
+            batch, num_heads_q, num_heads_kv, seq_q, seq_kv, head_dim = (
+                _validate_attention_tensors(q, k, v, require_decode=False)
+            )
+            data_type, out_dtype = _FA2_DTYPE_MAP[q.dtype]
+
+            q_c = q.contiguous()
+            k_c = k.contiguous()
+            v_c = v.contiguous()
+            o = torch.empty(
+                (batch, num_heads_q, seq_q, head_dim), device=q.device, dtype=out_dtype
+            )
+
+            block_r = 64
+            block_c = 64
+            co_path, kernel_name = get_or_compile_fa2_co(
+                head_dim=head_dim, dtype=data_type, block_r=block_r, block_c=block_c
+            )
+            dev_idx = q.device.index if q.device.index is not None else 0
+            fn = get_kernel_function(co_path, kernel_name, device_idx=dev_idx)
+
+            scale_log2e = (1.0 / math.sqrt(head_dim)) * math.log2(math.e)
+            kernargs = pack_fa2_kernargs(
+                q_c.data_ptr(),
+                k_c.data_ptr(),
+                v_c.data_ptr(),
+                o.data_ptr(),
+                seq_q,
+                seq_kv,
+                num_heads_q,
+                num_heads_kv,
+                scale_log2e,
+                causal,
+            )
+            stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
+            grid = ((seq_q + block_r - 1) // block_r, num_heads_q, batch)
+            block = ((block_r // 16) * 64, 1, 1)
+            launch_kernel(
+                fn, grid=grid, block=block, kernargs=kernargs, stream_ptr=stream_ptr
+            )
+            return o
+
+        _flash_attention_op.register_fake(_fake_flash_attention)
+
+        def _launch_flash_decoding(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            kv_data_type: DataType,
+            k_scale: float,
+            v_scale: float,
+            num_splits: int,
+        ) -> torch.Tensor:
+            if q.dtype not in _FD_DTYPE_MAP:
+                raise ValueError(
+                    f"Unsupported dtype={q.dtype} for flash_decoding; expected FP16 or BF16"
+                )
+            if not q.is_cuda:
+                raise ValueError(f"flash_decoding requires a GPU tensor, got {q.device}")
+            batch, num_heads_q, num_heads_kv, _, seq_kv, head_dim = (
+                _validate_attention_tensors(
+                    q, k, v, require_decode=True, allow_kv_fp8=(kv_data_type == DataType.FP8)
+                )
+            )
+            data_type = _FD_DTYPE_MAP[q.dtype]
+
+            splits = (
+                num_splits if num_splits > 0 else choose_num_splits(batch, num_heads_q, seq_kv)
+            )
+            q_c = q.contiguous()
+            k_c = k.contiguous()
+            v_c = v.contiguous()
+
+            dev_idx = q.device.index if q.device.index is not None else 0
+            ws_key = (dev_idx, batch, num_heads_q, splits, head_dim)
+            ws = _FD_WORKSPACE_CACHE.get(ws_key)
+            if ws is None:
+                partial_o = torch.empty(
+                    (batch, num_heads_q, splits, head_dim), device=q.device, dtype=torch.float32
+                )
+                partial_m = torch.empty(
+                    (batch, num_heads_q, splits), device=q.device, dtype=torch.float32
+                )
+                partial_l = torch.empty(
+                    (batch, num_heads_q, splits), device=q.device, dtype=torch.float32
+                )
+                ws = (partial_o, partial_m, partial_l)
+                _FD_WORKSPACE_CACHE[ws_key] = ws
+            else:
+                partial_o, partial_m, partial_l = ws
+            o = torch.empty((batch, num_heads_q, 1, head_dim), device=q.device, dtype=q.dtype)
+
+            num_waves = 4
+            co_path, split_name, reduce_name = get_or_compile_fd_co(
+                head_dim=head_dim,
+                dtype=data_type,
+                kv_dtype=kv_data_type,
+                num_waves=num_waves,
+            )
+            fn_split = get_kernel_function(co_path, split_name, device_idx=dev_idx)
+            fn_reduce = get_kernel_function(co_path, reduce_name, device_idx=dev_idx)
+
+            scale_log2e = (1.0 / math.sqrt(head_dim)) * math.log2(math.e) * k_scale
+            stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
+
+            split_args = pack_fd_split_kernargs(
+                q_c.data_ptr(),
+                k_c.data_ptr(),
+                v_c.data_ptr(),
+                partial_o.data_ptr(),
+                partial_m.data_ptr(),
+                partial_l.data_ptr(),
+                seq_kv,
+                num_heads_q,
+                num_heads_kv,
+                splits,
+                scale_log2e,
+                v_scale=v_scale,
+            )
+            launch_kernel(
+                fn_split,
+                grid=(splits, num_heads_q, batch),
+                block=(num_waves * 64, 1, 1),
+                kernargs=split_args,
+                stream_ptr=stream_ptr,
+            )
+
+            reduce_args = pack_fd_reduce_kernargs(
+                partial_o.data_ptr(),
+                partial_m.data_ptr(),
+                partial_l.data_ptr(),
+                o.data_ptr(),
+                num_heads_q,
+                splits,
+                head_dim,
+            )
+            launch_kernel(
+                fn_reduce,
+                grid=(1, num_heads_q, batch),
+                block=(64, 1, 1),
+                kernargs=reduce_args,
+                stream_ptr=stream_ptr,
+            )
+            return o
+
+        @torch.library.custom_op("amdgpu_arch::flash_decoding", mutates_args=())
+        def _flash_decoding_op(
+            q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_splits: int = 0
+        ) -> torch.Tensor:
+            if q.dtype not in _FD_DTYPE_MAP:
+                raise ValueError(
+                    f"Unsupported dtype={q.dtype} for flash_decoding; expected FP16 or BF16"
+                )
+            return _launch_flash_decoding(
+                q,
+                k,
+                v,
+                kv_data_type=_FD_DTYPE_MAP[q.dtype],
+                k_scale=1.0,
+                v_scale=1.0,
+                num_splits=num_splits,
+            )
+
+        _flash_decoding_op.register_fake(_fake_flash_decoding)
+
+        @torch.library.custom_op("amdgpu_arch::flash_decoding_fp8_kv", mutates_args=())
+        def _flash_decoding_fp8_kv_op(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            k_scale: float = 1.0,
+            v_scale: float = 1.0,
+            num_splits: int = 0,
+        ) -> torch.Tensor:
+            return _launch_flash_decoding(
+                q,
+                k,
+                v,
+                kv_data_type=DataType.FP8,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                num_splits=num_splits,
+            )
+
+        _flash_decoding_fp8_kv_op.register_fake(_fake_flash_decoding_fp8_kv)
+
+    def _ensure_cpp_fa2_registered(q: torch.Tensor) -> None:
+        dev_idx = q.device.index if q.device.index is not None else 0
+        head_dim = q.shape[3]
+        key = (dev_idx, head_dim, q.dtype)
+        if key not in _CPP_REGISTERED_FA2:
+            data_type, _ = _FA2_DTYPE_MAP[q.dtype]
+            co_path, kernel_name = get_or_compile_fa2_co(head_dim=head_dim, dtype=data_type)
+            _CPP_EXT.register_fa2_kernel(
+                dev_idx, head_dim, _CPP_DTYPE_IDX[q.dtype], co_path, kernel_name
+            )
+            _CPP_REGISTERED_FA2.add(key)
+
+    def _ensure_cpp_fd_registered(q: torch.Tensor, kv_dtype: torch.dtype, kv_data_type: DataType) -> None:
+        dev_idx = q.device.index if q.device.index is not None else 0
+        head_dim = q.shape[3]
+        key = (dev_idx, head_dim, q.dtype, kv_dtype)
+        if key not in _CPP_REGISTERED_FD:
+            co_path, split_name, reduce_name = get_or_compile_fd_co(
+                head_dim=head_dim, dtype=_FD_DTYPE_MAP[q.dtype], kv_dtype=kv_data_type
+            )
+            _CPP_EXT.register_fd_kernel(
+                dev_idx,
+                head_dim,
+                _CPP_DTYPE_IDX[q.dtype],
+                _CPP_DTYPE_IDX[kv_dtype],
+                co_path,
+                split_name,
+                reduce_name,
+            )
+            _CPP_REGISTERED_FD.add(key)
 
     def flash_attention(
         q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bool = False
     ) -> torch.Tensor:
         """FlashAttention-2 Forward custom op for [B, H, S, D] tensors."""
+        if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
+            _ensure_cpp_fa2_registered(q)
         return torch.ops.amdgpu_arch.flash_attention(q, k, v, causal)
 
     def flash_decoding(
         q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_splits: int = 0
     ) -> torch.Tensor:
         """Two-Pass Split-KV FlashDecoding custom op for [B, H, 1, D] queries."""
+        if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
+            _ensure_cpp_fd_registered(q, q.dtype, _FD_DTYPE_MAP[q.dtype])
         return torch.ops.amdgpu_arch.flash_decoding(q, k, v, num_splits)
 
     def flash_decoding_fp8_kv(
@@ -483,6 +591,8 @@ if torch is not None:
         num_splits: int = 0,
     ) -> torch.Tensor:
         """Two-Pass Split-KV FlashDecoding with FP8 E4M3FNUZ KV-Cache."""
+        if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
+            _ensure_cpp_fd_registered(q, k.dtype, DataType.FP8)
         return torch.ops.amdgpu_arch.flash_decoding_fp8_kv(
             q, k, v, k_scale, v_scale, num_splits
         )
