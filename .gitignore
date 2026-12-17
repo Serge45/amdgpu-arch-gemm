@@ -5,6 +5,7 @@ venv
 *.o
 *.co
 *.toml
+!pyproject.toml
 .pytest_cache
 **/__pycache__
 .antigravitycli
