@@ -93,6 +93,9 @@ std::unordered_map<std::string, hipModule_t> g_modules;
 hipFunction_t g_fa2_funcs[kMaxDevices][2][3] = {};
 int g_fa2_block_r[kMaxDevices][2][3] = {};
 int g_fa2_block_x[kMaxDevices][2][3] = {};
+hipFunction_t g_fa2_small_funcs[kMaxDevices][2][3] = {};
+int g_fa2_small_block_r[kMaxDevices][2][3] = {};
+int g_fa2_small_block_x[kMaxDevices][2][3] = {};
 hipFunction_t g_fd_split_funcs[kMaxDevices][2][2][3][2] = {};
 hipFunction_t g_fd_reduce_funcs[kMaxDevices][2][2][3][2] = {};
 hipFunction_t g_fd_paged_split_funcs[kMaxDevices][2][2][3][2] = {};
@@ -180,6 +183,26 @@ void register_fa2_kernel(
     g_fa2_funcs[dev_idx][d_idx][dtype_idx] = fn;
     g_fa2_block_r[dev_idx][d_idx][dtype_idx] = static_cast<int>(block_r);
     g_fa2_block_x[dev_idx][d_idx][dtype_idx] = static_cast<int>(block_x);
+}
+
+void register_fa2_small_kernel(
+    int64_t dev_idx,
+    int64_t head_dim,
+    int64_t dtype_idx,
+    int64_t block_r,
+    int64_t block_x,
+    const std::string& co_path,
+    const std::string& kernel_name
+) {
+    TORCH_CHECK(dev_idx >= 0 && dev_idx < kMaxDevices, "Invalid dev_idx=", dev_idx);
+    TORCH_CHECK(dtype_idx >= 0 && dtype_idx < 3, "Invalid dtype_idx=", dtype_idx);
+    int d_idx = head_dim_to_idx(head_dim);
+    hipModule_t mod = load_module_cached(static_cast<int>(dev_idx), co_path);
+    hipFunction_t fn = nullptr;
+    HIP_DRV_CHECK(hipModuleGetFunction(&fn, mod, kernel_name.c_str()));
+    g_fa2_small_funcs[dev_idx][d_idx][dtype_idx] = fn;
+    g_fa2_small_block_r[dev_idx][d_idx][dtype_idx] = static_cast<int>(block_r);
+    g_fa2_small_block_x[dev_idx][d_idx][dtype_idx] = static_cast<int>(block_x);
 }
 
 inline int gqa_group_to_idx(int64_t gqa_group_size) {
@@ -287,8 +310,17 @@ at::Tensor flash_attention_cuda(
     };
 
     hipStream_t stream = at::hip::getCurrentHIPStream(dev_idx).stream();
-    const int64_t block_r = g_fa2_block_r[dev_idx][d_idx][dt_idx] > 0 ? g_fa2_block_r[dev_idx][d_idx][dt_idx] : 64;
-    const int64_t block_x = g_fa2_block_x[dev_idx][d_idx][dt_idx] > 0 ? g_fa2_block_x[dev_idx][d_idx][dt_idx] : 256;
+    int64_t block_r = g_fa2_block_r[dev_idx][d_idx][dt_idx] > 0 ? g_fa2_block_r[dev_idx][d_idx][dt_idx] : 64;
+    int64_t block_x = g_fa2_block_x[dev_idx][d_idx][dt_idx] > 0 ? g_fa2_block_x[dev_idx][d_idx][dt_idx] : 256;
+    if (causal && g_fa2_small_funcs[dev_idx][d_idx][dt_idx] != nullptr) {
+        const int64_t large_wgs = batch * num_heads_q * ((seq_q + block_r - 1) / block_r);
+        const int64_t wg_thresh = (dt_idx == 2) ? 1024 : 512;
+        if (large_wgs <= wg_thresh) {
+            fn = g_fa2_small_funcs[dev_idx][d_idx][dt_idx];
+            block_r = g_fa2_small_block_r[dev_idx][d_idx][dt_idx];
+            block_x = g_fa2_small_block_x[dev_idx][d_idx][dt_idx];
+        }
+    }
     const uint32_t num_q_blks = static_cast<uint32_t>((seq_q + block_r - 1) / block_r);
     launch_hip_func(
         fn,
@@ -561,6 +593,7 @@ TORCH_LIBRARY_IMPL(amdgpu_arch, CUDA, m) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("register_fa2_kernel", &register_fa2_kernel, "Register compiled FA2 .co kernel");
+    m.def("register_fa2_small_kernel", &register_fa2_small_kernel, "Register small-grid FA2 .co kernel");
     m.def("register_fd_kernel", &register_fd_kernel, "Register compiled FlashDecoding .co kernels");
     m.def("register_fd_paged_kernel", &register_fd_paged_kernel, "Register compiled Paged FlashDecoding .co kernels");
 }

@@ -67,7 +67,7 @@ class FlashAttentionConfig:
 
     @property
     def use_separate_lds(self) -> bool:
-        return self.dtype == DataType.FP8 or self.ping_pong
+        return (self.dtype == DataType.FP8 and self.block_c <= 64) or self.ping_pong
 
     @property
     def use_xor_swizzle(self) -> bool:
@@ -1589,7 +1589,7 @@ def flash_attention_fwd(
 
         if cfg.ping_pong:
             context.s_barrier()
-        else:
+        elif cfg.use_separate_lds:
             context.comment("Transpose V into separate LDS_V and prefetch next K")
             emit_lds_write_v_transposed(do_barrier=False)
             context.s_add_i32(Sgpr(s_kv_next), Sgpr(s_kv_start), cfg.block_c)
@@ -1741,7 +1741,17 @@ def flash_attention_fwd(
             emit_global_load_kv(s_srd_k, s_kv_next)
             context.label(lbl("skip_next_k"))
             context.label(lbl("pp_b_after_sm"))
-        context.s_barrier()
+            context.s_barrier()
+        elif cfg.use_separate_lds:
+            context.s_barrier()
+        else:
+            context.s_barrier()
+            emit_lds_write_v_transposed()
+            context.s_add_i32(Sgpr(s_kv_next), Sgpr(s_kv_start), cfg.block_c)
+            context.s_cmp_lt_u32(Sgpr(s_kv_next), Sgpr(s_kv_limit))
+            context.s_cbranch_scc0(lbl("skip_next_k"))
+            emit_global_load_kv(s_srd_k, s_kv_next)
+            context.label(lbl("skip_next_k"))
 
         # MFMA2: O^T += V^T @ P^T (FP8 16x16x32, 4-deep LDS ring)
         context.comment("MFMA2 FP8: O^T += V^T @ P^T (4-deep LDS ring)")
@@ -1763,6 +1773,9 @@ def flash_attention_fwd(
             ring_vgpr_base=v_s_vals[0] if num_c_blks >= 2 else None,
         )
         context.s_setprio(0)
+
+        if not cfg.use_separate_lds:
+            context.s_barrier()
 
         context.s_mov_b32(Sgpr(s_kv_start), Sgpr(s_kv_next))
         context.s_cmp_lt_u32(Sgpr(s_kv_start), Sgpr(s_kv_limit))

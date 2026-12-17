@@ -497,6 +497,12 @@ if torch is not None:
             )
 
             block_r, block_c, q_tiles_per_wave = choose_fa2_tile(head_dim, data_type)
+            if causal and head_dim == 128:
+                large_wgs = batch * num_heads_q * ((seq_q + block_r - 1) // block_r)
+                if data_type in (DataType.FP16, DataType.BF16) and large_wgs <= 512:
+                    block_r, block_c, q_tiles_per_wave = 64, 64, 1
+                elif data_type == DataType.FP8 and large_wgs <= 1024:
+                    block_r, block_c, q_tiles_per_wave = 128, 128, 2
             co_path, kernel_name = get_or_compile_fa2_co(
                 head_dim=head_dim,
                 dtype=data_type,
@@ -745,6 +751,28 @@ if torch is not None:
             _CPP_EXT.register_fa2_kernel(
                 dev_idx, head_dim, _CPP_DTYPE_IDX[q.dtype], block_r, block_x, co_path, kernel_name
             )
+            if head_dim == 128 and data_type in (DataType.FP16, DataType.BF16):
+                sm_co, sm_name = get_or_compile_fa2_co(
+                    head_dim=head_dim,
+                    dtype=data_type,
+                    block_r=64,
+                    block_c=64,
+                    q_tiles_per_wave=1,
+                )
+                _CPP_EXT.register_fa2_small_kernel(
+                    dev_idx, head_dim, _CPP_DTYPE_IDX[q.dtype], 64, 256, sm_co, sm_name
+                )
+            elif head_dim == 128 and data_type == DataType.FP8:
+                sm_co, sm_name = get_or_compile_fa2_co(
+                    head_dim=head_dim,
+                    dtype=data_type,
+                    block_r=128,
+                    block_c=128,
+                    q_tiles_per_wave=2,
+                )
+                _CPP_EXT.register_fa2_small_kernel(
+                    dev_idx, head_dim, _CPP_DTYPE_IDX[q.dtype], 128, 256, sm_co, sm_name
+                )
             _CPP_REGISTERED_FA2.add(key)
 
     def _ensure_cpp_fd_registered(
