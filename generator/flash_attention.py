@@ -38,8 +38,8 @@ class FlashAttentionConfig:
     ping_pong: bool = False
 
     def __post_init__(self) -> None:
-        if self.head_dim not in (64, 128):
-            raise ValueError(f"Unsupported head_dim={self.head_dim}, expected 64 or 128")
+        if self.head_dim not in (64, 128, 256):
+            raise ValueError(f"Unsupported head_dim={self.head_dim}, expected 64, 128, or 256")
         if self.q_tiles_per_wave not in (1, 2):
             raise ValueError(f"q_tiles_per_wave must be 1 or 2, got {self.q_tiles_per_wave}")
         if self.block_r % (16 * self.q_tiles_per_wave) != 0 or self.block_r <= 0:
@@ -112,7 +112,7 @@ class FlashAttentionConfig:
 
 
 def default_fa2_arguments() -> FunctionArgumentList:
-    """Standard 64-byte kernarg ABI for FlashAttention-2 Forward."""
+    """Standard 72-byte kernarg ABI for FlashAttention-2 Forward."""
     return [
         FunctionArgument("global_buffer", "q", None, 8),
         FunctionArgument("global_buffer", "k", None, 8),
@@ -126,6 +126,8 @@ def default_fa2_arguments() -> FunctionArgumentList:
         FunctionArgument("by_value", "causal", None, 4),
         FunctionArgument("by_value", "window_size", None, 4),
         FunctionArgument("by_value", "causal_offset", None, 4),
+        FunctionArgument("by_value", "softcap_log2e", None, 4),
+        FunctionArgument("by_value", "two_over_softcap", None, 4),
     ]
 
 
@@ -300,7 +302,7 @@ def flash_attention_fwd(
         s_kv_limit = 9
         s_kv_next = 10
         s_kernargs = 12  # 4-aligned for s_load_dwordx4
-        context.sgpr_counter = s_kernargs + 16  # 64 bytes = 16 dwords
+        context.sgpr_counter = s_kernargs + 18  # 72 bytes = 18 dwords
 
         s_seq_q = s_kernargs + 8
         s_seq_kv = s_kernargs + 9
@@ -310,6 +312,8 @@ def flash_attention_fwd(
         s_causal = s_kernargs + 13
         s_window_size = s_kernargs + 14
         s_causal_offset = s_kernargs + 15
+        s_softcap_log2e = s_kernargs + 16
+        s_two_over_cap = s_kernargs + 17
 
         s_srd_q = ((context.sgpr_counter + 3) // 4) * 4
         context.sgpr_counter = s_srd_q + 4
@@ -423,6 +427,7 @@ def flash_attention_fwd(
         context.s_load_dwordx4(SgprRange(s_kernargs + 4, 4), SgprRange(0, 2), 16)
         context.s_load_dwordx4(SgprRange(s_kernargs + 8, 4), SgprRange(0, 2), 32)
         context.s_load_dwordx4(SgprRange(s_kernargs + 12, 4), SgprRange(0, 2), 48)
+        context.s_load_dwordx2(SgprRange(s_kernargs + 16, 2), SgprRange(0, 2), 64)
         context.s_waitcnt(lgkmcnt=0)
 
         # 2. Compute batch/head SRDs (supports GQA: h_kv = h_q // (H_q // H_kv))
@@ -865,6 +870,21 @@ def flash_attention_fwd(
                     context.v_accvgpr_read_b32(v_s, AccVgpr(a_s_acc_list[qt][c_blk] + r))
                     context.v_mul_f32(v_s, v_s, Sgpr(s_scale_log2e))
 
+            context.s_cmp_eq_u32(Sgpr(s_softcap_log2e), 0)
+            context.s_cbranch_scc1(qlbl("skip_softcap"))
+            for c_blk in range(num_c_blks):
+                for r in range(4):
+                    v_s = Vgpr(v_s_vals[c_blk] + r)
+                    context.v_mul_f32(v_s, Sgpr(s_two_over_cap), v_s)
+                    context.v_exp_f32(v_s, v_s)
+                    context.s_nop(0)
+                    context.v_add_f32(v_s, 1.0, v_s)
+                    context.v_rcp_f32(v_s, v_s)
+                    context.s_nop(0)
+                    context.v_fma_f32(v_s, -2.0, v_s, 1.0)
+                    context.v_mul_f32(v_s, Sgpr(s_softcap_log2e), v_s)
+            context.label(qlbl("skip_softcap"))
+
             with alloc_tmp_vgpr(5) as vtmp_pool:
                 v_k_glob, v_m_blk, v_m_new, v_alpha, v_neg_inf = vtmp_pool.split(1)
                 context.v_mov_b32(v_neg_inf, Sgpr(s_neg_inf))
@@ -1160,7 +1180,7 @@ def flash_attention_fwd(
         s_kv_limit = 9
         s_kv_next = 10
         s_kernargs = 12  # 4-aligned for s_load_dwordx4
-        context.sgpr_counter = s_kernargs + 16  # 64 bytes = 16 dwords
+        context.sgpr_counter = s_kernargs + 18  # 72 bytes = 18 dwords
 
         s_seq_q = s_kernargs + 8
         s_seq_kv = s_kernargs + 9
@@ -1170,6 +1190,8 @@ def flash_attention_fwd(
         s_causal = s_kernargs + 13
         s_window_size = s_kernargs + 14
         s_causal_offset = s_kernargs + 15
+        s_softcap_log2e = s_kernargs + 16
+        s_two_over_cap = s_kernargs + 17
 
         s_srd_q = ((context.sgpr_counter + 3) // 4) * 4
         context.sgpr_counter = s_srd_q + 4
@@ -1279,6 +1301,7 @@ def flash_attention_fwd(
         context.s_load_dwordx4(SgprRange(s_kernargs + 4, 4), SgprRange(0, 2), 16)
         context.s_load_dwordx4(SgprRange(s_kernargs + 8, 4), SgprRange(0, 2), 32)
         context.s_load_dwordx4(SgprRange(s_kernargs + 12, 4), SgprRange(0, 2), 48)
+        context.s_load_dwordx2(SgprRange(s_kernargs + 16, 2), SgprRange(0, 2), 64)
         context.s_waitcnt(lgkmcnt=0)
 
         # 2. Setup SRDs: Q/K/V = FP8 (1 byte), O = FP16 (2 bytes)
@@ -1660,6 +1683,21 @@ def flash_attention_fwd(
                     v_s = Vgpr(v_s_vals[c_blk] + r)
                     context.v_accvgpr_read_b32(v_s, AccVgpr(a_s_acc_list[qt][c_blk] + r))
                     context.v_mul_f32(v_s, v_s, Sgpr(s_scale_log2e))
+
+            context.s_cmp_eq_u32(Sgpr(s_softcap_log2e), 0)
+            context.s_cbranch_scc1(qlbl("skip_softcap"))
+            for c_blk in range(num_c_blks):
+                for r in range(4):
+                    v_s = Vgpr(v_s_vals[c_blk] + r)
+                    context.v_mul_f32(v_s, Sgpr(s_two_over_cap), v_s)
+                    context.v_exp_f32(v_s, v_s)
+                    context.s_nop(0)
+                    context.v_add_f32(v_s, 1.0, v_s)
+                    context.v_rcp_f32(v_s, v_s)
+                    context.s_nop(0)
+                    context.v_fma_f32(v_s, -2.0, v_s, 1.0)
+                    context.v_mul_f32(v_s, Sgpr(s_softcap_log2e), v_s)
+            context.label(qlbl("skip_softcap"))
 
             with alloc_tmp_vgpr(4) as vtmp_pool:
                 v_tmp0, v_tmp1, v_m_new, v_alpha = vtmp_pool.split(1)

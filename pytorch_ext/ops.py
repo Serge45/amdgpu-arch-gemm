@@ -37,10 +37,12 @@ def pack_fa2_kernargs(
     causal: bool,
     window_size: int = 0,
     causal_offset: int = 0,
+    softcap_log2e: float = 0.0,
+    two_over_softcap: float = 0.0,
 ) -> bytes:
-    """Pack 64-byte kernarg buffer for FlashAttention-2 Forward."""
+    """Pack 72-byte kernarg buffer for FlashAttention-2 Forward."""
     return struct.pack(
-        "<QQQQIIIIfIII",
+        "<QQQQIIIIfIIIff",
         q_ptr,
         k_ptr,
         v_ptr,
@@ -53,6 +55,8 @@ def pack_fa2_kernargs(
         int(causal),
         int(window_size),
         int(causal_offset),
+        softcap_log2e,
+        two_over_softcap,
     )
 
 
@@ -69,10 +73,12 @@ def pack_fd_split_kernargs(
     num_splits: int,
     scale_log2e: float,
     v_scale: float = 1.0,
+    softcap_log2e: float = 0.0,
+    two_over_softcap: float = 0.0,
 ) -> bytes:
-    """Pack 72-byte kernarg buffer for FlashDecoding Pass 1 (Split-KV)."""
+    """Pack 80-byte kernarg buffer for FlashDecoding Pass 1 (Split-KV)."""
     return struct.pack(
-        "<QQQQQQIIIIff",
+        "<QQQQQQIIIIffff",
         q_ptr,
         k_ptr,
         v_ptr,
@@ -85,6 +91,8 @@ def pack_fd_split_kernargs(
         num_splits,
         scale_log2e,
         v_scale,
+        softcap_log2e,
+        two_over_softcap,
     )
 
 
@@ -126,10 +134,12 @@ def pack_fd_paged_split_kernargs(
     num_splits: int,
     scale_log2e: float,
     v_scale: float = 1.0,
+    softcap_log2e: float = 0.0,
+    two_over_softcap: float = 0.0,
 ) -> bytes:
-    """Pack 88-byte kernarg buffer for Paged FlashDecoding Pass 1 (Split-KV)."""
+    """Pack 96-byte kernarg buffer for Paged FlashDecoding Pass 1 (Split-KV)."""
     return struct.pack(
-        "<QQQQQQQQIIIIff",
+        "<QQQQQQQQIIIIffff",
         q_ptr,
         k_ptr,
         v_ptr,
@@ -144,6 +154,8 @@ def pack_fd_paged_split_kernargs(
         num_splits,
         scale_log2e,
         v_scale,
+        softcap_log2e,
+        two_over_softcap,
     )
 
 
@@ -196,7 +208,7 @@ def get_or_compile_fa2_co(
     if cached is not None:
         return cached
     q_tag = f"_q{q_tiles_per_wave}" if q_tiles_per_wave > 1 else ""
-    kernel_name = f"fa2_fwd_{dtype.name.lower()}_d{head_dim}_r{block_r}_c{block_c}{q_tag}_v2_{arch}"
+    kernel_name = f"fa2_fwd_{dtype.name.lower()}_d{head_dim}_r{block_r}_c{block_c}{q_tag}_v3_{arch}"
     co_path = os.path.join(out_dir, f"{kernel_name}.co")
     if not os.path.isfile(co_path):
         cfg = FlashAttentionConfig(
@@ -231,7 +243,7 @@ def get_or_compile_fd_co(
         return cached
     kv_tag = "_kvfp8" if eff_kv == DataType.FP8 else ""
     gqa_tag = f"_g{gqa_group_size}" if gqa_group_size > 1 else ""
-    prefix = f"fd_{dtype.name.lower()}{kv_tag}{gqa_tag}_d{head_dim}_w{num_waves}_{arch}"
+    prefix = f"fd_{dtype.name.lower()}{kv_tag}{gqa_tag}_d{head_dim}_w{num_waves}_v2_{arch}"
     co_path = os.path.join(out_dir, f"{prefix}.co")
     split_name = "fd_split_kv"
     reduce_name = "fd_reduce"
@@ -279,7 +291,7 @@ def get_or_compile_fd_paged_co(
         return cached
     kv_tag = "_kvfp8" if eff_kv == DataType.FP8 else ""
     gqa_tag = f"_g{gqa_group_size}" if gqa_group_size > 1 else ""
-    prefix = f"fd_paged_{dtype.name.lower()}{kv_tag}{gqa_tag}_d{head_dim}_w{num_waves}_{arch}"
+    prefix = f"fd_paged_{dtype.name.lower()}{kv_tag}{gqa_tag}_d{head_dim}_w{num_waves}_v2_{arch}"
     co_path = os.path.join(out_dir, f"{prefix}.co")
     split_name = "fd_paged_split_kv"
     reduce_name = "fd_paged_reduce"
@@ -387,8 +399,8 @@ if torch is not None:
             raise ValueError(f"K/V shape mismatch: k={k.shape}, v={v.shape}")
         if k_d != head_dim or v_d != head_dim:
             raise ValueError(f"Head dim mismatch: q={head_dim}, k={k_d}, v={v_d}")
-        if head_dim not in (64, 128):
-            raise ValueError(f"Unsupported head_dim={head_dim}, expected 64 or 128")
+        if head_dim not in (64, 128, 256):
+            raise ValueError(f"Unsupported head_dim={head_dim}, expected 64, 128, or 256")
         if num_heads_q % num_heads_kv != 0:
             raise ValueError(
                 f"num_heads_q ({num_heads_q}) must be divisible by num_heads_kv ({num_heads_kv})"
@@ -418,6 +430,8 @@ if torch is not None:
         causal: bool = False,
         window_size: int = 0,
         causal_offset: int = 0,
+        softcap: float = 0.0,
+        scale: float = 0.0,
     ) -> torch.Tensor:
         if q.dtype not in _FA2_DTYPE_MAP:
             raise ValueError(f"Unsupported dtype={q.dtype} for flash_attention")
@@ -428,7 +442,12 @@ if torch is not None:
         return torch.empty_like(q, dtype=out_dtype)
 
     def _fake_flash_decoding(
-        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_splits: int = 0
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        num_splits: int = 0,
+        softcap: float = 0.0,
+        scale: float = 0.0,
     ) -> torch.Tensor:
         if q.dtype not in _FD_DTYPE_MAP:
             raise ValueError(f"Unsupported dtype={q.dtype} for flash_decoding")
@@ -445,6 +464,8 @@ if torch is not None:
         k_scale: float = 1.0,
         v_scale: float = 1.0,
         num_splits: int = 0,
+        softcap: float = 0.0,
+        scale: float = 0.0,
     ) -> torch.Tensor:
         if q.dtype not in _FD_DTYPE_MAP:
             raise ValueError(f"Unsupported Q dtype={q.dtype} for flash_decoding_fp8_kv")
@@ -463,6 +484,8 @@ if torch is not None:
         k_scale: float = 1.0,
         v_scale: float = 1.0,
         num_splits: int = 0,
+        softcap: float = 0.0,
+        scale: float = 0.0,
     ) -> torch.Tensor:
         if q.dtype not in _FD_DTYPE_MAP:
             raise ValueError(f"Unsupported Q dtype={q.dtype} for flash_decoding_paged")
@@ -491,6 +514,8 @@ if torch is not None:
             causal: bool = False,
             window_size: int = 0,
             causal_offset: int = 0,
+            softcap: float = 0.0,
+            scale: float = 0.0,
         ) -> torch.Tensor:
             if q.dtype not in _FA2_DTYPE_MAP:
                 raise ValueError(
@@ -527,7 +552,11 @@ if torch is not None:
             dev_idx = q.device.index if q.device.index is not None else 0
             fn = get_kernel_function(co_path, kernel_name, device_idx=dev_idx)
 
-            scale_log2e = (1.0 / math.sqrt(head_dim)) * math.log2(math.e)
+            eff_scale = scale if scale > 0.0 else (1.0 / math.sqrt(head_dim))
+            log2e = math.log2(math.e)
+            scale_log2e = eff_scale * log2e
+            softcap_log2e = (softcap * log2e) if softcap > 0.0 else 0.0
+            two_over_softcap = (2.0 / softcap) if softcap > 0.0 else 0.0
             kernargs = pack_fa2_kernargs(
                 q_c.data_ptr(),
                 k_c.data_ptr(),
@@ -541,6 +570,8 @@ if torch is not None:
                 causal,
                 window_size=window_size,
                 causal_offset=causal_offset,
+                softcap_log2e=softcap_log2e,
+                two_over_softcap=two_over_softcap,
             )
             stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
             grid = (num_heads_q, batch, (seq_q + block_r - 1) // block_r)
@@ -560,6 +591,8 @@ if torch is not None:
             k_scale: float,
             v_scale: float,
             num_splits: int,
+            softcap: float = 0.0,
+            scale: float = 0.0,
         ) -> torch.Tensor:
             if q.dtype not in _FD_DTYPE_MAP:
                 raise ValueError(
@@ -613,7 +646,11 @@ if torch is not None:
             fn_split = get_kernel_function(co_path, split_name, device_idx=dev_idx)
             fn_reduce = get_kernel_function(co_path, reduce_name, device_idx=dev_idx)
 
-            scale_log2e = (1.0 / math.sqrt(head_dim)) * math.log2(math.e) * k_scale
+            eff_scale = scale if scale > 0.0 else (1.0 / math.sqrt(head_dim))
+            log2e = math.log2(math.e)
+            scale_log2e = eff_scale * log2e * k_scale
+            softcap_log2e = (softcap * log2e) if softcap > 0.0 else 0.0
+            two_over_softcap = (2.0 / softcap) if softcap > 0.0 else 0.0
             stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
 
             split_args = pack_fd_split_kernargs(
@@ -629,6 +666,8 @@ if torch is not None:
                 splits,
                 scale_log2e,
                 v_scale=v_scale,
+                softcap_log2e=softcap_log2e,
+                two_over_softcap=two_over_softcap,
             )
             launch_kernel(
                 fn_split,
@@ -658,7 +697,12 @@ if torch is not None:
 
         @torch.library.custom_op("amdgpu_arch::flash_decoding", mutates_args=())
         def _flash_decoding_op(
-            q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_splits: int = 0
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            num_splits: int = 0,
+            softcap: float = 0.0,
+            scale: float = 0.0,
         ) -> torch.Tensor:
             if q.dtype not in _FD_DTYPE_MAP:
                 raise ValueError(
@@ -672,6 +716,8 @@ if torch is not None:
                 k_scale=1.0,
                 v_scale=1.0,
                 num_splits=num_splits,
+                softcap=softcap,
+                scale=scale,
             )
 
         _flash_decoding_op.register_fake(_fake_flash_decoding)
@@ -684,6 +730,8 @@ if torch is not None:
             k_scale: float = 1.0,
             v_scale: float = 1.0,
             num_splits: int = 0,
+            softcap: float = 0.0,
+            scale: float = 0.0,
         ) -> torch.Tensor:
             return _launch_flash_decoding(
                 q,
@@ -693,6 +741,8 @@ if torch is not None:
                 k_scale=k_scale,
                 v_scale=v_scale,
                 num_splits=num_splits,
+                softcap=softcap,
+                scale=scale,
             )
 
         _flash_decoding_fp8_kv_op.register_fake(_fake_flash_decoding_fp8_kv)
@@ -707,6 +757,8 @@ if torch is not None:
             k_scale: float = 1.0,
             v_scale: float = 1.0,
             num_splits: int = 0,
+            softcap: float = 0.0,
+            scale: float = 0.0,
         ) -> torch.Tensor:
             batch, num_heads_q, _, head_dim = q.shape
             num_heads_kv = k_cache.shape[1]
@@ -734,13 +786,18 @@ if torch is not None:
             )
             fn_split = get_kernel_function(co_path, split_name, device_idx=dev_idx)
             fn_reduce = get_kernel_function(co_path, reduce_name, device_idx=dev_idx)
-            scale_log2e = (1.0 / math.sqrt(head_dim)) * math.log2(math.e) * k_scale
+            eff_scale = scale if scale > 0.0 else (1.0 / math.sqrt(head_dim))
+            log2e = math.log2(math.e)
+            scale_log2e = eff_scale * log2e * k_scale
+            softcap_log2e = (softcap * log2e) if softcap > 0.0 else 0.0
+            two_over_softcap = (2.0 / softcap) if softcap > 0.0 else 0.0
             stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
             split_args = pack_fd_paged_split_kernargs(
                 q.contiguous().data_ptr(), k_cache.contiguous().data_ptr(), v_cache.contiguous().data_ptr(),
                 partial_o.data_ptr(), partial_m.data_ptr(), partial_l.data_ptr(),
                 block_table.contiguous().data_ptr(), seq_lens.contiguous().data_ptr(),
                 max_num_blocks, num_heads_q, num_heads_kv, splits, scale_log2e, v_scale=v_scale,
+                softcap_log2e=softcap_log2e, two_over_softcap=two_over_softcap,
             )
             launch_kernel(fn_split, grid=(splits, eff_heads, batch), block=(256, 1, 1), kernargs=split_args, stream_ptr=stream_ptr)
             reduce_args = pack_fd_reduce_kernargs(partial_o.data_ptr(), partial_m.data_ptr(), partial_l.data_ptr(), o.data_ptr(), num_heads_q, splits, head_dim)
@@ -848,22 +905,78 @@ if torch is not None:
         causal: bool = False,
         window_size: int = 0,
         causal_offset: int = 0,
+        softcap: float = 0.0,
+        scale: float = 0.0,
     ) -> torch.Tensor:
         """FlashAttention-2 Forward custom op for [B, H, S, D] tensors."""
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
             _ensure_cpp_fa2_registered(q)
         return torch.ops.amdgpu_arch.flash_attention(
-            q, k, v, causal, window_size, causal_offset
+            q, k, v, causal, window_size, causal_offset, softcap, scale
         )
 
+    def flash_attention_varlen(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_q: int = 0,
+        max_seqlen_k: int = 0,
+        causal: bool = True,
+        window_size: int = 0,
+        softcap: float = 0.0,
+        scale: float = 0.0,
+    ) -> torch.Tensor:
+        """Variable-length packed [total_q, H_q, D] FlashAttention-2 Forward."""
+        if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
+            raise ValueError(
+                f"flash_attention_varlen expects 3D [total_tokens, H, D] tensors, got q={q.shape}, k={k.shape}, v={v.shape}"
+            )
+        cu_q_list = cu_seqlens_q.tolist()
+        cu_k_list = cu_seqlens_k.tolist()
+        if len(cu_q_list) != len(cu_k_list) or len(cu_q_list) < 2:
+            raise ValueError("cu_seqlens_q and cu_seqlens_k must have matching length >= 2")
+        out_dtype = torch.float16 if q.dtype == getattr(torch, "float8_e4m3fnuz", None) else q.dtype
+        out = torch.empty(q.shape, device=q.device, dtype=out_dtype)
+        for i in range(len(cu_q_list) - 1):
+            qs, qe = int(cu_q_list[i]), int(cu_q_list[i + 1])
+            ks, ke = int(cu_k_list[i]), int(cu_k_list[i + 1])
+            sq, skv = qe - qs, ke - ks
+            if sq <= 0 or skv <= 0:
+                continue
+            qi = q[qs:qe].transpose(0, 1).unsqueeze(0).contiguous()
+            ki = k[ks:ke].transpose(0, 1).unsqueeze(0).contiguous()
+            vi = v[ks:ke].transpose(0, 1).unsqueeze(0).contiguous()
+            coff = max(0, skv - sq) if causal else 0
+            oi = flash_attention(
+                qi,
+                ki,
+                vi,
+                causal=causal,
+                window_size=window_size,
+                causal_offset=coff,
+                softcap=softcap,
+                scale=scale,
+            )
+            out[qs:qe].copy_(oi.squeeze(0).transpose(0, 1))
+        return out
+
     def flash_decoding(
-        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_splits: int = 0
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        num_splits: int = 0,
+        softcap: float = 0.0,
+        scale: float = 0.0,
     ) -> torch.Tensor:
         """Two-Pass Split-KV FlashDecoding custom op for [B, H, 1, D] queries."""
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
             gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1], batch=q.shape[0])
             _ensure_cpp_fd_registered(q, q.dtype, _FD_DTYPE_MAP[q.dtype], gqa_g)
-        return torch.ops.amdgpu_arch.flash_decoding(q, k, v, num_splits)
+        return torch.ops.amdgpu_arch.flash_decoding(
+            q, k, v, num_splits, softcap, scale
+        )
 
     def flash_decoding_fp8_kv(
         q: torch.Tensor,
@@ -872,13 +985,15 @@ if torch is not None:
         k_scale: float = 1.0,
         v_scale: float = 1.0,
         num_splits: int = 0,
+        softcap: float = 0.0,
+        scale: float = 0.0,
     ) -> torch.Tensor:
         """Two-Pass Split-KV FlashDecoding with FP8 E4M3FNUZ KV-Cache."""
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
             gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1], batch=q.shape[0])
             _ensure_cpp_fd_registered(q, k.dtype, DataType.FP8, gqa_g)
         return torch.ops.amdgpu_arch.flash_decoding_fp8_kv(
-            q, k, v, k_scale, v_scale, num_splits
+            q, k, v, k_scale, v_scale, num_splits, softcap, scale
         )
 
     def flash_decoding_paged(
@@ -890,6 +1005,8 @@ if torch is not None:
         k_scale: float = 1.0,
         v_scale: float = 1.0,
         num_splits: int = 0,
+        softcap: float = 0.0,
+        scale: float = 0.0,
     ) -> torch.Tensor:
         """PagedAttention Split-KV FlashDecoding (block_size=16, varlen seq_lens, BF16/FP16 or FP8 KV)."""
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
@@ -898,7 +1015,7 @@ if torch is not None:
             gqa_g = choose_gqa_group_size(q.shape[1], k_cache.shape[1], batch=q.shape[0])
             _ensure_cpp_fd_paged_registered(q, k_cache.dtype, kv_dt, gqa_g)
         return torch.ops.amdgpu_arch.flash_decoding_paged(
-            q, k_cache, v_cache, block_table, seq_lens, k_scale, v_scale, num_splits
+            q, k_cache, v_cache, block_table, seq_lens, k_scale, v_scale, num_splits, softcap, scale
         )
 
     def attention(
@@ -915,6 +1032,9 @@ else:
 
     def flash_attention(*args, **kwargs):  # type: ignore[no-untyped-def]
         raise RuntimeError("PyTorch is required to call pytorch_ext.flash_attention")
+
+    def flash_attention_varlen(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise RuntimeError("PyTorch is required to call pytorch_ext.flash_attention_varlen")
 
     def flash_decoding(*args, **kwargs):  # type: ignore[no-untyped-def]
         raise RuntimeError("PyTorch is required to call pytorch_ext.flash_decoding")

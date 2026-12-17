@@ -98,8 +98,10 @@ struct alignas(8) Fa2KernArgs {
     uint32_t causal;
     uint32_t window_size;
     uint32_t causal_offset;
+    float softcap_log2e;
+    float two_over_softcap;
 };
-static_assert(sizeof(Fa2KernArgs) == 64, "Fa2KernArgs must be 64 bytes");
+static_assert(sizeof(Fa2KernArgs) == 72, "Fa2KernArgs must be 72 bytes");
 
 static inline float elemToFloat(uint16_t bits, bool is_bf16) {
     if (is_bf16) {
@@ -217,6 +219,8 @@ int main(int argc, char** argv) {
         causal,
         0,
         0,
+        0.0f,
+        0.0f,
     };
 
     size_t args_size = sizeof(args);

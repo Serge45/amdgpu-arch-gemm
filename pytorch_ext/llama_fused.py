@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import List, Optional, Sequence, Tuple
 
 import torch
@@ -17,6 +18,8 @@ from pytorch_ext.fused_ops import (
     fused_fp8_gemm_skinny_splitk,
     fused_fp8_linear,
     fused_fp8_linear_prequant,
+    fused_geglu,
+    fused_geglu_fp8_quant,
     fused_rmsnorm,
     fused_rmsnorm_fp8_quant,
     fused_rope_kv_write,
@@ -48,7 +51,10 @@ class FusedLlamaLayerWeights:
     b_qkv: Optional[torch.Tensor] = None
     q_norm_w: Optional[torch.Tensor] = None
     k_norm_w: Optional[torch.Tensor] = None
+    pre_ff_norm_w: Optional[torch.Tensor] = None
+    post_ff_norm_w: Optional[torch.Tensor] = None
     sliding_window: int = 0
+    use_local_rope: bool = False
     s_qkv_1d: Optional[torch.Tensor] = None
     s_qkv_1xN: Optional[torch.Tensor] = None
     s_o_1d: Optional[torch.Tensor] = None
@@ -92,10 +98,26 @@ class FusedLlamaModel:
         head_dim: int,
         rms_eps: float,
         fp8_weights: bool = False,
+        rms_weight_offset: float = 0.0,
+        is_geglu: bool = False,
+        embed_scale: float = 1.0,
+        attn_scale: float = 0.0,
+        attn_logit_softcap: float = 0.0,
+        final_logit_softcap: float = 0.0,
+        local_cos_tab: Optional[torch.Tensor] = None,
+        local_sin_tab: Optional[torch.Tensor] = None,
     ) -> None:
         _ensure_fused_loaded()
         self.embed_tokens = embed_tokens
         self.fp8_weights = fp8_weights
+        self.rms_weight_offset = float(rms_weight_offset)
+        self.is_geglu = bool(is_geglu)
+        self.embed_scale = float(embed_scale)
+        self.attn_scale = float(attn_scale)
+        self.attn_logit_softcap = float(attn_logit_softcap)
+        self.final_logit_softcap = float(final_logit_softcap)
+        self.local_cos_tab = local_cos_tab
+        self.local_sin_tab = local_sin_tab
         if fp8_weights and lm_head.dtype == torch.bfloat16:
             lm_fp8, lm_s1d, lm_s1n = _quantize_weight_fp8_per_channel(lm_head)
             self.lm_head = lm_fp8
@@ -129,6 +151,19 @@ class FusedLlamaModel:
         cfg_hd = getattr(cfg, "head_dim", None)
         head_dim = int(cfg_hd) if cfg_hd is not None else (cfg.hidden_size // num_heads_q)
         rms_eps = float(getattr(cfg, "rms_norm_eps", 1e-5))
+        model_type = str(getattr(cfg, "model_type", "")).lower()
+        is_gemma = model_type in ("gemma2", "gemma3_text")
+        rms_weight_offset = 1.0 if is_gemma else 0.0
+        hidden_act = str(getattr(cfg, "hidden_act", "silu")).lower()
+        is_geglu = hidden_act in ("gelu_pytorch_tanh", "gelu_new", "gelu")
+        embed_scale = math.sqrt(float(cfg.hidden_size)) if is_gemma else 1.0
+        q_scalar = getattr(cfg, "query_pre_attn_scalar", None)
+        attn_scale = (float(q_scalar) ** -0.5) if (q_scalar is not None and float(q_scalar) > 0.0) else 0.0
+        attn_logit_softcap = float(getattr(cfg, "attn_logit_softcapping", 0.0) or 0.0)
+        final_logit_softcap = float(getattr(cfg, "final_logit_softcapping", 0.0) or 0.0)
+
+        rotary_local = getattr(hf_model.model, "rotary_emb_local", None)
+        has_local_rope = (rotary_local is not None) or (model_type == "gemma3_text")
 
         layers: List[FusedLlamaLayerWeights] = []
         for idx, layer in enumerate(hf_model.model.layers):
@@ -151,7 +186,12 @@ class FusedLlamaModel:
             k_norm_mod = getattr(attn, "k_norm", None)
             q_norm_w = q_norm_mod.weight.data.to(torch.bfloat16).contiguous() if q_norm_mod is not None else None
             k_norm_w = k_norm_mod.weight.data.to(torch.bfloat16).contiguous() if k_norm_mod is not None else None
+            pre_ff = getattr(layer, "pre_feedforward_layernorm", None)
+            post_ff = getattr(layer, "post_feedforward_layernorm", None)
+            pre_ff_norm_w = pre_ff.weight.data.contiguous() if pre_ff is not None else None
+            post_ff_norm_w = post_ff.weight.data.contiguous() if post_ff is not None else None
             sliding_window = _get_layer_sliding_window(cfg, idx)
+            use_local_rope = bool(has_local_rope and sliding_window > 0)
             w_gate_up = torch.cat(
                 [mlp.gate_proj.weight.data, mlp.up_proj.weight.data],
                 dim=0,
@@ -174,7 +214,10 @@ class FusedLlamaModel:
                         b_qkv=b_qkv,
                         q_norm_w=q_norm_w,
                         k_norm_w=k_norm_w,
+                        pre_ff_norm_w=pre_ff_norm_w,
+                        post_ff_norm_w=post_ff_norm_w,
                         sliding_window=sliding_window,
+                        use_local_rope=use_local_rope,
                         s_qkv_1d=s_qkv_1d,
                         s_qkv_1xN=s_qkv_1xN,
                         s_o_1d=s_o_1d,
@@ -197,7 +240,10 @@ class FusedLlamaModel:
                         b_qkv=b_qkv,
                         q_norm_w=q_norm_w,
                         k_norm_w=k_norm_w,
+                        pre_ff_norm_w=pre_ff_norm_w,
+                        post_ff_norm_w=post_ff_norm_w,
                         sliding_window=sliding_window,
+                        use_local_rope=use_local_rope,
                     )
                 )
 
@@ -209,9 +255,27 @@ class FusedLlamaModel:
         with torch.no_grad():
             dummy = torch.empty((1, max_seq_len, head_dim), device=device, dtype=torch.float32)
             pos_ids = torch.arange(max_seq_len, device=device, dtype=torch.long).unsqueeze(0)
-            cos, sin = rotary_emb(dummy, pos_ids)
+            local_cos_tab: Optional[torch.Tensor] = None
+            local_sin_tab: Optional[torch.Tensor] = None
+            try:
+                cos, sin = rotary_emb(dummy, pos_ids)
+            except TypeError:
+                rope_types = getattr(rotary_emb, "rope_type", None)
+                if isinstance(rope_types, dict) and len(rope_types) > 0:
+                    full_key = "full_attention" if "full_attention" in rope_types else next(iter(rope_types))
+                    cos, sin = rotary_emb(dummy, pos_ids, layer_type=full_key)
+                    if "sliding_attention" in rope_types:
+                        lcos, lsin = rotary_emb(dummy, pos_ids, layer_type="sliding_attention")
+                        local_cos_tab = lcos.squeeze(0).float().contiguous()
+                        local_sin_tab = lsin.squeeze(0).float().contiguous()
+                else:
+                    cos, sin = rotary_emb(dummy, pos_ids, layer_type="full_attention")
             cos_tab = cos.squeeze(0).float().contiguous()
             sin_tab = sin.squeeze(0).float().contiguous()
+            if rotary_local is not None:
+                lcos, lsin = rotary_local(dummy, pos_ids)
+                local_cos_tab = lcos.squeeze(0).float().contiguous()
+                local_sin_tab = lsin.squeeze(0).float().contiguous()
 
         return cls(
             embed_tokens=hf_model.model.embed_tokens.weight.data.contiguous(),
@@ -225,6 +289,14 @@ class FusedLlamaModel:
             head_dim=head_dim,
             rms_eps=rms_eps,
             fp8_weights=fp8_weights,
+            rms_weight_offset=rms_weight_offset,
+            is_geglu=is_geglu,
+            embed_scale=embed_scale,
+            attn_scale=attn_scale,
+            attn_logit_softcap=attn_logit_softcap,
+            final_logit_softcap=final_logit_softcap,
+            local_cos_tab=local_cos_tab,
+            local_sin_tab=local_sin_tab,
         )
 
     def alloc_kv_caches(
@@ -259,25 +331,34 @@ class FusedLlamaModel:
         k_scales: Optional[Sequence[float]] = None,
         v_scales: Optional[Sequence[float]] = None,
         last_token_only: bool = False,
+        seq_lens: Optional[Sequence[int]] = None,
     ) -> torch.Tensor:
         batch, seq_q = input_ids.shape
         residual = F.embedding(input_ids, self.embed_tokens)
+        if self.embed_scale != 1.0:
+            residual = (residual.float() * self.embed_scale).to(residual.dtype)
         if self.fp8_weights:
             normed_fp8, normed_scale = fused_rmsnorm_fp8_quant(
-                residual, self.layers[0].input_norm_w, self.rms_eps
+                residual, self.layers[0].input_norm_w, self.rms_eps, self.rms_weight_offset
             )
             normed = None
         else:
-            normed = fused_rmsnorm(residual, self.layers[0].input_norm_w, self.rms_eps)
+            normed = fused_rmsnorm(
+                residual, self.layers[0].input_norm_w, self.rms_eps, self.rms_weight_offset
+            )
             normed_fp8 = None
             normed_scale = None
 
         is_fp8_kv = k_caches[0].dtype == getattr(torch, "float8_e4m3fnuz", None)
         max_cache_len = k_caches[0].shape[2]
+        act_fn = fused_geglu if self.is_geglu else fused_swiglu
+        act_fp8_fn = fused_geglu_fp8_quant if self.is_geglu else fused_swiglu_fp8_quant
 
         for idx, lw in enumerate(self.layers):
             k_sc = k_scales[idx] if k_scales is not None else 1.0
             v_sc = v_scales[idx] if v_scales is not None else 1.0
+            cos_t = self.local_cos_tab if (lw.use_local_rope and self.local_cos_tab is not None) else self.cos_tab
+            sin_t = self.local_sin_tab if (lw.use_local_rope and self.local_sin_tab is not None) else self.sin_tab
 
             qkv = (
                 fused_fp8_linear_prequant(
@@ -286,46 +367,44 @@ class FusedLlamaModel:
                 if self.fp8_weights
                 else F.linear(normed, lw.w_qkv)
             )
-            q = fused_rope_kv_write(
-                qkv,
-                self.cos_tab,
-                self.sin_tab,
-                k_caches[idx],
-                v_caches[idx],
-                pos_offset,
-                self.num_heads_q,
-                self.num_heads_kv,
-                self.head_dim,
-                k_sc,
-                v_sc,
-                qkv_bias=lw.b_qkv,
-                q_norm_w=lw.q_norm_w,
-                k_norm_w=lw.k_norm_w,
-                qk_norm_eps=self.rms_eps,
-            )
-
-            kv_start = 0
-            if seq_q == 1 and lw.sliding_window > 0 and seq_kv_len > lw.sliding_window:
-                kv_start = seq_kv_len - lw.sliding_window
-
-            k_in = (
-                k_caches[idx]
-                if kv_start == 0 and seq_kv_len == max_cache_len
-                else k_caches[idx][:, :, kv_start:seq_kv_len, :].contiguous()
-            )
-            v_in = (
-                v_caches[idx]
-                if kv_start == 0 and seq_kv_len == max_cache_len
-                else v_caches[idx][:, :, kv_start:seq_kv_len, :].contiguous()
-            )
-
-            if seq_q == 1:
-                if is_fp8_kv:
-                    attn_out = pytorch_ext.flash_decoding_fp8_kv(
-                        q, k_in, v_in, k_scale=k_sc, v_scale=v_sc
+            if seq_q == 1 and seq_lens is not None:
+                attn_parts: List[torch.Tensor] = []
+                for b in range(batch):
+                    b_pos = int(seq_lens[b])
+                    b_kv_len = b_pos + 1
+                    qb = fused_rope_kv_write(
+                        qkv[b : b + 1],
+                        cos_t,
+                        sin_t,
+                        k_caches[idx][b : b + 1],
+                        v_caches[idx][b : b + 1],
+                        b_pos,
+                        self.num_heads_q,
+                        self.num_heads_kv,
+                        self.head_dim,
+                        k_sc,
+                        v_sc,
+                        qkv_bias=lw.b_qkv,
+                        q_norm_w=lw.q_norm_w,
+                        k_norm_w=lw.k_norm_w,
+                        qk_norm_eps=self.rms_eps,
+                        qk_norm_weight_offset=self.rms_weight_offset,
                     )
-                else:
-                    attn_out = pytorch_ext.flash_decoding(q, k_in, v_in)
+                    b_kv_start = max(0, b_kv_len - lw.sliding_window) if lw.sliding_window > 0 else 0
+                    kb_in = k_caches[idx][b : b + 1, :, b_kv_start:b_kv_len, :].contiguous()
+                    vb_in = v_caches[idx][b : b + 1, :, b_kv_start:b_kv_len, :].contiguous()
+                    if is_fp8_kv:
+                        ob = pytorch_ext.flash_decoding_fp8_kv(
+                            qb, kb_in, vb_in, k_scale=k_sc, v_scale=v_sc,
+                            softcap=self.attn_logit_softcap, scale=self.attn_scale,
+                        )
+                    else:
+                        ob = pytorch_ext.flash_decoding(
+                            qb, kb_in, vb_in,
+                            softcap=self.attn_logit_softcap, scale=self.attn_scale,
+                        )
+                    attn_parts.append(ob)
+                attn_out = torch.cat(attn_parts, dim=0)
                 attn_flat = attn_out.view(batch, 1, self.num_heads_q * self.head_dim)
                 o_proj = (
                     fused_fp8_linear(attn_flat, lw.w_o, lw.s_o_1d, lw.s_o_1xN)
@@ -333,34 +412,133 @@ class FusedLlamaModel:
                     else F.linear(attn_flat, lw.w_o)
                 )
             else:
-                k_fa = (k_in.float() * k_sc).bfloat16() if is_fp8_kv else k_in
-                v_fa = (v_in.float() * v_sc).bfloat16() if is_fp8_kv else v_in
-                attn_out = pytorch_ext.flash_attention(
-                    q,
-                    k_fa,
-                    v_fa,
-                    causal=True,
-                    window_size=lw.sliding_window,
-                    causal_offset=pos_offset,
+                q = fused_rope_kv_write(
+                    qkv,
+                    cos_t,
+                    sin_t,
+                    k_caches[idx],
+                    v_caches[idx],
+                    pos_offset,
+                    self.num_heads_q,
+                    self.num_heads_kv,
+                    self.head_dim,
+                    k_sc,
+                    v_sc,
+                    qkv_bias=lw.b_qkv,
+                    q_norm_w=lw.q_norm_w,
+                    k_norm_w=lw.k_norm_w,
+                    qk_norm_eps=self.rms_eps,
+                    qk_norm_weight_offset=self.rms_weight_offset,
                 )
-                if self.fp8_weights:
-                    attn_fp8, attn_scale = fused_bhsd_transpose_fp8_quant(attn_out)
-                    o_proj = fused_fp8_linear_prequant(
-                        attn_fp8, attn_scale, lw.w_o, lw.s_o_1d, lw.s_o_1xN, (batch, seq_q)
+
+                kv_start = 0
+                if seq_q == 1 and lw.sliding_window > 0 and seq_kv_len > lw.sliding_window:
+                    kv_start = seq_kv_len - lw.sliding_window
+
+                k_in = (
+                    k_caches[idx]
+                    if kv_start == 0 and seq_kv_len == max_cache_len
+                    else k_caches[idx][:, :, kv_start:seq_kv_len, :].contiguous()
+                )
+                v_in = (
+                    v_caches[idx]
+                    if kv_start == 0 and seq_kv_len == max_cache_len
+                    else v_caches[idx][:, :, kv_start:seq_kv_len, :].contiguous()
+                )
+
+                if seq_q == 1:
+                    if is_fp8_kv:
+                        attn_out = pytorch_ext.flash_decoding_fp8_kv(
+                            q, k_in, v_in, k_scale=k_sc, v_scale=v_sc,
+                            softcap=self.attn_logit_softcap, scale=self.attn_scale,
+                        )
+                    else:
+                        attn_out = pytorch_ext.flash_decoding(
+                            q, k_in, v_in,
+                            softcap=self.attn_logit_softcap, scale=self.attn_scale,
+                        )
+                    attn_flat = attn_out.view(batch, 1, self.num_heads_q * self.head_dim)
+                    o_proj = (
+                        fused_fp8_linear(attn_flat, lw.w_o, lw.s_o_1d, lw.s_o_1xN)
+                        if self.fp8_weights
+                        else F.linear(attn_flat, lw.w_o)
                     )
                 else:
-                    attn_flat = attn_out.transpose(1, 2).contiguous().view(
-                        batch, seq_q, self.num_heads_q * self.head_dim
+                    k_fa = (k_in.float() * k_sc).bfloat16() if is_fp8_kv else k_in
+                    v_fa = (v_in.float() * v_sc).bfloat16() if is_fp8_kv else v_in
+                    attn_out = pytorch_ext.flash_attention(
+                        q,
+                        k_fa,
+                        v_fa,
+                        causal=True,
+                        window_size=lw.sliding_window,
+                        causal_offset=pos_offset,
+                        softcap=self.attn_logit_softcap,
+                        scale=self.attn_scale,
                     )
-                    o_proj = F.linear(attn_flat, lw.w_o)
-            if self.fp8_weights:
+                    if self.fp8_weights:
+                        attn_fp8, attn_scale = fused_bhsd_transpose_fp8_quant(attn_out)
+                        o_proj = fused_fp8_linear_prequant(
+                            attn_fp8, attn_scale, lw.w_o, lw.s_o_1d, lw.s_o_1xN, (batch, seq_q)
+                        )
+                    else:
+                        attn_flat = attn_out.transpose(1, 2).contiguous().view(
+                            batch, seq_q, self.num_heads_q * self.head_dim
+                        )
+                        o_proj = F.linear(attn_flat, lw.w_o)
+
+            next_norm_w = (
+                self.layers[idx + 1].input_norm_w
+                if idx + 1 < self.num_layers
+                else self.final_norm_w
+            )
+            if lw.pre_ff_norm_w is not None:
+                o_proj = fused_rmsnorm(
+                    o_proj, lw.post_attn_norm_w, self.rms_eps, self.rms_weight_offset
+                )
+                if self.fp8_weights:
+                    mlp_fp8, mlp_scale = fused_add_rmsnorm_fp8_quant(
+                        o_proj, residual, lw.pre_ff_norm_w, self.rms_eps, self.rms_weight_offset
+                    )
+                    gate_up = fused_fp8_linear_prequant(
+                        mlp_fp8, mlp_scale, lw.w_gate_up, lw.s_gu_1d, lw.s_gu_1xN, (batch, seq_q)
+                    )
+                    act_fp8, act_scale = act_fp8_fn(gate_up)
+                    down = fused_fp8_linear_prequant(
+                        act_fp8, act_scale, lw.w_down, lw.s_down_1d, lw.s_down_1xN, (batch, seq_q)
+                    )
+                    down = fused_rmsnorm(
+                        down, lw.post_ff_norm_w, self.rms_eps, self.rms_weight_offset
+                    )
+                    if idx + 1 < self.num_layers:
+                        normed_fp8, normed_scale = fused_add_rmsnorm_fp8_quant(
+                            down, residual, next_norm_w, self.rms_eps, self.rms_weight_offset
+                        )
+                    else:
+                        normed = fused_add_rmsnorm(
+                            down, residual, next_norm_w, self.rms_eps, self.rms_weight_offset
+                        )
+                else:
+                    normed_mlp = fused_add_rmsnorm(
+                        o_proj, residual, lw.pre_ff_norm_w, self.rms_eps, self.rms_weight_offset
+                    )
+                    gate_up = F.linear(normed_mlp, lw.w_gate_up)
+                    act = act_fn(gate_up)
+                    down = F.linear(act, lw.w_down)
+                    down = fused_rmsnorm(
+                        down, lw.post_ff_norm_w, self.rms_eps, self.rms_weight_offset
+                    )
+                    normed = fused_add_rmsnorm(
+                        down, residual, next_norm_w, self.rms_eps, self.rms_weight_offset
+                    )
+            elif self.fp8_weights:
                 mlp_fp8, mlp_scale = fused_add_rmsnorm_fp8_quant(
-                    o_proj, residual, lw.post_attn_norm_w, self.rms_eps
+                    o_proj, residual, lw.post_attn_norm_w, self.rms_eps, self.rms_weight_offset
                 )
                 gate_up = fused_fp8_linear_prequant(
                     mlp_fp8, mlp_scale, lw.w_gate_up, lw.s_gu_1d, lw.s_gu_1xN, (batch, seq_q)
                 )
-                act_fp8, act_scale = fused_swiglu_fp8_quant(gate_up)
+                act_fp8, act_scale = act_fp8_fn(gate_up)
                 M_cur, K_down = act_fp8.shape
                 N_down = lw.w_down.shape[0]
                 if M_cur <= 16 and K_down >= 8192 and (K_down % 256 == 0) and (N_down % 16 == 0):
@@ -370,11 +548,11 @@ class FusedLlamaModel:
                     res_2d = residual.view(M_cur, N_down)
                     if idx + 1 < self.num_layers:
                         normed_fp8, normed_scale = fused_splitk_reduce_add_rmsnorm_fp8_quant(
-                            partials, res_2d, self.layers[idx + 1].input_norm_w, self.rms_eps
+                            partials, res_2d, next_norm_w, self.rms_eps
                         )
                     else:
                         normed = fused_splitk_reduce_add_rmsnorm(
-                            partials, res_2d, self.final_norm_w, self.rms_eps
+                            partials, res_2d, next_norm_w, self.rms_eps
                         ).view(batch, seq_q, N_down)
                 else:
                     down = fused_fp8_linear_prequant(
@@ -382,27 +560,34 @@ class FusedLlamaModel:
                     )
                     if idx + 1 < self.num_layers:
                         normed_fp8, normed_scale = fused_add_rmsnorm_fp8_quant(
-                            down, residual, self.layers[idx + 1].input_norm_w, self.rms_eps
+                            down, residual, next_norm_w, self.rms_eps, self.rms_weight_offset
                         )
                     else:
-                        normed = fused_add_rmsnorm(down, residual, self.final_norm_w, self.rms_eps)
+                        normed = fused_add_rmsnorm(
+                            down, residual, next_norm_w, self.rms_eps, self.rms_weight_offset
+                        )
             else:
-                normed_mlp = fused_add_rmsnorm(o_proj, residual, lw.post_attn_norm_w, self.rms_eps)
-                gate_up = F.linear(normed_mlp, lw.w_gate_up)
-                act = fused_swiglu(gate_up)
-                down = F.linear(act, lw.w_down)
-                next_norm_w = (
-                    self.layers[idx + 1].input_norm_w
-                    if idx + 1 < self.num_layers
-                    else self.final_norm_w
+                normed_mlp = fused_add_rmsnorm(
+                    o_proj, residual, lw.post_attn_norm_w, self.rms_eps, self.rms_weight_offset
                 )
-                normed = fused_add_rmsnorm(down, residual, next_norm_w, self.rms_eps)
+                gate_up = F.linear(normed_mlp, lw.w_gate_up)
+                act = act_fn(gate_up)
+                down = F.linear(act, lw.w_down)
+                normed = fused_add_rmsnorm(
+                    down, residual, next_norm_w, self.rms_eps, self.rms_weight_offset
+                )
 
         if last_token_only and seq_q > 1:
             normed = normed[:, -1:, :].contiguous()
         if self.fp8_weights and self.s_lm_1d is not None:
-            return fused_fp8_linear(normed, self.lm_head, self.s_lm_1d, self.s_lm_1xN)
-        return F.linear(normed, self.lm_head)
+            logits = fused_fp8_linear(normed, self.lm_head, self.s_lm_1d, self.s_lm_1xN)
+        else:
+            logits = F.linear(normed, self.lm_head)
+        if self.final_logit_softcap > 0.0:
+            logits = (
+                torch.tanh(logits.float() / self.final_logit_softcap) * self.final_logit_softcap
+            ).to(logits.dtype)
+        return logits
 
     def generate_greedy(self, input_ids: torch.Tensor, max_new_tokens: int) -> torch.Tensor:
         batch, prompt_len = input_ids.shape

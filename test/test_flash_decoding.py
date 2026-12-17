@@ -37,6 +37,7 @@ def _run_fd_vm(
     kv_dtype: DataType | None = None,
     k_scale: float = 1.0,
     v_scale: float = 1.0,
+    softcap: float = 0.0,
 ) -> None:
     np.random.seed(123)
     q_f32 = np.random.uniform(-0.8, 0.8, size=(head_dim,)).astype(np.float32)
@@ -92,6 +93,8 @@ def _run_fd_vm(
 
     scale = 1.0 / math.sqrt(head_dim)
     scores = (k_ref @ q_ref) * scale
+    if softcap > 0.0:
+        scores = np.tanh(scores / softcap) * softcap
     scores_max = np.max(scores)
     probs = np.exp(scores - scores_max)
     probs = probs / np.sum(probs)
@@ -145,6 +148,8 @@ def _run_fd_vm(
             v_scale if eff_kv_dtype == DataType.FP8 else 1.0,
         )
         vm.smem.mem[0 : len(kernargs)] = kernargs
+        vm.smem.mem[72:76] = struct.pack("f", softcap * math.log2(math.e) if softcap > 0.0 else 0.0)
+        vm.smem.mem[76:80] = struct.pack("f", 2.0 / softcap if softcap > 0.0 else 0.0)
         vm.vmem.mem = vmem_bytes
 
         ctx = GpuContext()
@@ -561,3 +566,8 @@ def test_flash_decoding_gqa4_compile_co(tmp_path, paged: bool, kv_dtype: DataTyp
     )
     with open(co_path, "rb") as f:
         assert f.read(4) == b"\x7fELF"
+
+
+@pytest.mark.parametrize("kv_dtype", [DataType.BF16, DataType.FP8])
+def test_fd_d256_softcap_vm(kv_dtype):
+    _run_fd_vm(17, 256, 2, DataType.BF16, kv_dtype=kv_dtype, softcap=50.0)

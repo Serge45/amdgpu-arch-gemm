@@ -72,7 +72,7 @@ def can_use_amdgpu_arch_sdpa(
     if query.shape[0] != key.shape[0] or query.shape[0] != value.shape[0]:
         return False
     head_dim = query.shape[-1]
-    if head_dim not in (64, 128) or key.shape[-1] != head_dim or value.shape[-1] != head_dim:
+    if head_dim not in (64, 128, 256) or key.shape[-1] != head_dim or value.shape[-1] != head_dim:
         return False
     if key.shape[1] != value.shape[1] or key.shape[2] != value.shape[2]:
         return False

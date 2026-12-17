@@ -38,8 +38,8 @@ class FlashDecodingConfig:
     arch: str = "gfx942"
 
     def __post_init__(self) -> None:
-        if self.head_dim not in (64, 128):
-            raise ValueError(f"Unsupported head_dim={self.head_dim}, expected 64 or 128")
+        if self.head_dim not in (64, 128, 256):
+            raise ValueError(f"Unsupported head_dim={self.head_dim}, expected 64, 128, or 256")
         if self.num_waves not in (1, 2, 4):
             raise ValueError(f"num_waves must be 1, 2, or 4, got {self.num_waves}")
         if self.paged and self.block_size != 16:
@@ -93,7 +93,7 @@ class FlashDecodingConfig:
 
 
 def default_fd_split_arguments() -> FunctionArgumentList:
-    """72-byte kernarg ABI for FlashDecoding Pass 1 (Split-KV)."""
+    """80-byte kernarg ABI for FlashDecoding Pass 1 (Split-KV)."""
     return [
         FunctionArgument("global_buffer", "q", None, 8),
         FunctionArgument("global_buffer", "k", None, 8),
@@ -107,11 +107,13 @@ def default_fd_split_arguments() -> FunctionArgumentList:
         FunctionArgument("by_value", "num_splits", None, 4),
         FunctionArgument("by_value", "scale_log2e", None, 4),
         FunctionArgument("by_value", "v_scale", None, 4),
+        FunctionArgument("by_value", "softcap_log2e", None, 4),
+        FunctionArgument("by_value", "two_over_softcap", None, 4),
     ]
 
 
 def default_fd_paged_split_arguments() -> FunctionArgumentList:
-    """88-byte kernarg ABI for Paged FlashDecoding Pass 1 (Split-KV, block_size=16)."""
+    """96-byte kernarg ABI for Paged FlashDecoding Pass 1 (Split-KV, block_size=16)."""
     return [
         FunctionArgument("global_buffer", "q", None, 8),
         FunctionArgument("global_buffer", "k_cache", None, 8),
@@ -127,6 +129,8 @@ def default_fd_paged_split_arguments() -> FunctionArgumentList:
         FunctionArgument("by_value", "num_splits", None, 4),
         FunctionArgument("by_value", "scale_log2e", None, 4),
         FunctionArgument("by_value", "v_scale", None, 4),
+        FunctionArgument("by_value", "softcap_log2e", None, 4),
+        FunctionArgument("by_value", "two_over_softcap", None, 4),
     ]
 
 
@@ -239,8 +243,8 @@ def flash_decoding_split_kv(
         s_k_base = 5
         s_k_end = 6
         s_h_kv = 7
-        s_kernargs = 8  # 4-aligned; 72 bytes = 18 dwords (contiguous), 88 bytes = 22 dwords (paged)
-        num_kern_dwords = 22 if cfg.paged else 18
+        s_kernargs = 8  # 4-aligned; 80 bytes = 20 dwords (contiguous), 96 bytes = 24 dwords (paged)
+        num_kern_dwords = 24 if cfg.paged else 20
         context.sgpr_counter = s_kernargs + num_kern_dwords
 
         if cfg.paged:
@@ -252,6 +256,8 @@ def flash_decoding_split_kv(
             s_num_splits = s_kernargs + 19
             s_scale_log2e = s_kernargs + 20
             s_v_scale = s_kernargs + 21
+            s_softcap_log2e = s_kernargs + 22
+            s_two_over_cap = s_kernargs + 23
             s_seq_kv = context.sgpr_counter; context.sgpr_counter += 1
             if context.sgpr_counter % 2 != 0:
                 context.sgpr_counter += 1
@@ -264,6 +270,8 @@ def flash_decoding_split_kv(
             s_num_splits = s_kernargs + 15
             s_scale_log2e = s_kernargs + 16
             s_v_scale = s_kernargs + 17
+            s_softcap_log2e = s_kernargs + 18
+            s_two_over_cap = s_kernargs + 19
 
         # 4-aligned SRDs for Q, K, V, partial_o, partial_m, partial_l
         s_srd_q = ((context.sgpr_counter + 3) // 4) * 4
@@ -334,9 +342,9 @@ def flash_decoding_split_kv(
         context.s_load_dwordx4(SgprRange(s_kernargs + 12, 4), SgprRange(0, 2), 48)
         if cfg.paged:
             context.s_load_dwordx4(SgprRange(s_kernargs + 16, 4), SgprRange(0, 2), 64)
-            context.s_load_dwordx2(SgprRange(s_kernargs + 20, 2), SgprRange(0, 2), 80)
+            context.s_load_dwordx4(SgprRange(s_kernargs + 20, 4), SgprRange(0, 2), 80)
         else:
-            context.s_load_dwordx2(SgprRange(s_kernargs + 16, 2), SgprRange(0, 2), 64)
+            context.s_load_dwordx4(SgprRange(s_kernargs + 16, 4), SgprRange(0, 2), 64)
         context.s_waitcnt(lgkmcnt=0)
 
         # 2. Setup SRDs and split bounds
@@ -477,7 +485,14 @@ def flash_decoding_split_kv(
                     with alloc_tmp_sgpr(1) as s_q_head_off:
                         context.s_mov_b32(s_q_head_off, qi * cfg.head_dim * 2)
                         context.v_add_u32(v_qoff, v_qoff_base, s_q_head_off)
-                if cfg.head_dim == 128:
+                if q_packed_dwords == 8:
+                    context.buffer_load_dwordx4(
+                        VgprRange(q_pack_base, 4), v_qoff, SgprRange(s_srd_q, 4), 0, 0
+                    )
+                    context.buffer_load_dwordx4(
+                        VgprRange(q_pack_base + 4, 4), v_qoff, SgprRange(s_srd_q, 4), 0, 16
+                    )
+                elif q_packed_dwords == 4:
                     context.buffer_load_dwordx4(
                         VgprRange(q_pack_base, 4), v_qoff, SgprRange(s_srd_q, 4), 0, 0
                     )
@@ -553,7 +568,20 @@ def flash_decoding_split_kv(
                 context.v_cmp_gt_u32(Sgpr(s_k_end), v_k_idx)
                 context.v_cndmask_b32(v_goff, Vgpr(v_oob), v_goff)
 
-                if kv_packed_dwords == 4:
+                if kv_packed_dwords == 8:
+                    context.buffer_load_dwordx4(
+                        VgprRange(k_dst, 4), v_goff, SgprRange(s_srd_k, 4), 0, 0
+                    )
+                    context.buffer_load_dwordx4(
+                        VgprRange(k_dst + 4, 4), v_goff, SgprRange(s_srd_k, 4), 0, 16
+                    )
+                    context.buffer_load_dwordx4(
+                        VgprRange(v_dst, 4), v_goff, SgprRange(s_srd_v, 4), 0, 0
+                    )
+                    context.buffer_load_dwordx4(
+                        VgprRange(v_dst + 4, 4), v_goff, SgprRange(s_srd_v, 4), 0, 16
+                    )
+                elif kv_packed_dwords == 4:
                     context.buffer_load_dwordx4(
                         VgprRange(k_dst, 4), v_goff, SgprRange(s_srd_k, 4), 0, 0
                     )
@@ -575,9 +603,13 @@ def flash_decoding_split_kv(
                         Vgpr(v_dst), v_goff, SgprRange(s_srd_v, 4), 0, 0
                     )
 
+            softcap_id = [0]
+
             def emit_compute_kv_step(
                 k_src: int, v_src: int, s_k_pos: int, vmcnt_k: int, vmcnt_v: int
             ) -> None:
+                step_uid = softcap_id[0]
+                softcap_id[0] += 1
                 context.s_waitcnt(vmcnt=vmcnt_k)
                 context.v_add_u32(v_k_idx, Vgpr(v_sg_id), Sgpr(s_k_pos))
                 if cfg.kv_dtype == DataType.FP8:
@@ -598,6 +630,19 @@ def flash_decoding_split_kv(
                         context.ds_bpermute_b32(v_tmp_p, Vgpr(vp), v_dot)
                         context.s_waitcnt(lgkmcnt=0)
                         context.v_add_f32(v_dot, v_dot, v_tmp_p)
+
+                    # Optional logit softcap: softcap_log2e * tanh(dot / softcap_log2e)
+                    context.s_cmp_eq_u32(Sgpr(s_softcap_log2e), 0)
+                    context.s_cbranch_scc1(lbl(f"skip_softcap_{step_uid}_q{qi}"))
+                    context.v_mul_f32(v_dot, Sgpr(s_two_over_cap), v_dot)
+                    context.v_exp_f32(v_dot, v_dot)
+                    context.s_nop(0)
+                    context.v_add_f32(v_dot, 1.0, v_dot)
+                    context.v_rcp_f32(v_dot, v_dot)
+                    context.s_nop(0)
+                    context.v_fma_f32(v_dot, -2.0, v_dot, 1.0)
+                    context.v_mul_f32(v_dot, Sgpr(s_softcap_log2e), v_dot)
+                    context.label(lbl(f"skip_softcap_{step_uid}_q{qi}"))
 
                     # Mask OOB sub-groups to -1e30 (keep v_k_idx intact across all qi)
                     context.v_cmp_gt_u32(Sgpr(s_k_end), v_k_idx)
@@ -632,6 +677,11 @@ def flash_decoding_split_kv(
                         context.v_mul_f32(vo, vo, v_alpha)
                         context.v_fma_f32(vo, v_p, v_kv_f32[i], vo)
 
+            kv_loads_per_buf = 2 if kv_packed_dwords == 8 else 1
+            vm_k_loop = 3 * kv_loads_per_buf
+            vm_v_loop = 2 * kv_loads_per_buf
+            vm_k_tail = kv_loads_per_buf
+
             # Prologue: issue first KV load into buf0
             emit_issue_kv_load(s_k_base, v_k_pack, v_v_pack)
 
@@ -641,7 +691,7 @@ def flash_decoding_split_kv(
             context.s_cmp_lt_u32(s_k_next, Sgpr(s_k_end))
             context.s_cbranch_scc0(lbl("kv_tail_buf0"))
             emit_issue_kv_load(s_k_next.index, v_k_pack_b, v_v_pack_b)
-            emit_compute_kv_step(v_k_pack, v_v_pack, s_k_base, vmcnt_k=3, vmcnt_v=2)
+            emit_compute_kv_step(v_k_pack, v_v_pack, s_k_base, vmcnt_k=vm_k_loop, vmcnt_v=vm_v_loop)
             context.s_mov_b32(Sgpr(s_k_base), s_k_next)
 
             # Half 1: compute buf1 while prefetching buf0 (if next step exists)
@@ -649,16 +699,16 @@ def flash_decoding_split_kv(
             context.s_cmp_lt_u32(s_k_next, Sgpr(s_k_end))
             context.s_cbranch_scc0(lbl("kv_tail_buf1"))
             emit_issue_kv_load(s_k_next.index, v_k_pack, v_v_pack)
-            emit_compute_kv_step(v_k_pack_b, v_v_pack_b, s_k_base, vmcnt_k=3, vmcnt_v=2)
+            emit_compute_kv_step(v_k_pack_b, v_v_pack_b, s_k_base, vmcnt_k=vm_k_loop, vmcnt_v=vm_v_loop)
             context.s_mov_b32(Sgpr(s_k_base), s_k_next)
             context.s_branch(lbl("kv_loop"))
 
             context.label(lbl("kv_tail_buf0"))
-            emit_compute_kv_step(v_k_pack, v_v_pack, s_k_base, vmcnt_k=1, vmcnt_v=0)
+            emit_compute_kv_step(v_k_pack, v_v_pack, s_k_base, vmcnt_k=vm_k_tail, vmcnt_v=0)
             context.s_branch(lbl("kv_loop_end"))
 
             context.label(lbl("kv_tail_buf1"))
-            emit_compute_kv_step(v_k_pack_b, v_v_pack_b, s_k_base, vmcnt_k=1, vmcnt_v=0)
+            emit_compute_kv_step(v_k_pack_b, v_v_pack_b, s_k_base, vmcnt_k=vm_k_tail, vmcnt_v=0)
 
         context.label(lbl("kv_loop_end"))
 
@@ -693,11 +743,10 @@ def flash_decoding_split_kv(
                 context.v_lshlrev_b32(v_lds_ml_off, 2, Vgpr(v_sg_id))
 
                 # Store each subgroup's O, m, l to LDS
-                if cfg.head_dim == 128:
-                    context.ds_write_b128(v_lds_o_off, VgprRange(v_o_f32[qi][0], 4), 0)
-                    context.ds_write_b128(v_lds_o_off, VgprRange(v_o_f32[qi][4], 4), 16)
-                else:
-                    context.ds_write_b128(v_lds_o_off, VgprRange(v_o_f32[qi][0], 4), 0)
+                for chunk in range(elems_per_lane // 4):
+                    context.ds_write_b128(
+                        v_lds_o_off, VgprRange(v_o_f32[qi][chunk * 4], 4), chunk * 16
+                    )
                 context.ds_write_b32(v_lds_ml_off, Vgpr(v_m[qi]), cfg.lds_o_bytes)
                 context.ds_write_b32(
                     v_lds_ml_off, Vgpr(v_l[qi]), cfg.lds_o_bytes + cfg.num_subgroups * 4
@@ -725,16 +774,8 @@ def flash_decoding_split_kv(
                         v_l_sg, v_lds_ml_off, cfg.lds_o_bytes + cfg.num_subgroups * 4 + sg * 4
                     )
                     sg_o_off = sg * cfg.head_dim * 4
-                    if cfg.head_dim == 128:
-                        for i in range(4):
-                            context.ds_read_b32(v_o_sg_regs[i], v_lds_o_off, sg_o_off + i * 4)
-                        for i in range(4):
-                            context.ds_read_b32(
-                                v_o_sg_regs[4 + i], v_lds_o_off, sg_o_off + 16 + i * 4
-                            )
-                    else:
-                        for i in range(4):
-                            context.ds_read_b32(v_o_sg_regs[i], v_lds_o_off, sg_o_off + i * 4)
+                    for i in range(elems_per_lane):
+                        context.ds_read_b32(v_o_sg_regs[i], v_lds_o_off, sg_o_off + i * 4)
                     context.s_waitcnt(lgkmcnt=0)
 
                     context.v_sub_f32(v_w_sg, v_m_sg, Vgpr(v_m[qi]))
@@ -758,16 +799,13 @@ def flash_decoding_split_kv(
                     context.v_add_u32(v_lds_o_off, v_lds_o_off, s_po_base)
                     context.v_cmp_gt_u32(16, Vgpr(v_tid))
                     context.v_cndmask_b32(v_lds_o_off, Vgpr(v_oob), v_lds_o_off)
-                    if cfg.head_dim == 128:
+                    for chunk in range(elems_per_lane // 4):
                         context.buffer_store_dwordx4(
-                            VgprRange(v_o_f32[qi][0], 4), v_lds_o_off, SgprRange(s_srd_po, 4), 0, 0
-                        )
-                        context.buffer_store_dwordx4(
-                            VgprRange(v_o_f32[qi][4], 4), v_lds_o_off, SgprRange(s_srd_po, 4), 0, 16
-                        )
-                    else:
-                        context.buffer_store_dwordx4(
-                            VgprRange(v_o_f32[qi][0], 4), v_lds_o_off, SgprRange(s_srd_po, 4), 0, 0
+                            VgprRange(v_o_f32[qi][chunk * 4], 4),
+                            v_lds_o_off,
+                            SgprRange(s_srd_po, 4),
+                            0,
+                            chunk * 16,
                         )
 
                     # Store partial_m[(qi * num_splits + split_id)] and partial_l[...] from lane 0
@@ -851,21 +889,25 @@ def flash_decoding_reduce(
         v_tid = 0
         v_m_glob = 1
         v_l_glob = 2
-        v_o0 = 3
-        v_o1 = 4
-        v_oob = 5
+        v_oob = 3
+        v_o0 = 4
+        v_o1 = 5
         v_ms = 6
         v_ls = 7
         v_po0 = 8
         v_po1 = 9
-        v_w = 10
-        v_po_off = 11
-        v_ml_off = 12
-        v_inv_l = 13
-        v_tmp0 = 14
-        v_tmp1 = 15
-        context.vgpr_counter = 16
-        context.max_vgpr = 16
+        v_po2 = 10
+        v_po3 = 11
+        v_w = 12
+        v_po_off = 13
+        v_ml_off = 14
+        v_inv_l = 15
+        v_tmp0 = 16
+        v_tmp1 = 17
+        v_o2 = 18
+        v_o3 = 19
+        context.vgpr_counter = 20
+        context.max_vgpr = 20
 
         context.comment("Load FlashDecoding Reduce kernargs (48 bytes)")
         context.s_load_dwordx4(SgprRange(s_kernargs, 4), SgprRange(0, 2), 0)
@@ -911,6 +953,9 @@ def flash_decoding_reduce(
         context.v_mov_b32(Vgpr(v_l_glob), 0)
         context.v_mov_b32(Vgpr(v_o0), 0)
         context.v_mov_b32(Vgpr(v_o1), 0)
+        if cfg.head_dim == 256:
+            context.v_mov_b32(Vgpr(v_o2), 0)
+            context.v_mov_b32(Vgpr(v_o3), 0)
 
         # Pass 2a: find m_global = max_s partial_m[s]
         context.s_mov_b32(Sgpr(s_split), 0)
@@ -937,16 +982,23 @@ def flash_decoding_reduce(
         context.buffer_load_dword(Vgpr(v_ms), Vgpr(v_ml_off), SgprRange(s_srd_pm, 4), 0, 0)
         context.buffer_load_dword(Vgpr(v_ls), Vgpr(v_ml_off), SgprRange(s_srd_pl, 4), 0, 0)
 
-        # po_off = (v_tid * 2 < head_dim) ? (split * po_stride + v_tid * 8) : 0x7FFFFFFF
+        # po_off = (v_tid * elems < head_dim) ? (split * po_stride + v_tid * elem_bytes) : 0x7FFFFFFF
         context.s_mul_i32(Sgpr(s_t0), Sgpr(s_split), Sgpr(s_po_stride))
-        context.v_lshlrev_b32(Vgpr(v_po_off), 3, Vgpr(v_tid))
-        context.v_add_u32(Vgpr(v_po_off), Vgpr(v_po_off), Sgpr(s_t0))
-        context.s_lshr_b32(Sgpr(s_t1), Sgpr(s_head_dim), 1)
-        context.v_cmp_gt_u32(Sgpr(s_t1), Vgpr(v_tid))
-        context.v_cndmask_b32(Vgpr(v_po_off), Vgpr(v_oob), Vgpr(v_po_off))
-        context.buffer_load_dwordx2(
-            VgprRange(v_po0, 2), Vgpr(v_po_off), SgprRange(s_srd_po, 4), 0, 0
-        )
+        if cfg.head_dim == 256:
+            context.v_lshlrev_b32(Vgpr(v_po_off), 4, Vgpr(v_tid))
+            context.v_add_u32(Vgpr(v_po_off), Vgpr(v_po_off), Sgpr(s_t0))
+            context.buffer_load_dwordx4(
+                VgprRange(v_po0, 4), Vgpr(v_po_off), SgprRange(s_srd_po, 4), 0, 0
+            )
+        else:
+            context.v_lshlrev_b32(Vgpr(v_po_off), 3, Vgpr(v_tid))
+            context.v_add_u32(Vgpr(v_po_off), Vgpr(v_po_off), Sgpr(s_t0))
+            context.s_lshr_b32(Sgpr(s_t1), Sgpr(s_head_dim), 1)
+            context.v_cmp_gt_u32(Sgpr(s_t1), Vgpr(v_tid))
+            context.v_cndmask_b32(Vgpr(v_po_off), Vgpr(v_oob), Vgpr(v_po_off))
+            context.buffer_load_dwordx2(
+                VgprRange(v_po0, 2), Vgpr(v_po_off), SgprRange(s_srd_po, 4), 0, 0
+            )
         context.s_waitcnt(vmcnt=0)
 
         context.v_sub_f32(Vgpr(v_w), Vgpr(v_ms), Vgpr(v_m_glob))
@@ -955,6 +1007,9 @@ def flash_decoding_reduce(
         context.v_fma_f32(Vgpr(v_l_glob), Vgpr(v_ls), Vgpr(v_w), Vgpr(v_l_glob))
         context.v_fma_f32(Vgpr(v_o0), Vgpr(v_po0), Vgpr(v_w), Vgpr(v_o0))
         context.v_fma_f32(Vgpr(v_o1), Vgpr(v_po1), Vgpr(v_w), Vgpr(v_o1))
+        if cfg.head_dim == 256:
+            context.v_fma_f32(Vgpr(v_o2), Vgpr(v_po2), Vgpr(v_w), Vgpr(v_o2))
+            context.v_fma_f32(Vgpr(v_o3), Vgpr(v_po3), Vgpr(v_w), Vgpr(v_o3))
 
         context.s_add_i32(Sgpr(s_split), Sgpr(s_split), 1)
         context.s_branch(lbl("acc_loop"))
@@ -969,23 +1024,37 @@ def flash_decoding_reduce(
 
         context.v_mul_f32(Vgpr(v_o0), Vgpr(v_o0), Vgpr(v_inv_l))
         context.v_mul_f32(Vgpr(v_o1), Vgpr(v_o1), Vgpr(v_inv_l))
+        if cfg.head_dim == 256:
+            context.v_mul_f32(Vgpr(v_o2), Vgpr(v_o2), Vgpr(v_inv_l))
+            context.v_mul_f32(Vgpr(v_o3), Vgpr(v_o3), Vgpr(v_inv_l))
 
         if cfg.dtype == DataType.FP16:
             context.v_cvt_pkrtz_f16_f32(Vgpr(v_o0), Vgpr(v_o0), Vgpr(v_o1))
+            if cfg.head_dim == 256:
+                context.v_cvt_pkrtz_f16_f32(Vgpr(v_o1), Vgpr(v_o2), Vgpr(v_o3))
         else:
             context.s_mov_b32(Sgpr(s_perm_bf16), 0x07060302)
-            for vr in (v_o0, v_o1):
+            pack_regs = (v_o0, v_o1, v_o2, v_o3) if cfg.head_dim == 256 else (v_o0, v_o1)
+            for vr in pack_regs:
                 context.v_lshrrev_b32(Vgpr(v_tmp0), 16, Vgpr(vr))
                 context.v_and_b32(Vgpr(v_tmp0), 1, Vgpr(v_tmp0))
                 context.v_add_u32(Vgpr(v_tmp1), 0x7FFF, Vgpr(v_tmp0))
                 context.v_add_u32(Vgpr(vr), Vgpr(vr), Vgpr(v_tmp1))
             context.v_perm_b32(Vgpr(v_o0), Vgpr(v_o1), Vgpr(v_o0), Sgpr(s_perm_bf16))
+            if cfg.head_dim == 256:
+                context.v_perm_b32(Vgpr(v_o1), Vgpr(v_o3), Vgpr(v_o2), Sgpr(s_perm_bf16))
 
-        context.v_lshlrev_b32(Vgpr(v_po_off), 2, Vgpr(v_tid))
-        context.s_lshr_b32(Sgpr(s_t1), Sgpr(s_head_dim), 1)
-        context.v_cmp_gt_u32(Sgpr(s_t1), Vgpr(v_tid))
-        context.v_cndmask_b32(Vgpr(v_po_off), Vgpr(v_oob), Vgpr(v_po_off))
-        context.buffer_store_dword(Vgpr(v_o0), Vgpr(v_po_off), SgprRange(s_srd_o, 4), 0, 0)
+        if cfg.head_dim == 256:
+            context.v_lshlrev_b32(Vgpr(v_po_off), 3, Vgpr(v_tid))
+            context.buffer_store_dwordx2(
+                VgprRange(v_o0, 2), Vgpr(v_po_off), SgprRange(s_srd_o, 4), 0, 0
+            )
+        else:
+            context.v_lshlrev_b32(Vgpr(v_po_off), 2, Vgpr(v_tid))
+            context.s_lshr_b32(Sgpr(s_t1), Sgpr(s_head_dim), 1)
+            context.v_cmp_gt_u32(Sgpr(s_t1), Vgpr(v_tid))
+            context.v_cndmask_b32(Vgpr(v_po_off), Vgpr(v_oob), Vgpr(v_po_off))
+            context.buffer_store_dword(Vgpr(v_o0), Vgpr(v_po_off), SgprRange(s_srd_o, 4), 0, 0)
         context.s_waitcnt(vmcnt=0)
         context.s_endpgm()
         return context.materialize()

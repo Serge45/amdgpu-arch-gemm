@@ -70,21 +70,32 @@ def _ensure_fused_loaded() -> None:
     _FUSED_LOADED = True
 
 
-def fused_rmsnorm(x: "torch.Tensor", weight: "torch.Tensor", eps: float = 1e-5) -> "torch.Tensor":
+def fused_rmsnorm(
+    x: "torch.Tensor", weight: "torch.Tensor", eps: float = 1e-5, weight_offset: float = 0.0
+) -> "torch.Tensor":
     _ensure_fused_loaded()
-    return torch.ops.amdgpu_arch_fused.rmsnorm(x, weight, eps)
+    return torch.ops.amdgpu_arch_fused.rmsnorm(x, weight, eps, weight_offset)
 
 
 def fused_add_rmsnorm(
-    x: "torch.Tensor", residual: "torch.Tensor", weight: "torch.Tensor", eps: float = 1e-5
+    x: "torch.Tensor",
+    residual: "torch.Tensor",
+    weight: "torch.Tensor",
+    eps: float = 1e-5,
+    weight_offset: float = 0.0,
 ) -> "torch.Tensor":
     _ensure_fused_loaded()
-    return torch.ops.amdgpu_arch_fused.add_rmsnorm(x, residual, weight, eps)
+    return torch.ops.amdgpu_arch_fused.add_rmsnorm(x, residual, weight, eps, weight_offset)
 
 
 def fused_swiglu(gate_up: "torch.Tensor") -> "torch.Tensor":
     _ensure_fused_loaded()
     return torch.ops.amdgpu_arch_fused.swiglu(gate_up)
+
+
+def fused_geglu(gate_up: "torch.Tensor") -> "torch.Tensor":
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.geglu(gate_up)
 
 
 def fused_rope_kv_write(
@@ -103,6 +114,7 @@ def fused_rope_kv_write(
     q_norm_w: Optional["torch.Tensor"] = None,
     k_norm_w: Optional["torch.Tensor"] = None,
     qk_norm_eps: float = 1e-6,
+    qk_norm_weight_offset: float = 0.0,
 ) -> "torch.Tensor":
     _ensure_fused_loaded()
     return torch.ops.amdgpu_arch_fused.rope_kv_write(
@@ -121,6 +133,7 @@ def fused_rope_kv_write(
         q_norm_w,
         k_norm_w,
         qk_norm_eps,
+        qk_norm_weight_offset,
     )
 
 
@@ -137,22 +150,31 @@ def fused_dynamic_fp8_quant(x: "torch.Tensor") -> tuple["torch.Tensor", "torch.T
 
 
 def fused_rmsnorm_fp8_quant(
-    x: "torch.Tensor", weight: "torch.Tensor", eps: float = 1e-5
+    x: "torch.Tensor", weight: "torch.Tensor", eps: float = 1e-5, weight_offset: float = 0.0
 ) -> tuple["torch.Tensor", "torch.Tensor"]:
     _ensure_fused_loaded()
-    return torch.ops.amdgpu_arch_fused.rmsnorm_fp8_quant(x, weight, eps)
+    return torch.ops.amdgpu_arch_fused.rmsnorm_fp8_quant(x, weight, eps, weight_offset)
 
 
 def fused_add_rmsnorm_fp8_quant(
-    x: "torch.Tensor", residual: "torch.Tensor", weight: "torch.Tensor", eps: float = 1e-5
+    x: "torch.Tensor",
+    residual: "torch.Tensor",
+    weight: "torch.Tensor",
+    eps: float = 1e-5,
+    weight_offset: float = 0.0,
 ) -> tuple["torch.Tensor", "torch.Tensor"]:
     _ensure_fused_loaded()
-    return torch.ops.amdgpu_arch_fused.add_rmsnorm_fp8_quant(x, residual, weight, eps)
+    return torch.ops.amdgpu_arch_fused.add_rmsnorm_fp8_quant(x, residual, weight, eps, weight_offset)
 
 
 def fused_swiglu_fp8_quant(gate_up: "torch.Tensor") -> tuple["torch.Tensor", "torch.Tensor"]:
     _ensure_fused_loaded()
     return torch.ops.amdgpu_arch_fused.swiglu_fp8_quant(gate_up)
+
+
+def fused_geglu_fp8_quant(gate_up: "torch.Tensor") -> tuple["torch.Tensor", "torch.Tensor"]:
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.geglu_fp8_quant(gate_up)
 
 
 def fused_fp8_gemm_skinny(

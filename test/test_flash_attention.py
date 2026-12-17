@@ -40,6 +40,7 @@ def _run_fa2_vm(
     q_tiles_per_wave: int = 1,
     window_size: int = 0,
     causal_offset: int = 0,
+    softcap: float = 0.0,
 ) -> None:
     np.random.seed(42)
     q_f32 = np.random.uniform(-0.8, 0.8, size=(seq_q, head_dim)).astype(np.float32)
@@ -73,6 +74,8 @@ def _run_fa2_vm(
 
     scale = 1.0 / math.sqrt(head_dim)
     scores = (q_ref @ k_ref.T) * scale
+    if softcap > 0.0:
+        scores = np.tanh(scores / softcap) * softcap
     q_idx = np.arange(seq_q)[:, None] + causal_offset
     k_idx = np.arange(seq_kv)[None, :]
     if causal:
@@ -121,6 +124,9 @@ def _run_fa2_vm(
     vm.smem.mem[52:56] = int.to_bytes(1 if causal else 0, 4, "little")
     vm.smem.mem[56:60] = int.to_bytes(window_size, 4, "little")
     vm.smem.mem[60:64] = int.to_bytes(causal_offset, 4, "little")
+    if softcap > 0.0:
+        vm.smem.mem[64:68] = struct.pack("f", softcap * math.log2(math.e))
+        vm.smem.mem[68:72] = struct.pack("f", 2.0 / softcap)
 
     vm.vmem.mem[q_off:k_off] = bytearray(q_bytes)
     vm.vmem.mem[k_off:v_off] = bytearray(k_bytes)
@@ -282,4 +288,19 @@ def test_flash_attention_sliding_window_vm(dtype, atol, causal_offset):
         q_tiles_per_wave=1,
         window_size=8,
         causal_offset=causal_offset,
+    )
+
+
+@pytest.mark.parametrize("dtype,atol", [(DataType.BF16, 3e-2), (DataType.FP8, 6e-2)])
+def test_flash_attention_softcap_and_d256_vm(dtype, atol):
+    _run_fa2_vm(
+        16,
+        32,
+        256,
+        dtype,
+        causal=True,
+        block_c=32,
+        atol=atol,
+        q_tiles_per_wave=1,
+        softcap=50.0,
     )

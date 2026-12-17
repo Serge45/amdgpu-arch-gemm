@@ -36,8 +36,10 @@ struct Fa2KernArgs {
     uint32_t causal;
     uint32_t window_size;
     uint32_t causal_offset;
+    float softcap_log2e;
+    float two_over_softcap;
 };
-static_assert(sizeof(Fa2KernArgs) == 64, "Fa2KernArgs must be 64 bytes");
+static_assert(sizeof(Fa2KernArgs) == 72, "Fa2KernArgs must be 72 bytes");
 
 struct FdSplitKernArgs {
     uint64_t q;
@@ -52,8 +54,10 @@ struct FdSplitKernArgs {
     uint32_t num_splits;
     float scale_log2e;
     float v_scale;
+    float softcap_log2e;
+    float two_over_softcap;
 };
-static_assert(sizeof(FdSplitKernArgs) == 72, "FdSplitKernArgs must be 72 bytes");
+static_assert(sizeof(FdSplitKernArgs) == 80, "FdSplitKernArgs must be 80 bytes");
 
 struct FdReduceKernArgs {
     uint64_t po;
@@ -82,8 +86,10 @@ struct FdPagedSplitKernArgs {
     uint32_t num_splits;
     float scale_log2e;
     float v_scale;
+    float softcap_log2e;
+    float two_over_softcap;
 };
-static_assert(sizeof(FdPagedSplitKernArgs) == 88, "FdPagedSplitKernArgs must be 88 bytes");
+static_assert(sizeof(FdPagedSplitKernArgs) == 96, "FdPagedSplitKernArgs must be 96 bytes");
 
 struct FdWorkspace {
     at::Tensor po;
@@ -92,22 +98,23 @@ struct FdWorkspace {
 };
 
 std::unordered_map<std::string, hipModule_t> g_modules;
-hipFunction_t g_fa2_funcs[kMaxDevices][2][3] = {};
-int g_fa2_block_r[kMaxDevices][2][3] = {};
-int g_fa2_block_x[kMaxDevices][2][3] = {};
-hipFunction_t g_fa2_small_funcs[kMaxDevices][2][3] = {};
-int g_fa2_small_block_r[kMaxDevices][2][3] = {};
-int g_fa2_small_block_x[kMaxDevices][2][3] = {};
-hipFunction_t g_fd_split_funcs[kMaxDevices][2][2][3][2] = {};
-hipFunction_t g_fd_reduce_funcs[kMaxDevices][2][2][3][2] = {};
-hipFunction_t g_fd_paged_split_funcs[kMaxDevices][2][2][3][2] = {};
-hipFunction_t g_fd_paged_reduce_funcs[kMaxDevices][2][2][3][2] = {};
+hipFunction_t g_fa2_funcs[kMaxDevices][3][3] = {};
+int g_fa2_block_r[kMaxDevices][3][3] = {};
+int g_fa2_block_x[kMaxDevices][3][3] = {};
+hipFunction_t g_fa2_small_funcs[kMaxDevices][3][3] = {};
+int g_fa2_small_block_r[kMaxDevices][3][3] = {};
+int g_fa2_small_block_x[kMaxDevices][3][3] = {};
+hipFunction_t g_fd_split_funcs[kMaxDevices][3][2][3][2] = {};
+hipFunction_t g_fd_reduce_funcs[kMaxDevices][3][2][3][2] = {};
+hipFunction_t g_fd_paged_split_funcs[kMaxDevices][3][2][3][2] = {};
+hipFunction_t g_fd_paged_reduce_funcs[kMaxDevices][3][2][3][2] = {};
 std::unordered_map<uint64_t, FdWorkspace> g_fd_workspaces;
 
 inline int head_dim_to_idx(int64_t head_dim) {
     if (head_dim == 64) return 0;
     if (head_dim == 128) return 1;
-    TORCH_CHECK(false, "Unsupported head_dim=", head_dim, ", expected 64 or 128");
+    if (head_dim == 256) return 2;
+    TORCH_CHECK(false, "Unsupported head_dim=", head_dim, ", expected 64, 128, or 256");
 }
 
 inline int scalar_type_to_idx(at::ScalarType st) {
@@ -267,7 +274,9 @@ at::Tensor flash_attention_cuda(
     const at::Tensor& v,
     bool causal,
     int64_t window_size,
-    int64_t causal_offset
+    int64_t causal_offset,
+    double softcap,
+    double scale
 ) {
     TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, "Expected 4D [B, H, S, D] tensors");
     TORCH_CHECK(q.is_cuda() && k.device() == q.device() && v.device() == q.device(),
@@ -300,6 +309,11 @@ at::Tensor flash_attention_cuda(
     at::ScalarType out_st = (dt_idx == 2) ? at::kHalf : q.scalar_type();
     at::Tensor o = at::empty({batch, num_heads_q, seq_q, head_dim}, q.options().dtype(out_st));
 
+    const float eff_scale = (scale > 0.0)
+        ? static_cast<float>(scale)
+        : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    const float sc_log2e = (softcap > 0.0) ? (static_cast<float>(softcap) * kLog2E) : 0.0f;
+    const float two_over_sc = (softcap > 0.0) ? (2.0f / static_cast<float>(softcap)) : 0.0f;
     Fa2KernArgs args{
         reinterpret_cast<uint64_t>(q_c.data_ptr()),
         reinterpret_cast<uint64_t>(k_c.data_ptr()),
@@ -309,10 +323,12 @@ at::Tensor flash_attention_cuda(
         static_cast<uint32_t>(seq_kv),
         static_cast<uint32_t>(num_heads_q),
         static_cast<uint32_t>(num_heads_kv),
-        (1.0f / std::sqrt(static_cast<float>(head_dim))) * kLog2E,
+        eff_scale * kLog2E,
         static_cast<uint32_t>(causal ? 1 : 0),
         static_cast<uint32_t>(window_size > 0 ? window_size : 0),
-        static_cast<uint32_t>(causal_offset > 0 ? causal_offset : 0)
+        static_cast<uint32_t>(causal_offset > 0 ? causal_offset : 0),
+        sc_log2e,
+        two_over_sc
     };
 
     hipStream_t stream = at::hip::getCurrentHIPStream(dev_idx).stream();
@@ -344,7 +360,9 @@ at::Tensor launch_flash_decoding_impl(
     int kv_dtype_idx,
     double k_scale,
     double v_scale,
-    int64_t num_splits
+    int64_t num_splits,
+    double softcap,
+    double scale
 ) {
     TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, "Expected 4D [B, H, S, D] tensors");
     TORCH_CHECK(q.is_cuda() && k.device() == q.device() && v.device() == q.device(),
@@ -404,6 +422,11 @@ at::Tensor launch_flash_decoding_impl(
     at::Tensor o = at::empty({batch, num_heads_q, 1, head_dim}, q.options());
 
     hipStream_t stream = at::hip::getCurrentHIPStream(dev_idx).stream();
+    const float eff_scale = (scale > 0.0)
+        ? static_cast<float>(scale)
+        : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    const float sc_log2e = (softcap > 0.0) ? (static_cast<float>(softcap) * kLog2E) : 0.0f;
+    const float two_over_sc = (softcap > 0.0) ? (2.0f / static_cast<float>(softcap)) : 0.0f;
     FdSplitKernArgs split_args{
         reinterpret_cast<uint64_t>(q_c.data_ptr()),
         reinterpret_cast<uint64_t>(k_c.data_ptr()),
@@ -415,8 +438,10 @@ at::Tensor launch_flash_decoding_impl(
         static_cast<uint32_t>(num_heads_q),
         static_cast<uint32_t>(num_heads_kv),
         static_cast<uint32_t>(splits),
-        (1.0f / std::sqrt(static_cast<float>(head_dim))) * kLog2E * static_cast<float>(k_scale),
-        static_cast<float>(v_scale)
+        eff_scale * kLog2E * static_cast<float>(k_scale),
+        static_cast<float>(v_scale),
+        sc_log2e,
+        two_over_sc
     };
     launch_hip_func(
         fn_split,
@@ -448,10 +473,12 @@ at::Tensor flash_decoding_cuda(
     const at::Tensor& q,
     const at::Tensor& k,
     const at::Tensor& v,
-    int64_t num_splits
+    int64_t num_splits,
+    double softcap,
+    double scale
 ) {
     int kv_dt_idx = scalar_type_to_idx(q.scalar_type());
-    return launch_flash_decoding_impl(q, k, v, kv_dt_idx, 1.0, 1.0, num_splits);
+    return launch_flash_decoding_impl(q, k, v, kv_dt_idx, 1.0, 1.0, num_splits, softcap, scale);
 }
 
 at::Tensor flash_decoding_fp8_kv_cuda(
@@ -460,9 +487,11 @@ at::Tensor flash_decoding_fp8_kv_cuda(
     const at::Tensor& v,
     double k_scale,
     double v_scale,
-    int64_t num_splits
+    int64_t num_splits,
+    double softcap,
+    double scale
 ) {
-    return launch_flash_decoding_impl(q, k, v, 2, k_scale, v_scale, num_splits);
+    return launch_flash_decoding_impl(q, k, v, 2, k_scale, v_scale, num_splits, softcap, scale);
 }
 
 at::Tensor flash_decoding_paged_cuda(
@@ -473,7 +502,9 @@ at::Tensor flash_decoding_paged_cuda(
     const at::Tensor& seq_lens,
     double k_scale,
     double v_scale,
-    int64_t num_splits
+    int64_t num_splits,
+    double softcap,
+    double scale
 ) {
     TORCH_CHECK(q.dim() == 4 && k_cache.dim() == 4 && v_cache.dim() == 4,
                 "Expected 4D tensors for q, k_cache, v_cache");
@@ -539,6 +570,11 @@ at::Tensor flash_decoding_paged_cuda(
     at::Tensor o = at::empty({batch, num_heads_q, 1, head_dim}, q.options());
 
     hipStream_t stream = at::hip::getCurrentHIPStream(dev_idx).stream();
+    const float eff_scale = (scale > 0.0)
+        ? static_cast<float>(scale)
+        : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    const float sc_log2e = (softcap > 0.0) ? (static_cast<float>(softcap) * kLog2E) : 0.0f;
+    const float two_over_sc = (softcap > 0.0) ? (2.0f / static_cast<float>(softcap)) : 0.0f;
     FdPagedSplitKernArgs split_args{
         reinterpret_cast<uint64_t>(q_c.data_ptr()),
         reinterpret_cast<uint64_t>(k_c.data_ptr()),
@@ -552,8 +588,10 @@ at::Tensor flash_decoding_paged_cuda(
         static_cast<uint32_t>(num_heads_q),
         static_cast<uint32_t>(num_heads_kv),
         static_cast<uint32_t>(splits),
-        (1.0f / std::sqrt(static_cast<float>(head_dim))) * kLog2E * static_cast<float>(k_scale),
-        static_cast<float>(v_scale)
+        eff_scale * kLog2E * static_cast<float>(k_scale),
+        static_cast<float>(v_scale),
+        sc_log2e,
+        two_over_sc
     };
     launch_hip_func(
         fn_split,
@@ -584,10 +622,10 @@ at::Tensor flash_decoding_paged_cuda(
 }  // namespace
 
 TORCH_LIBRARY(amdgpu_arch, m) {
-    m.def("flash_attention(Tensor q, Tensor k, Tensor v, bool causal=False, int window_size=0, int causal_offset=0) -> Tensor");
-    m.def("flash_decoding(Tensor q, Tensor k, Tensor v, int num_splits=0) -> Tensor");
-    m.def("flash_decoding_fp8_kv(Tensor q, Tensor k, Tensor v, float k_scale=1.0, float v_scale=1.0, int num_splits=0) -> Tensor");
-    m.def("flash_decoding_paged(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_table, Tensor seq_lens, float k_scale=1.0, float v_scale=1.0, int num_splits=0) -> Tensor");
+    m.def("flash_attention(Tensor q, Tensor k, Tensor v, bool causal=False, int window_size=0, int causal_offset=0, float softcap=0.0, float scale=0.0) -> Tensor");
+    m.def("flash_decoding(Tensor q, Tensor k, Tensor v, int num_splits=0, float softcap=0.0, float scale=0.0) -> Tensor");
+    m.def("flash_decoding_fp8_kv(Tensor q, Tensor k, Tensor v, float k_scale=1.0, float v_scale=1.0, int num_splits=0, float softcap=0.0, float scale=0.0) -> Tensor");
+    m.def("flash_decoding_paged(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_table, Tensor seq_lens, float k_scale=1.0, float v_scale=1.0, int num_splits=0, float softcap=0.0, float scale=0.0) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(amdgpu_arch, CUDA, m) {

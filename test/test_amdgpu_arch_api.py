@@ -190,12 +190,14 @@ def test_supported_decoder_detection_and_sliding_window() -> None:
     assert _is_supported_decoder_hf(_make_fake_decoder("qwen2", qkv_bias=True), check_device=False) is True
     assert _is_supported_decoder_hf(_make_fake_decoder("qwen3", hidden_size=512, num_heads=8, head_dim=128, qk_norm=True), check_device=False) is True
     assert _is_supported_decoder_hf(_make_fake_decoder("mistral"), check_device=False) is True
+    assert _is_supported_decoder_hf(_make_fake_decoder("gemma2", hidden_size=512, num_heads=2, head_dim=256, hidden_act="gelu_pytorch_tanh"), check_device=False) is True
+    assert _is_supported_decoder_hf(_make_fake_decoder("gemma3_text", hidden_size=512, num_heads=2, head_dim=256, qk_norm=True, hidden_act="gelu_pytorch_tanh"), check_device=False) is True
 
     # Unsupported variants must fall back cleanly
-    assert _is_supported_decoder_hf(_make_fake_decoder("gemma2", hidden_act="gelu_pytorch_tanh"), check_device=False) is False
+    assert _is_supported_decoder_hf(_make_fake_decoder("gemma", hidden_act="gelu_pytorch_tanh"), check_device=False) is False
     assert _is_supported_decoder_hf(_make_fake_decoder("qwen3_moe", moe=True), check_device=False) is False
     assert _is_supported_decoder_hf(_make_fake_decoder("llama", o_bias=True), check_device=False) is False
-    assert _is_supported_decoder_hf(_make_fake_decoder("llama", head_dim=256), check_device=False) is False
+    assert _is_supported_decoder_hf(_make_fake_decoder("llama", head_dim=512), check_device=False) is False
 
     # Sliding window config semantics
     qwen_cfg_off = types.SimpleNamespace(model_type="qwen2", sliding_window=4096, use_sliding_window=False, max_window_layers=28)

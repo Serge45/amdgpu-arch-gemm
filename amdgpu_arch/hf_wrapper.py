@@ -30,6 +30,7 @@ class _FusedCache:
         self.v_caches = v_caches
         self.max_len = max_len
         self.seq_len = 0
+        self.seq_lens: Optional[List[int]] = None
         self.fp8_kv = fp8_kv
         self.k_scales = k_scales
         self.v_scales = v_scales
@@ -102,24 +103,82 @@ if torch is not None and nn is not None:
             input_ids: torch.Tensor,
             past_key_values: Optional[_FusedCache] = None,
             use_cache: bool = True,
+            attention_mask: Optional[torch.Tensor] = None,
+            last_token_only: bool = False,
             **kwargs: Any,
         ):
             batch, seq_q = input_ids.shape
             cache = past_key_values
             if cache is None:
                 cache = self.alloc_cache(batch, max_len=max(self.max_seq_len, seq_q + 256))
-            pos_offset = cache.seq_len
-            seq_kv_len = pos_offset + seq_q
-            logits = self._fused.forward_step(
-                input_ids,
-                cache.k_caches,
-                cache.v_caches,
-                pos_offset=pos_offset,
-                seq_kv_len=seq_kv_len,
-                k_scales=cache.k_scales,
-                v_scales=cache.v_scales,
+            has_left_pad = (
+                attention_mask is not None
+                and seq_q > 1
+                and cache.seq_len == 0
+                and bool((attention_mask[:, :seq_q] == 0).any().item())
             )
-            cache.seq_len = seq_kv_len
+            if has_left_pad:
+                valid_lens: List[int] = []
+                out_chunks: List[Optional[torch.Tensor]] = []
+                logits_full: Optional[torch.Tensor] = None
+                for b in range(batch):
+                    vlen = int(attention_mask[b, :seq_q].sum().item())
+                    vlen = max(1, min(seq_q, vlen))
+                    valid_lens.append(vlen)
+                    pad_b = seq_q - vlen
+                    k_b = [kc[b : b + 1] for kc in cache.k_caches]
+                    v_b = [vc[b : b + 1] for vc in cache.v_caches]
+                    lb = self._fused.forward_step(
+                        input_ids[b : b + 1, pad_b:],
+                        k_b,
+                        v_b,
+                        pos_offset=0,
+                        seq_kv_len=vlen,
+                        k_scales=cache.k_scales,
+                        v_scales=cache.v_scales,
+                        last_token_only=last_token_only,
+                    )
+                    if logits_full is None:
+                        out_seq = 1 if last_token_only else seq_q
+                        logits_full = torch.zeros(
+                            (batch, out_seq, lb.shape[-1]),
+                            device=lb.device,
+                            dtype=lb.dtype,
+                        )
+                    if last_token_only:
+                        logits_full[b : b + 1].copy_(lb)
+                    else:
+                        logits_full[b : b + 1, pad_b:].copy_(lb)
+                logits = logits_full
+                cache.seq_lens = valid_lens
+                cache.seq_len = max(valid_lens)
+            elif seq_q == 1 and cache.seq_lens is not None:
+                logits = self._fused.forward_step(
+                    input_ids,
+                    cache.k_caches,
+                    cache.v_caches,
+                    pos_offset=0,
+                    seq_kv_len=0,
+                    k_scales=cache.k_scales,
+                    v_scales=cache.v_scales,
+                    seq_lens=cache.seq_lens,
+                )
+                cache.seq_lens = [s + 1 for s in cache.seq_lens]
+                cache.seq_len = max(cache.seq_lens)
+            else:
+                pos_offset = cache.seq_len
+                seq_kv_len = pos_offset + seq_q
+                logits = self._fused.forward_step(
+                    input_ids,
+                    cache.k_caches,
+                    cache.v_caches,
+                    pos_offset=pos_offset,
+                    seq_kv_len=seq_kv_len,
+                    k_scales=cache.k_scales,
+                    v_scales=cache.v_scales,
+                    last_token_only=last_token_only,
+                )
+                cache.seq_len = seq_kv_len
             try:
                 from transformers.modeling_outputs import CausalLMOutputWithPast
 
@@ -153,15 +212,15 @@ if torch is not None and nn is not None:
                 eos_ids.update(int(x) for x in eos_token_id)
 
             cache = self.alloc_cache(batch, max_len=prompt_len + max_new_tokens + 16)
-            logits = self._fused.forward_step(
+            attention_mask = kwargs.get("attention_mask", None)
+            out = self.forward(
                 input_ids,
-                cache.k_caches,
-                cache.v_caches,
-                pos_offset=0,
-                seq_kv_len=prompt_len,
+                past_key_values=cache,
+                use_cache=True,
+                attention_mask=attention_mask,
                 last_token_only=True,
             )
-            cache.seq_len = prompt_len
+            logits = out.logits if hasattr(out, "logits") else out[0]
 
             def _sample_next(step_logits: torch.Tensor) -> torch.Tensor:
                 last = step_logits[:, -1, :]
@@ -190,15 +249,12 @@ if torch is not None and nn is not None:
                 for _ in range(max_new_tokens - 1):
                     if eos_ids and bool(finished.all().item()):
                         break
-                    cur_pos = cache.seq_len
-                    logits = self._fused.forward_step(
+                    out = self.forward(
                         next_tok,
-                        cache.k_caches,
-                        cache.v_caches,
-                        pos_offset=cur_pos,
-                        seq_kv_len=cur_pos + 1,
+                        past_key_values=cache,
+                        use_cache=True,
                     )
-                    cache.seq_len = cur_pos + 1
+                    logits = out.logits if hasattr(out, "logits") else out[0]
                     next_tok = _sample_next(logits)
                     tokens.append(next_tok)
                     if eos_ids:
@@ -218,10 +274,15 @@ def _is_supported_decoder_hf(model: Any, check_device: bool = True) -> bool:
     cfg = getattr(model, "config", None)
     if cfg is not None:
         model_type = str(getattr(cfg, "model_type", "")).lower()
-        if model_type in ("gemma", "gemma2", "gemma3", "gemma3_text"):
+        if model_type in ("gemma",):
             return False
         hidden_act = getattr(cfg, "hidden_act", None)
-        if hidden_act is not None and str(hidden_act).lower() != "silu":
+        if hidden_act is not None and str(hidden_act).lower() not in (
+            "silu",
+            "gelu_pytorch_tanh",
+            "gelu_new",
+            "gelu",
+        ):
             return False
         hidden_size = getattr(cfg, "hidden_size", None)
         num_hq = getattr(cfg, "num_attention_heads", None)
@@ -229,7 +290,7 @@ def _is_supported_decoder_hf(model: Any, check_device: bool = True) -> bool:
         head_dim = int(cfg_hd) if cfg_hd is not None else (
             int(hidden_size) // int(num_hq) if (hidden_size and num_hq) else 0
         )
-        if head_dim not in (64, 128):
+        if head_dim not in (64, 128, 256):
             return False
         if hidden_size is not None and int(hidden_size) % 8 != 0:
             return False
@@ -274,9 +335,9 @@ def optimize(
     """
     One-line inference optimizer for HuggingFace LLMs on MI300X (gfx942).
 
-    For BF16 Llama, Qwen2/Qwen2.5, Qwen3 Dense, and Mistral CausalLMs on gfx942,
+    For BF16 Llama, Qwen2/Qwen2.5, Qwen3 Dense, Mistral, and Gemma-2/Gemma-3 Dense CausalLMs on gfx942,
     replaces the model with `OptimizedLlamaForCausalLM` (full RMSNorm/QKV+Bias/
-    QK-Norm+RoPE+KV/SwiGLU/Skinny-MFMA fusion).
+    QK-Norm+RoPE+KV/SwiGLU+GeGLU/Skinny-MFMA fusion).
     For all other models or devices, safely registers and enables `attn_implementation="amdgpu_arch"`
     with automatic fallback to PyTorch SDPA.
     """
