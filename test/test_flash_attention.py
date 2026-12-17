@@ -38,6 +38,8 @@ def _run_fa2_vm(
     block_c: int = 16,
     atol: float = 2e-2,
     q_tiles_per_wave: int = 1,
+    window_size: int = 0,
+    causal_offset: int = 0,
 ) -> None:
     np.random.seed(42)
     q_f32 = np.random.uniform(-0.8, 0.8, size=(seq_q, head_dim)).astype(np.float32)
@@ -71,9 +73,12 @@ def _run_fa2_vm(
 
     scale = 1.0 / math.sqrt(head_dim)
     scores = (q_ref @ k_ref.T) * scale
+    q_idx = np.arange(seq_q)[:, None] + causal_offset
+    k_idx = np.arange(seq_kv)[None, :]
     if causal:
-        mask = np.triu(np.ones((seq_q, seq_kv), dtype=bool), k=1)
-        scores = np.where(mask, -1e30, scores)
+        scores = np.where(k_idx > q_idx, -1e30, scores)
+    if window_size > 0:
+        scores = np.where(k_idx + window_size <= q_idx, -1e30, scores)
     scores_max = np.max(scores, axis=-1, keepdims=True)
     probs = np.exp(scores - scores_max)
     probs = probs / np.sum(probs, axis=-1, keepdims=True)
@@ -114,6 +119,8 @@ def _run_fa2_vm(
     vm.smem.mem[44:48] = int.to_bytes(1, 4, "little")
     vm.smem.mem[48:52] = struct.pack("f", scale_log2e)
     vm.smem.mem[52:56] = int.to_bytes(1 if causal else 0, 4, "little")
+    vm.smem.mem[56:60] = int.to_bytes(window_size, 4, "little")
+    vm.smem.mem[60:64] = int.to_bytes(causal_offset, 4, "little")
 
     vm.vmem.mem[q_off:k_off] = bytearray(q_bytes)
     vm.vmem.mem[k_off:v_off] = bytearray(k_bytes)
@@ -243,3 +250,36 @@ def test_flash_attention_ping_pong_compile_mi300x(dtype):
     with tempfile.TemporaryDirectory() as tmpdir:
         ret = compile_fa2_kernel(f"fa2_fwd_d128_r256_c64_q2_pp_{dtype.name.lower()}", cfg, tmpdir)
         assert ret == 0
+
+
+@pytest.mark.parametrize("dtype,atol", [(DataType.BF16, 3e-2), (DataType.FP8, 6e-2)])
+def test_flash_attention_chunked_prefill_vm(dtype, atol):
+    _run_fa2_vm(
+        16,
+        32,
+        64,
+        dtype,
+        causal=True,
+        block_c=32,
+        atol=atol,
+        q_tiles_per_wave=1,
+        window_size=0,
+        causal_offset=16,
+    )
+
+
+@pytest.mark.parametrize("dtype,atol", [(DataType.BF16, 3e-2), (DataType.FP8, 6e-2)])
+@pytest.mark.parametrize("causal_offset", [0, 16])
+def test_flash_attention_sliding_window_vm(dtype, atol, causal_offset):
+    _run_fa2_vm(
+        16,
+        32,
+        64,
+        dtype,
+        causal=True,
+        block_c=32,
+        atol=atol,
+        q_tiles_per_wave=1,
+        window_size=8,
+        causal_offset=causal_offset,
+    )

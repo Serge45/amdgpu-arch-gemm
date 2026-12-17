@@ -129,3 +129,79 @@ def test_optimize_cpu_fallback() -> None:
     dummy.config = types.SimpleNamespace(_attn_implementation="sdpa")  # type: ignore[attr-defined]
     out = amdgpu_arch.optimize(dummy)
     assert out is dummy
+
+
+def _make_fake_decoder(
+    model_type: str = "llama",
+    hidden_size: int = 512,
+    num_heads: int = 8,
+    head_dim: int | None = None,
+    inter_size: int = 1024,
+    qkv_bias: bool = False,
+    o_bias: bool = False,
+    qk_norm: bool = False,
+    hidden_act: str = "silu",
+    moe: bool = False,
+):
+    import torch
+
+    eff_hd = head_dim if head_dim is not None else hidden_size // num_heads
+    attn = types.SimpleNamespace(
+        q_proj=torch.nn.Linear(hidden_size, num_heads * eff_hd, bias=qkv_bias),
+        k_proj=torch.nn.Linear(hidden_size, num_heads * eff_hd, bias=qkv_bias),
+        v_proj=torch.nn.Linear(hidden_size, num_heads * eff_hd, bias=qkv_bias),
+        o_proj=torch.nn.Linear(num_heads * eff_hd, hidden_size, bias=o_bias),
+    )
+    if qk_norm:
+        attn.q_norm = types.SimpleNamespace(weight=torch.nn.Parameter(torch.ones(eff_hd)))
+        attn.k_norm = types.SimpleNamespace(weight=torch.nn.Parameter(torch.ones(eff_hd)))
+    if moe:
+        mlp = types.SimpleNamespace(gate=torch.nn.Linear(hidden_size, 8, bias=False), experts=[])
+    else:
+        mlp = types.SimpleNamespace(
+            gate_proj=torch.nn.Linear(hidden_size, inter_size, bias=False),
+            up_proj=torch.nn.Linear(hidden_size, inter_size, bias=False),
+            down_proj=torch.nn.Linear(inter_size, hidden_size, bias=False),
+        )
+    layer0 = types.SimpleNamespace(self_attn=attn, mlp=mlp)
+    inner = types.SimpleNamespace(
+        layers=[layer0],
+        embed_tokens=torch.nn.Embedding(32, hidden_size),
+        norm=types.SimpleNamespace(weight=torch.nn.Parameter(torch.ones(hidden_size))),
+        rotary_emb=object(),
+    )
+    cfg = types.SimpleNamespace(
+        model_type=model_type,
+        hidden_size=hidden_size,
+        num_attention_heads=num_heads,
+        head_dim=eff_hd,
+        intermediate_size=inter_size,
+        hidden_act=hidden_act,
+    )
+    return types.SimpleNamespace(model=inner, lm_head=object(), config=cfg)
+
+
+def test_supported_decoder_detection_and_sliding_window() -> None:
+    pytest.importorskip("torch")
+    from amdgpu_arch.hf_wrapper import _is_supported_decoder_hf
+    from pytorch_ext.llama_fused import _get_layer_sliding_window
+
+    assert _is_supported_decoder_hf(_make_fake_decoder("llama"), check_device=False) is True
+    assert _is_supported_decoder_hf(_make_fake_decoder("qwen2", qkv_bias=True), check_device=False) is True
+    assert _is_supported_decoder_hf(_make_fake_decoder("qwen3", hidden_size=512, num_heads=8, head_dim=128, qk_norm=True), check_device=False) is True
+    assert _is_supported_decoder_hf(_make_fake_decoder("mistral"), check_device=False) is True
+
+    # Unsupported variants must fall back cleanly
+    assert _is_supported_decoder_hf(_make_fake_decoder("gemma2", hidden_act="gelu_pytorch_tanh"), check_device=False) is False
+    assert _is_supported_decoder_hf(_make_fake_decoder("qwen3_moe", moe=True), check_device=False) is False
+    assert _is_supported_decoder_hf(_make_fake_decoder("llama", o_bias=True), check_device=False) is False
+    assert _is_supported_decoder_hf(_make_fake_decoder("llama", head_dim=256), check_device=False) is False
+
+    # Sliding window config semantics
+    qwen_cfg_off = types.SimpleNamespace(model_type="qwen2", sliding_window=4096, use_sliding_window=False, max_window_layers=28)
+    assert _get_layer_sliding_window(qwen_cfg_off, 30) == 0
+    qwen_cfg_on = types.SimpleNamespace(model_type="qwen2", sliding_window=4096, use_sliding_window=True, max_window_layers=20)
+    assert _get_layer_sliding_window(qwen_cfg_on, 19) == 0
+    assert _get_layer_sliding_window(qwen_cfg_on, 20) == 4096
+    mistral_cfg = types.SimpleNamespace(model_type="mistral", sliding_window=4096)
+    assert _get_layer_sliding_window(mistral_cfg, 0) == 4096

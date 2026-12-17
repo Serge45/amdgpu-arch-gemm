@@ -27,7 +27,7 @@ def test_choose_num_splits() -> None:
 
 def test_kernarg_packing_sizes() -> None:
     fa2_args = pack_fa2_kernargs(1, 2, 3, 4, 512, 512, 32, 8, 0.125, True)
-    assert len(fa2_args) == 56
+    assert len(fa2_args) == 64
 
     fd_split_args = pack_fd_split_kernargs(1, 2, 3, 4, 5, 6, 8192, 32, 8, 16, 0.125)
     assert len(fd_split_args) == 72
@@ -46,7 +46,7 @@ def test_co_cache_compile_and_reuse(tmp_path) -> None:
         head_dim=128, dtype=DataType.FP16, cache_dir=cache_dir
     )
     assert os.path.isfile(fa2_co)
-    assert fa2_name == "fa2_fwd_fp16_d128_r64_c64_gfx942"
+    assert fa2_name == "fa2_fwd_fp16_d128_r64_c64_v2_gfx942"
     fa2_mtime = os.path.getmtime(fa2_co)
 
     fa2_co_2, fa2_name_2 = get_or_compile_fa2_co(

@@ -159,6 +159,7 @@ if torch is not None and nn is not None:
                 cache.v_caches,
                 pos_offset=0,
                 seq_kv_len=prompt_len,
+                last_token_only=True,
             )
             cache.seq_len = prompt_len
 
@@ -206,7 +207,7 @@ if torch is not None and nn is not None:
             return torch.cat(tokens, dim=-1)
 
 
-def _is_supported_llama_hf(model: Any) -> bool:
+def _is_supported_decoder_hf(model: Any, check_device: bool = True) -> bool:
     if torch is None or not hasattr(model, "model") or not hasattr(model, "lm_head"):
         return False
     inner = model.model
@@ -214,17 +215,54 @@ def _is_supported_llama_hf(model: Any) -> bool:
         return False
     if len(inner.layers) == 0:
         return False
+    cfg = getattr(model, "config", None)
+    if cfg is not None:
+        model_type = str(getattr(cfg, "model_type", "")).lower()
+        if model_type in ("gemma", "gemma2", "gemma3", "gemma3_text"):
+            return False
+        hidden_act = getattr(cfg, "hidden_act", None)
+        if hidden_act is not None and str(hidden_act).lower() != "silu":
+            return False
+        hidden_size = getattr(cfg, "hidden_size", None)
+        num_hq = getattr(cfg, "num_attention_heads", None)
+        cfg_hd = getattr(cfg, "head_dim", None)
+        head_dim = int(cfg_hd) if cfg_hd is not None else (
+            int(hidden_size) // int(num_hq) if (hidden_size and num_hq) else 0
+        )
+        if head_dim not in (64, 128):
+            return False
+        if hidden_size is not None and int(hidden_size) % 8 != 0:
+            return False
+        inter_size = getattr(cfg, "intermediate_size", None)
+        if inter_size is not None and (2 * int(inter_size)) % 16 != 0:
+            return False
     layer0 = inner.layers[0]
     if not (hasattr(layer0, "self_attn") and hasattr(layer0, "mlp")):
         return False
     attn0 = layer0.self_attn
-    if getattr(attn0.q_proj, "bias", None) is not None:
+    if not (hasattr(attn0, "q_proj") and hasattr(attn0, "k_proj") and hasattr(attn0, "v_proj") and hasattr(attn0, "o_proj")):
         return False
+    if getattr(attn0.o_proj, "bias", None) is not None:
+        return False
+    if getattr(inner, "rotary_emb", None) is None and getattr(attn0, "rotary_emb", None) is None:
+        return False
+    mlp0 = layer0.mlp
+    if not (hasattr(mlp0, "gate_proj") and hasattr(mlp0, "up_proj") and hasattr(mlp0, "down_proj")):
+        return False
+    for proj in (mlp0.gate_proj, mlp0.up_proj, mlp0.down_proj):
+        if getattr(proj, "bias", None) is not None:
+            return False
+    if not check_device:
+        return True
     try:
         param = next(model.parameters())
     except StopIteration:
         return False
     return param.is_cuda and param.dtype == torch.bfloat16 and is_gfx942_device(param.device)
+
+
+def _is_supported_llama_hf(model: Any) -> bool:
+    return _is_supported_decoder_hf(model, check_device=True)
 
 
 def optimize(
@@ -236,12 +274,13 @@ def optimize(
     """
     One-line inference optimizer for HuggingFace LLMs on MI300X (gfx942).
 
-    For BF16 Llama-family CausalLMs on gfx942, replaces the model with
-    `OptimizedLlamaForCausalLM` (full RMSNorm/QKV/RoPE+KV/SwiGLU/Skinny-MFMA fusion).
+    For BF16 Llama, Qwen2/Qwen2.5, Qwen3 Dense, and Mistral CausalLMs on gfx942,
+    replaces the model with `OptimizedLlamaForCausalLM` (full RMSNorm/QKV+Bias/
+    QK-Norm+RoPE+KV/SwiGLU/Skinny-MFMA fusion).
     For all other models or devices, safely registers and enables `attn_implementation="amdgpu_arch"`
     with automatic fallback to PyTorch SDPA.
     """
-    if _is_supported_llama_hf(model):
+    if _is_supported_decoder_hf(model):
         return OptimizedLlamaForCausalLM(
             model, fp8=fp8, fp8_kv=fp8_kv, max_seq_len=max_seq_len
         )

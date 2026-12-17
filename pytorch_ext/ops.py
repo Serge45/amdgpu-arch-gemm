@@ -35,10 +35,12 @@ def pack_fa2_kernargs(
     num_heads_kv: int,
     scale_log2e: float,
     causal: bool,
+    window_size: int = 0,
+    causal_offset: int = 0,
 ) -> bytes:
-    """Pack 56-byte kernarg buffer for FlashAttention-2 Forward."""
+    """Pack 64-byte kernarg buffer for FlashAttention-2 Forward."""
     return struct.pack(
-        "<QQQQIIIIfI",
+        "<QQQQIIIIfIII",
         q_ptr,
         k_ptr,
         v_ptr,
@@ -49,6 +51,8 @@ def pack_fa2_kernargs(
         num_heads_kv,
         scale_log2e,
         int(causal),
+        int(window_size),
+        int(causal_offset),
     )
 
 
@@ -192,7 +196,7 @@ def get_or_compile_fa2_co(
     if cached is not None:
         return cached
     q_tag = f"_q{q_tiles_per_wave}" if q_tiles_per_wave > 1 else ""
-    kernel_name = f"fa2_fwd_{dtype.name.lower()}_d{head_dim}_r{block_r}_c{block_c}{q_tag}_{arch}"
+    kernel_name = f"fa2_fwd_{dtype.name.lower()}_d{head_dim}_r{block_r}_c{block_c}{q_tag}_v2_{arch}"
     co_path = os.path.join(out_dir, f"{kernel_name}.co")
     if not os.path.isfile(co_path):
         cfg = FlashAttentionConfig(
@@ -408,7 +412,12 @@ if torch is not None:
         return batch, num_heads_q, num_heads_kv, seq_q, seq_kv, head_dim
 
     def _fake_flash_attention(
-        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bool = False
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        causal: bool = False,
+        window_size: int = 0,
+        causal_offset: int = 0,
     ) -> torch.Tensor:
         if q.dtype not in _FA2_DTYPE_MAP:
             raise ValueError(f"Unsupported dtype={q.dtype} for flash_attention")
@@ -476,7 +485,12 @@ if torch is not None:
 
         @torch.library.custom_op("amdgpu_arch::flash_attention", mutates_args=())
         def _flash_attention_op(
-            q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bool = False
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            causal: bool = False,
+            window_size: int = 0,
+            causal_offset: int = 0,
         ) -> torch.Tensor:
             if q.dtype not in _FA2_DTYPE_MAP:
                 raise ValueError(
@@ -525,6 +539,8 @@ if torch is not None:
                 num_heads_kv,
                 scale_log2e,
                 causal,
+                window_size=window_size,
+                causal_offset=causal_offset,
             )
             stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
             grid = (num_heads_q, batch, (seq_q + block_r - 1) // block_r)
@@ -826,12 +842,19 @@ if torch is not None:
             _CPP_REGISTERED_FD_PAGED.add(key)
 
     def flash_attention(
-        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bool = False
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        causal: bool = False,
+        window_size: int = 0,
+        causal_offset: int = 0,
     ) -> torch.Tensor:
         """FlashAttention-2 Forward custom op for [B, H, S, D] tensors."""
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
             _ensure_cpp_fa2_registered(q)
-        return torch.ops.amdgpu_arch.flash_attention(q, k, v, causal)
+        return torch.ops.amdgpu_arch.flash_attention(
+            q, k, v, causal, window_size, causal_offset
+        )
 
     def flash_decoding(
         q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_splits: int = 0

@@ -45,6 +45,10 @@ class FusedLlamaLayerWeights:
     w_o: torch.Tensor
     w_gate_up: torch.Tensor
     w_down: torch.Tensor
+    b_qkv: Optional[torch.Tensor] = None
+    q_norm_w: Optional[torch.Tensor] = None
+    k_norm_w: Optional[torch.Tensor] = None
+    sliding_window: int = 0
     s_qkv_1d: Optional[torch.Tensor] = None
     s_qkv_1xN: Optional[torch.Tensor] = None
     s_o_1d: Optional[torch.Tensor] = None
@@ -53,6 +57,23 @@ class FusedLlamaLayerWeights:
     s_gu_1xN: Optional[torch.Tensor] = None
     s_down_1d: Optional[torch.Tensor] = None
     s_down_1xN: Optional[torch.Tensor] = None
+
+
+def _get_layer_sliding_window(cfg: object, layer_idx: int) -> int:
+    """Return effective sliding_window (>0) for a transformer layer, or 0 for full attention."""
+    sw = getattr(cfg, "sliding_window", None)
+    if sw is None or int(sw) <= 0:
+        return 0
+    layer_types = getattr(cfg, "layer_types", None)
+    if layer_types is not None and layer_idx < len(layer_types):
+        return int(sw) if layer_types[layer_idx] == "sliding_attention" else 0
+    model_type = str(getattr(cfg, "model_type", "")).lower()
+    if model_type in ("qwen2", "qwen3"):
+        if not bool(getattr(cfg, "use_sliding_window", False)):
+            return 0
+        max_win_layers = int(getattr(cfg, "max_window_layers", 0))
+        return int(sw) if layer_idx >= max_win_layers else 0
+    return int(sw)
 
 
 class FusedLlamaModel:
@@ -105,17 +126,32 @@ class FusedLlamaModel:
         device = next(hf_model.parameters()).device
         num_heads_q = cfg.num_attention_heads
         num_heads_kv = cfg.num_key_value_heads
-        head_dim = getattr(cfg, "head_dim", cfg.hidden_size // num_heads_q)
+        cfg_hd = getattr(cfg, "head_dim", None)
+        head_dim = int(cfg_hd) if cfg_hd is not None else (cfg.hidden_size // num_heads_q)
         rms_eps = float(getattr(cfg, "rms_norm_eps", 1e-5))
 
         layers: List[FusedLlamaLayerWeights] = []
-        for layer in hf_model.model.layers:
+        for idx, layer in enumerate(hf_model.model.layers):
             attn = layer.self_attn
             mlp = layer.mlp
             w_qkv = torch.cat(
                 [attn.q_proj.weight.data, attn.k_proj.weight.data, attn.v_proj.weight.data],
                 dim=0,
             ).contiguous()
+            qb = getattr(attn.q_proj, "bias", None)
+            kb = getattr(attn.k_proj, "bias", None)
+            vb = getattr(attn.v_proj, "bias", None)
+            b_qkv: Optional[torch.Tensor] = None
+            if qb is not None or kb is not None or vb is not None:
+                qb_t = qb.data if qb is not None else torch.zeros(num_heads_q * head_dim, device=device, dtype=torch.bfloat16)
+                kb_t = kb.data if kb is not None else torch.zeros(num_heads_kv * head_dim, device=device, dtype=torch.bfloat16)
+                vb_t = vb.data if vb is not None else torch.zeros(num_heads_kv * head_dim, device=device, dtype=torch.bfloat16)
+                b_qkv = torch.cat([qb_t, kb_t, vb_t], dim=0).to(torch.bfloat16).contiguous()
+            q_norm_mod = getattr(attn, "q_norm", None)
+            k_norm_mod = getattr(attn, "k_norm", None)
+            q_norm_w = q_norm_mod.weight.data.to(torch.bfloat16).contiguous() if q_norm_mod is not None else None
+            k_norm_w = k_norm_mod.weight.data.to(torch.bfloat16).contiguous() if k_norm_mod is not None else None
+            sliding_window = _get_layer_sliding_window(cfg, idx)
             w_gate_up = torch.cat(
                 [mlp.gate_proj.weight.data, mlp.up_proj.weight.data],
                 dim=0,
@@ -135,6 +171,10 @@ class FusedLlamaModel:
                         w_o=o_w,
                         w_gate_up=gu_w,
                         w_down=down_w,
+                        b_qkv=b_qkv,
+                        q_norm_w=q_norm_w,
+                        k_norm_w=k_norm_w,
+                        sliding_window=sliding_window,
                         s_qkv_1d=s_qkv_1d,
                         s_qkv_1xN=s_qkv_1xN,
                         s_o_1d=s_o_1d,
@@ -154,13 +194,22 @@ class FusedLlamaModel:
                         w_o=attn.o_proj.weight.data.contiguous(),
                         w_gate_up=w_gate_up,
                         w_down=mlp.down_proj.weight.data.contiguous(),
+                        b_qkv=b_qkv,
+                        q_norm_w=q_norm_w,
+                        k_norm_w=k_norm_w,
+                        sliding_window=sliding_window,
                     )
                 )
 
+        rotary_emb = getattr(hf_model.model, "rotary_emb", None)
+        if rotary_emb is None:
+            rotary_emb = getattr(hf_model.model.layers[0].self_attn, "rotary_emb", None)
+        if rotary_emb is None:
+            raise ValueError("Could not locate rotary_emb on model or layer 0 self_attn")
         with torch.no_grad():
             dummy = torch.empty((1, max_seq_len, head_dim), device=device, dtype=torch.float32)
             pos_ids = torch.arange(max_seq_len, device=device, dtype=torch.long).unsqueeze(0)
-            cos, sin = hf_model.model.rotary_emb(dummy, pos_ids)
+            cos, sin = rotary_emb(dummy, pos_ids)
             cos_tab = cos.squeeze(0).float().contiguous()
             sin_tab = sin.squeeze(0).float().contiguous()
 
@@ -249,17 +298,25 @@ class FusedLlamaModel:
                 self.head_dim,
                 k_sc,
                 v_sc,
+                qkv_bias=lw.b_qkv,
+                q_norm_w=lw.q_norm_w,
+                k_norm_w=lw.k_norm_w,
+                qk_norm_eps=self.rms_eps,
             )
+
+            kv_start = 0
+            if seq_q == 1 and lw.sliding_window > 0 and seq_kv_len > lw.sliding_window:
+                kv_start = seq_kv_len - lw.sliding_window
 
             k_in = (
                 k_caches[idx]
-                if seq_kv_len == max_cache_len
-                else k_caches[idx][:, :, :seq_kv_len, :].contiguous()
+                if kv_start == 0 and seq_kv_len == max_cache_len
+                else k_caches[idx][:, :, kv_start:seq_kv_len, :].contiguous()
             )
             v_in = (
                 v_caches[idx]
-                if seq_kv_len == max_cache_len
-                else v_caches[idx][:, :, :seq_kv_len, :].contiguous()
+                if kv_start == 0 and seq_kv_len == max_cache_len
+                else v_caches[idx][:, :, kv_start:seq_kv_len, :].contiguous()
             )
 
             if seq_q == 1:
@@ -278,7 +335,14 @@ class FusedLlamaModel:
             else:
                 k_fa = (k_in.float() * k_sc).bfloat16() if is_fp8_kv else k_in
                 v_fa = (v_in.float() * v_sc).bfloat16() if is_fp8_kv else v_in
-                attn_out = pytorch_ext.flash_attention(q, k_fa, v_fa, causal=True)
+                attn_out = pytorch_ext.flash_attention(
+                    q,
+                    k_fa,
+                    v_fa,
+                    causal=True,
+                    window_size=lw.sliding_window,
+                    causal_offset=pos_offset,
+                )
                 if self.fp8_weights:
                     attn_fp8, attn_scale = fused_bhsd_transpose_fp8_quant(attn_out)
                     o_proj = fused_fp8_linear_prequant(

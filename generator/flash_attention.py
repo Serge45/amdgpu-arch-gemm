@@ -112,7 +112,7 @@ class FlashAttentionConfig:
 
 
 def default_fa2_arguments() -> FunctionArgumentList:
-    """Standard 56-byte kernarg ABI for FlashAttention-2 Forward."""
+    """Standard 64-byte kernarg ABI for FlashAttention-2 Forward."""
     return [
         FunctionArgument("global_buffer", "q", None, 8),
         FunctionArgument("global_buffer", "k", None, 8),
@@ -124,6 +124,8 @@ def default_fa2_arguments() -> FunctionArgumentList:
         FunctionArgument("by_value", "num_heads_kv", None, 4),
         FunctionArgument("by_value", "scale_log2e", None, 4),
         FunctionArgument("by_value", "causal", None, 4),
+        FunctionArgument("by_value", "window_size", None, 4),
+        FunctionArgument("by_value", "causal_offset", None, 4),
     ]
 
 
@@ -297,8 +299,8 @@ def flash_attention_fwd(
         s_q_block_start = 8
         s_kv_limit = 9
         s_kv_next = 10
-        s_kernargs = 12  # 4-aligned for s_load_dwordx4 / s_load_dwordx2
-        context.sgpr_counter = s_kernargs + 14  # 56 bytes = 14 dwords
+        s_kernargs = 12  # 4-aligned for s_load_dwordx4
+        context.sgpr_counter = s_kernargs + 16  # 64 bytes = 16 dwords
 
         s_seq_q = s_kernargs + 8
         s_seq_kv = s_kernargs + 9
@@ -306,6 +308,8 @@ def flash_attention_fwd(
         s_num_hkv = s_kernargs + 11
         s_scale_log2e = s_kernargs + 12
         s_causal = s_kernargs + 13
+        s_window_size = s_kernargs + 14
+        s_causal_offset = s_kernargs + 15
 
         s_srd_q = ((context.sgpr_counter + 3) // 4) * 4
         context.sgpr_counter = s_srd_q + 4
@@ -322,6 +326,10 @@ def flash_attention_fwd(
         s_head_dim = context.sgpr_counter
         context.sgpr_counter += 1
         s_wid = context.sgpr_counter
+        context.sgpr_counter += 1
+        s_q_abs_start = context.sgpr_counter
+        context.sgpr_counter += 1
+        s_q_abs_end = context.sgpr_counter
         context.sgpr_counter += 1
         context.max_sgpr = max(context.max_sgpr, context.sgpr_counter)
 
@@ -407,14 +415,14 @@ def flash_attention_fwd(
         context.max_agpr = max(context.max_agpr, context.agpr_counter)
 
         # 1. Load kernargs
-        context.comment("Load FA2 kernargs (56 bytes)")
+        context.comment("Load FA2 kernargs (64 bytes)")
         context.s_mov_b32(Sgpr(s_neg_inf), _float_bits(-1e30))
         context.s_mov_b32(Sgpr(s_lds_stride), cfg.lds_stride_bytes)
         context.s_mov_b32(Sgpr(s_head_dim), cfg.head_dim)
         context.s_load_dwordx4(SgprRange(s_kernargs, 4), SgprRange(0, 2), 0)
         context.s_load_dwordx4(SgprRange(s_kernargs + 4, 4), SgprRange(0, 2), 16)
         context.s_load_dwordx4(SgprRange(s_kernargs + 8, 4), SgprRange(0, 2), 32)
-        context.s_load_dwordx2(SgprRange(s_kernargs + 12, 2), SgprRange(0, 2), 48)
+        context.s_load_dwordx4(SgprRange(s_kernargs + 12, 4), SgprRange(0, 2), 48)
         context.s_waitcnt(lgkmcnt=0)
 
         # 2. Compute batch/head SRDs (supports GQA: h_kv = h_q // (H_q // H_kv))
@@ -476,6 +484,8 @@ def flash_attention_fwd(
             context.label(lbl("q_blk_linear"))
             context.s_mul_i32(Sgpr(s_q_block_start), s_q_blk_id, cfg.block_r)
         context.s_add_i32(Sgpr(s_q_block_end), Sgpr(s_q_block_start), cfg.block_r)
+        context.s_add_i32(Sgpr(s_q_abs_start), Sgpr(s_q_block_start), Sgpr(s_causal_offset))
+        context.s_add_i32(Sgpr(s_q_abs_end), Sgpr(s_q_block_end), Sgpr(s_causal_offset))
         q_wave_shift = 4 if q_tiles == 1 else 5
         context.v_lshlrev_b32(Vgpr(v_q_global_list[0]), q_wave_shift, Vgpr(v_wid))
         context.v_add_u32(Vgpr(v_q_global_list[0]), Vgpr(v_q_global_list[0]), Vgpr(v_q_local))
@@ -763,15 +773,25 @@ def flash_attention_fwd(
                 context.s_barrier()
 
         # 6. KV Block Loop with Global-Memory Prefetch Overlap
-        # s_kv_limit = min(seq_kv, q_block_end) if causal != 0 else seq_kv
+        # s_kv_limit = min(seq_kv, q_abs_end) if causal != 0 else seq_kv
         context.s_mov_b32(Sgpr(s_kv_limit), Sgpr(s_seq_kv))
         context.s_cmp_eq_u32(Sgpr(s_causal), 0)
         context.s_cbranch_scc1(lbl("kv_limit_ready"))
-        context.s_cmp_lt_u32(Sgpr(s_seq_kv), Sgpr(s_q_block_end))
-        context.s_cselect_b32(Sgpr(s_kv_limit), Sgpr(s_seq_kv), Sgpr(s_q_block_end))
+        context.s_cmp_lt_u32(Sgpr(s_seq_kv), Sgpr(s_q_abs_end))
+        context.s_cselect_b32(Sgpr(s_kv_limit), Sgpr(s_seq_kv), Sgpr(s_q_abs_end))
         context.label(lbl("kv_limit_ready"))
 
         context.s_mov_b32(Sgpr(s_kv_start), 0)
+        context.s_cmp_eq_u32(Sgpr(s_window_size), 0)
+        context.s_cbranch_scc1(lbl("kv_start_ready"))
+        context.s_cmp_ge_u32(Sgpr(s_q_abs_start), Sgpr(s_window_size))
+        context.s_cbranch_scc0(lbl("kv_start_ready"))
+        context.s_sub_i32(Sgpr(s_kv_start), Sgpr(s_q_abs_start), Sgpr(s_window_size))
+        context.s_add_i32(Sgpr(s_kv_start), Sgpr(s_kv_start), 1)
+        log2_bc = int(math.log2(cfg.block_c))
+        context.s_lshr_b32(Sgpr(s_kv_start), Sgpr(s_kv_start), log2_bc)
+        context.s_lshl_b32(Sgpr(s_kv_start), Sgpr(s_kv_start), log2_bc)
+        context.label(lbl("kv_start_ready"))
         context.s_cmp_lt_u32(Sgpr(s_kv_start), Sgpr(s_kv_limit))
         context.s_cbranch_scc0(lbl("kv_loop_end"))
 
@@ -850,18 +870,28 @@ def flash_attention_fwd(
                 context.v_mov_b32(v_neg_inf, Sgpr(s_neg_inf))
 
                 # Fast scalar interior-tile mask skip:
-                # Skip all masks if kv_end <= seq_kv AND (causal == 0 OR kv_end <= q_block_start)
-                with alloc_tmp_sgpr(1) as s_kv_end:
+                # Skip all masks if kv_end <= seq_kv AND (causal == 0 OR kv_end <= q_abs_start)
+                # AND (window_size == 0 OR kv_start + window_size >= q_abs_end)
+                with alloc_tmp_sgpr(2) as stmp_mask:
+                    s_kv_end, s_win_end = stmp_mask.split(1)
                     context.s_add_i32(s_kv_end, Sgpr(s_kv_start), cfg.block_c)
                     context.s_cmp_le_u32(s_kv_end, Sgpr(s_seq_kv))
                     context.s_cbranch_scc0(qlbl("do_masks"))
                     context.s_cmp_eq_u32(Sgpr(s_causal), 0)
+                    context.s_cbranch_scc1(qlbl("check_win_skip"))
+                    context.s_cmp_le_u32(s_kv_end, Sgpr(s_q_abs_start))
+                    context.s_cbranch_scc0(qlbl("do_masks"))
+                    context.label(qlbl("check_win_skip"))
+                    context.s_cmp_eq_u32(Sgpr(s_window_size), 0)
                     context.s_cbranch_scc1(qlbl("skip_masks"))
-                    context.s_cmp_le_u32(s_kv_end, Sgpr(s_q_block_start))
+                    context.s_add_i32(s_win_end, Sgpr(s_kv_start), Sgpr(s_window_size))
+                    context.s_cmp_ge_u32(s_win_end, Sgpr(s_q_abs_end))
                     context.s_cbranch_scc1(qlbl("skip_masks"))
 
                 context.label(qlbl("do_masks"))
-                # Apply seq_kv and causal masks
+                v_q_abs = v_m_new
+                context.v_add_u32(v_q_abs, Vgpr(v_q_global_list[qt]), Sgpr(s_causal_offset))
+                # Apply seq_kv, causal, and sliding-window masks
                 for c_blk in range(num_c_blks):
                     for r in range(4):
                         v_s = Vgpr(v_s_vals[c_blk] + r)
@@ -878,9 +908,16 @@ def flash_attention_fwd(
 
                         context.s_cmp_eq_u32(Sgpr(s_causal), 1)
                         context.s_cbranch_scc0(qlbl(f"no_cmask_{c_blk}_{r}"))
-                        context.v_cmp_gt_u32(v_k_glob, Vgpr(v_q_global_list[qt]))
+                        context.v_cmp_gt_u32(v_k_glob, v_q_abs)
                         context.v_cndmask_b32(v_s, v_s, v_neg_inf)
                         context.label(qlbl(f"no_cmask_{c_blk}_{r}"))
+
+                        context.s_cmp_eq_u32(Sgpr(s_window_size), 0)
+                        context.s_cbranch_scc1(qlbl(f"no_wmask_{c_blk}_{r}"))
+                        context.v_add_u32(v_k_glob, v_k_glob, Sgpr(s_window_size))
+                        context.v_cmp_gt_u32(v_k_glob, v_q_abs)
+                        context.v_cndmask_b32(v_s, v_neg_inf, v_s)
+                        context.label(qlbl(f"no_wmask_{c_blk}_{r}"))
                 context.label(qlbl("skip_masks"))
 
                 # Row max over local elements
@@ -1122,8 +1159,8 @@ def flash_attention_fwd(
         s_q_block_start = 8
         s_kv_limit = 9
         s_kv_next = 10
-        s_kernargs = 12  # 4-aligned for s_load_dwordx4 / s_load_dwordx2
-        context.sgpr_counter = s_kernargs + 14  # 56 bytes = 14 dwords
+        s_kernargs = 12  # 4-aligned for s_load_dwordx4
+        context.sgpr_counter = s_kernargs + 16  # 64 bytes = 16 dwords
 
         s_seq_q = s_kernargs + 8
         s_seq_kv = s_kernargs + 9
@@ -1131,6 +1168,8 @@ def flash_attention_fwd(
         s_num_hkv = s_kernargs + 11
         s_scale_log2e = s_kernargs + 12
         s_causal = s_kernargs + 13
+        s_window_size = s_kernargs + 14
+        s_causal_offset = s_kernargs + 15
 
         s_srd_q = ((context.sgpr_counter + 3) // 4) * 4
         context.sgpr_counter = s_srd_q + 4
@@ -1142,6 +1181,8 @@ def flash_attention_fwd(
         s_head_dim = context.sgpr_counter; context.sgpr_counter += 1
         s_seven = context.sgpr_counter; context.sgpr_counter += 1
         s_wid = context.sgpr_counter; context.sgpr_counter += 1
+        s_q_abs_start = context.sgpr_counter; context.sgpr_counter += 1
+        s_q_abs_end = context.sgpr_counter; context.sgpr_counter += 1
         context.max_sgpr = max(context.max_sgpr, context.sgpr_counter)
 
         # VGPR allocations (v[0] = t_id)
@@ -1229,7 +1270,7 @@ def flash_attention_fwd(
         context.max_agpr = max(context.max_agpr, context.agpr_counter)
 
         # 1. Load kernargs
-        context.comment("Load FA2 FP8 kernargs (56 bytes)")
+        context.comment("Load FA2 FP8 kernargs (64 bytes)")
         context.s_mov_b32(Sgpr(s_neg_inf), _float_bits(-1e30))
         context.s_mov_b32(Sgpr(s_lds_stride), cfg.lds_stride_bytes)
         context.s_mov_b32(Sgpr(s_head_dim), cfg.head_dim)
@@ -1237,7 +1278,7 @@ def flash_attention_fwd(
         context.s_load_dwordx4(SgprRange(s_kernargs, 4), SgprRange(0, 2), 0)
         context.s_load_dwordx4(SgprRange(s_kernargs + 4, 4), SgprRange(0, 2), 16)
         context.s_load_dwordx4(SgprRange(s_kernargs + 8, 4), SgprRange(0, 2), 32)
-        context.s_load_dwordx2(SgprRange(s_kernargs + 12, 2), SgprRange(0, 2), 48)
+        context.s_load_dwordx4(SgprRange(s_kernargs + 12, 4), SgprRange(0, 2), 48)
         context.s_waitcnt(lgkmcnt=0)
 
         # 2. Setup SRDs: Q/K/V = FP8 (1 byte), O = FP16 (2 bytes)
@@ -1303,6 +1344,8 @@ def flash_attention_fwd(
             context.label(lbl("q_blk_linear"))
             context.s_mul_i32(Sgpr(s_q_block_start), s_q_blk_id, cfg.block_r)
         context.s_add_i32(Sgpr(s_q_block_end), Sgpr(s_q_block_start), cfg.block_r)
+        context.s_add_i32(Sgpr(s_q_abs_start), Sgpr(s_q_block_start), Sgpr(s_causal_offset))
+        context.s_add_i32(Sgpr(s_q_abs_end), Sgpr(s_q_block_end), Sgpr(s_causal_offset))
         q_wave_shift = 4 if q_tiles == 1 else 5
         context.v_lshlrev_b32(Vgpr(v_q_global_list[0]), q_wave_shift, Vgpr(v_wid))
         context.v_add_u32(Vgpr(v_q_global_list[0]), Vgpr(v_q_global_list[0]), Vgpr(v_q_local))
@@ -1541,11 +1584,21 @@ def flash_attention_fwd(
         context.s_mov_b32(Sgpr(s_kv_limit), Sgpr(s_seq_kv))
         context.s_cmp_eq_u32(Sgpr(s_causal), 0)
         context.s_cbranch_scc1(lbl("kv_limit_ready"))
-        context.s_cmp_lt_u32(Sgpr(s_seq_kv), Sgpr(s_q_block_end))
-        context.s_cselect_b32(Sgpr(s_kv_limit), Sgpr(s_seq_kv), Sgpr(s_q_block_end))
+        context.s_cmp_lt_u32(Sgpr(s_seq_kv), Sgpr(s_q_abs_end))
+        context.s_cselect_b32(Sgpr(s_kv_limit), Sgpr(s_seq_kv), Sgpr(s_q_abs_end))
         context.label(lbl("kv_limit_ready"))
 
         context.s_mov_b32(Sgpr(s_kv_start), 0)
+        context.s_cmp_eq_u32(Sgpr(s_window_size), 0)
+        context.s_cbranch_scc1(lbl("kv_start_ready"))
+        context.s_cmp_ge_u32(Sgpr(s_q_abs_start), Sgpr(s_window_size))
+        context.s_cbranch_scc0(lbl("kv_start_ready"))
+        context.s_sub_i32(Sgpr(s_kv_start), Sgpr(s_q_abs_start), Sgpr(s_window_size))
+        context.s_add_i32(Sgpr(s_kv_start), Sgpr(s_kv_start), 1)
+        log2_bc = int(math.log2(cfg.block_c))
+        context.s_lshr_b32(Sgpr(s_kv_start), Sgpr(s_kv_start), log2_bc)
+        context.s_lshl_b32(Sgpr(s_kv_start), Sgpr(s_kv_start), log2_bc)
+        context.label(lbl("kv_start_ready"))
         context.s_cmp_lt_u32(Sgpr(s_kv_start), Sgpr(s_kv_limit))
         context.s_cbranch_scc0(lbl("kv_loop_end"))
 
@@ -1614,16 +1667,25 @@ def flash_attention_fwd(
                 v_neg_inf = v_tmp1
                 context.v_mov_b32(v_neg_inf, Sgpr(s_neg_inf))
 
-                with alloc_tmp_sgpr(1) as s_kv_end:
+                with alloc_tmp_sgpr(2) as stmp_mask:
+                    s_kv_end, s_win_end = stmp_mask.split(1)
                     context.s_add_i32(s_kv_end, Sgpr(s_kv_start), cfg.block_c)
                     context.s_cmp_le_u32(s_kv_end, Sgpr(s_seq_kv))
                     context.s_cbranch_scc0(qlbl("do_masks"))
                     context.s_cmp_eq_u32(Sgpr(s_causal), 0)
+                    context.s_cbranch_scc1(qlbl("check_win_skip"))
+                    context.s_cmp_le_u32(s_kv_end, Sgpr(s_q_abs_start))
+                    context.s_cbranch_scc0(qlbl("do_masks"))
+                    context.label(qlbl("check_win_skip"))
+                    context.s_cmp_eq_u32(Sgpr(s_window_size), 0)
                     context.s_cbranch_scc1(qlbl("skip_masks"))
-                    context.s_cmp_le_u32(s_kv_end, Sgpr(s_q_block_start))
+                    context.s_add_i32(s_win_end, Sgpr(s_kv_start), Sgpr(s_window_size))
+                    context.s_cmp_ge_u32(s_win_end, Sgpr(s_q_abs_end))
                     context.s_cbranch_scc1(qlbl("skip_masks"))
 
                 context.label(qlbl("do_masks"))
+                v_q_abs = v_m_new
+                context.v_add_u32(v_q_abs, Vgpr(v_q_global_list[qt]), Sgpr(s_causal_offset))
                 for c_blk in range(num_c_blks):
                     for r in range(4):
                         v_s = Vgpr(v_s_vals[c_blk] + r)
@@ -1640,9 +1702,16 @@ def flash_attention_fwd(
 
                         context.s_cmp_eq_u32(Sgpr(s_causal), 1)
                         context.s_cbranch_scc0(qlbl(f"no_cmask_{c_blk}_{r}"))
-                        context.v_cmp_gt_u32(v_k_glob, Vgpr(v_q_global_list[qt]))
+                        context.v_cmp_gt_u32(v_k_glob, v_q_abs)
                         context.v_cndmask_b32(v_s, v_s, v_neg_inf)
                         context.label(qlbl(f"no_cmask_{c_blk}_{r}"))
+
+                        context.s_cmp_eq_u32(Sgpr(s_window_size), 0)
+                        context.s_cbranch_scc1(qlbl(f"no_wmask_{c_blk}_{r}"))
+                        context.v_add_u32(v_k_glob, v_k_glob, Sgpr(s_window_size))
+                        context.v_cmp_gt_u32(v_k_glob, v_q_abs)
+                        context.v_cndmask_b32(v_s, v_neg_inf, v_s)
+                        context.label(qlbl(f"no_wmask_{c_blk}_{r}"))
                 context.label(qlbl("skip_masks"))
 
                 v_m_blk = v_tmp0

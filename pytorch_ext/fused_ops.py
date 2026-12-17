@@ -99,6 +99,10 @@ def fused_rope_kv_write(
     head_dim: int,
     k_scale: float = 1.0,
     v_scale: float = 1.0,
+    qkv_bias: Optional["torch.Tensor"] = None,
+    q_norm_w: Optional["torch.Tensor"] = None,
+    k_norm_w: Optional["torch.Tensor"] = None,
+    qk_norm_eps: float = 1e-6,
 ) -> "torch.Tensor":
     _ensure_fused_loaded()
     return torch.ops.amdgpu_arch_fused.rope_kv_write(
@@ -113,6 +117,10 @@ def fused_rope_kv_write(
         head_dim,
         k_scale,
         v_scale,
+        qkv_bias,
+        q_norm_w,
+        k_norm_w,
+        qk_norm_eps,
     )
 
 

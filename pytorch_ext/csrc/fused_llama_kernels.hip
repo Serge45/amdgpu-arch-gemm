@@ -146,7 +146,11 @@ __global__ void fused_rope_kv_write_kernel(
     int64_t num_heads_kv,
     int64_t head_dim,
     float inv_k_scale,
-    float inv_v_scale
+    float inv_v_scale,
+    const uint16_t* __restrict__ qkv_bias,
+    const uint16_t* __restrict__ q_norm_w,
+    const uint16_t* __restrict__ k_norm_w,
+    float qk_norm_eps
 ) {
     const int64_t bs = blockIdx.x;
     const int64_t b = bs / seq_q;
@@ -158,10 +162,18 @@ __global__ void fused_rope_kv_write_kernel(
 
     __shared__ float s_cos[128];
     __shared__ float s_sin[128];
+    __shared__ float s_qn[128];
+    __shared__ float s_kn[128];
     const int64_t pos = pos_offset + s;
     if (tid < head_dim) {
         s_cos[tid] = cos_tab[pos * head_dim + tid];
         s_sin[tid] = sin_tab[pos * head_dim + tid];
+        if (q_norm_w != nullptr) {
+            s_qn[tid] = bf16_to_f32(q_norm_w[tid]);
+        }
+        if (k_norm_w != nullptr) {
+            s_kn[tid] = bf16_to_f32(k_norm_w[tid]);
+        }
     }
     __syncthreads();
 
@@ -170,6 +182,11 @@ __global__ void fused_rope_kv_write_kernel(
     const float s0 = s_sin[lane];
     const float c1 = s_cos[lane + half_d];
     const float s1 = s_sin[lane + half_d];
+    const float q_nw0 = (q_norm_w != nullptr) ? s_qn[lane] : 1.0f;
+    const float q_nw1 = (q_norm_w != nullptr) ? s_qn[lane + half_d] : 1.0f;
+    const float k_nw0 = (k_norm_w != nullptr) ? s_kn[lane] : 1.0f;
+    const float k_nw1 = (k_norm_w != nullptr) ? s_kn[lane + half_d] : 1.0f;
+    const float inv_hd = 1.0f / static_cast<float>(head_dim);
 
     const int64_t qkv_stride = (num_heads_q + 2 * num_heads_kv) * head_dim;
     const uint16_t* row_qkv = qkv + bs * qkv_stride;
@@ -177,9 +194,26 @@ __global__ void fused_rope_kv_write_kernel(
 
     for (int64_t h = wave; h < total_heads; h += 4) {
         if (h < num_heads_q) {
-            const uint16_t* q_in = row_qkv + h * head_dim;
+            const int64_t q_off = h * head_dim;
+            const uint16_t* q_in = row_qkv + q_off;
             float x0 = bf16_to_f32(q_in[lane]);
             float x1 = bf16_to_f32(q_in[lane + half_d]);
+            if (qkv_bias != nullptr) {
+                x0 += bf16_to_f32(qkv_bias[q_off + lane]);
+                x1 += bf16_to_f32(qkv_bias[q_off + lane + half_d]);
+            }
+            if (q_norm_w != nullptr) {
+                float ss = x0 * x0 + x1 * x1;
+                if (half_d == 64) ss += __shfl_xor(ss, 32);
+                ss += __shfl_xor(ss, 16);
+                ss += __shfl_xor(ss, 8);
+                ss += __shfl_xor(ss, 4);
+                ss += __shfl_xor(ss, 2);
+                ss += __shfl_xor(ss, 1);
+                float inv_rms = rsqrtf(ss * inv_hd + qk_norm_eps);
+                x0 = x0 * inv_rms * q_nw0;
+                x1 = x1 * inv_rms * q_nw1;
+            }
             float r0 = x0 * c0 - x1 * s0;
             float r1 = x1 * c1 + x0 * s1;
             uint16_t* q_dst = q_out + ((b * num_heads_q + h) * seq_q + s) * head_dim;
@@ -187,15 +221,35 @@ __global__ void fused_rope_kv_write_kernel(
             q_dst[lane + half_d] = f32_to_bf16(r1);
         } else {
             const int64_t h_kv = h - num_heads_q;
-            const uint16_t* k_in = row_qkv + (num_heads_q + h_kv) * head_dim;
-            const uint16_t* v_in = row_qkv + (num_heads_q + num_heads_kv + h_kv) * head_dim;
+            const int64_t k_off = (num_heads_q + h_kv) * head_dim;
+            const int64_t v_off = (num_heads_q + num_heads_kv + h_kv) * head_dim;
+            const uint16_t* k_in = row_qkv + k_off;
+            const uint16_t* v_in = row_qkv + v_off;
 
             float k0 = bf16_to_f32(k_in[lane]);
             float k1 = bf16_to_f32(k_in[lane + half_d]);
-            float rk0 = k0 * c0 - k1 * s0;
-            float rk1 = k1 * c1 + k0 * s1;
             float v0 = bf16_to_f32(v_in[lane]);
             float v1 = bf16_to_f32(v_in[lane + half_d]);
+            if (qkv_bias != nullptr) {
+                k0 += bf16_to_f32(qkv_bias[k_off + lane]);
+                k1 += bf16_to_f32(qkv_bias[k_off + lane + half_d]);
+                v0 += bf16_to_f32(qkv_bias[v_off + lane]);
+                v1 += bf16_to_f32(qkv_bias[v_off + lane + half_d]);
+            }
+            if (k_norm_w != nullptr) {
+                float ss = k0 * k0 + k1 * k1;
+                if (half_d == 64) ss += __shfl_xor(ss, 32);
+                ss += __shfl_xor(ss, 16);
+                ss += __shfl_xor(ss, 8);
+                ss += __shfl_xor(ss, 4);
+                ss += __shfl_xor(ss, 2);
+                ss += __shfl_xor(ss, 1);
+                float inv_rms = rsqrtf(ss * inv_hd + qk_norm_eps);
+                k0 = k0 * inv_rms * k_nw0;
+                k1 = k1 * inv_rms * k_nw1;
+            }
+            float rk0 = k0 * c0 - k1 * s0;
+            float rk1 = k1 * c1 + k0 * s1;
 
             const int64_t cache_off = ((b * num_heads_kv + h_kv) * max_len + pos) * head_dim;
             if (KV_FP8) {
@@ -306,7 +360,11 @@ at::Tensor fused_rope_kv_write_cuda(
     int64_t num_heads_kv,
     int64_t head_dim,
     double k_scale,
-    double v_scale
+    double v_scale,
+    const c10::optional<at::Tensor>& qkv_bias,
+    const c10::optional<at::Tensor>& q_norm_w,
+    const c10::optional<at::Tensor>& k_norm_w,
+    double qk_norm_eps
 ) {
     TORCH_CHECK(qkv.dim() == 3 && qkv.scalar_type() == at::kBFloat16, "qkv must be [B, S, D_tot] BF16");
     TORCH_CHECK(cos_tab.scalar_type() == at::kFloat && sin_tab.scalar_type() == at::kFloat, "cos/sin must be FP32");
@@ -314,6 +372,32 @@ at::Tensor fused_rope_kv_write_cuda(
     TORCH_CHECK(head_dim == 64 || head_dim == 128, "head_dim must be 64 or 128");
 
     at::Tensor qkv_c = qkv.is_contiguous() ? qkv : qkv.contiguous();
+    const int64_t qkv_tot = (num_heads_q + 2 * num_heads_kv) * head_dim;
+    at::Tensor bias_c;
+    const uint16_t* bias_ptr = nullptr;
+    if (qkv_bias.has_value() && qkv_bias->defined()) {
+        TORCH_CHECK(qkv_bias->is_cuda() && qkv_bias->scalar_type() == at::kBFloat16 && qkv_bias->numel() == qkv_tot,
+                    "qkv_bias must be BF16 GPU tensor of size (H_q + 2*H_kv)*head_dim");
+        bias_c = qkv_bias->is_contiguous() ? *qkv_bias : qkv_bias->contiguous();
+        bias_ptr = reinterpret_cast<const uint16_t*>(bias_c.data_ptr());
+    }
+    at::Tensor qn_c;
+    const uint16_t* qn_ptr = nullptr;
+    if (q_norm_w.has_value() && q_norm_w->defined()) {
+        TORCH_CHECK(q_norm_w->is_cuda() && q_norm_w->scalar_type() == at::kBFloat16 && q_norm_w->numel() == head_dim,
+                    "q_norm_w must be BF16 GPU tensor of size head_dim");
+        qn_c = q_norm_w->is_contiguous() ? *q_norm_w : q_norm_w->contiguous();
+        qn_ptr = reinterpret_cast<const uint16_t*>(qn_c.data_ptr());
+    }
+    at::Tensor kn_c;
+    const uint16_t* kn_ptr = nullptr;
+    if (k_norm_w.has_value() && k_norm_w->defined()) {
+        TORCH_CHECK(k_norm_w->is_cuda() && k_norm_w->scalar_type() == at::kBFloat16 && k_norm_w->numel() == head_dim,
+                    "k_norm_w must be BF16 GPU tensor of size head_dim");
+        kn_c = k_norm_w->is_contiguous() ? *k_norm_w : k_norm_w->contiguous();
+        kn_ptr = reinterpret_cast<const uint16_t*>(kn_c.data_ptr());
+    }
+
     const int64_t batch = qkv_c.size(0);
     const int64_t seq_q = qkv_c.size(1);
     const int64_t max_len = k_cache.size(2);
@@ -324,6 +408,7 @@ at::Tensor fused_rope_kv_write_cuda(
     dim3 block(256);
     const float inv_k = 1.0f / static_cast<float>(k_scale);
     const float inv_v = 1.0f / static_cast<float>(v_scale);
+    const float eps_f = static_cast<float>(qk_norm_eps);
 
     if (k_cache.scalar_type() == at::kFloat8_e4m3fnuz) {
         hipLaunchKernelGGL(
@@ -336,7 +421,8 @@ at::Tensor fused_rope_kv_write_cuda(
             k_cache.data_ptr(),
             v_cache.data_ptr(),
             seq_q, max_len, pos_offset, num_heads_q, num_heads_kv, head_dim,
-            inv_k, inv_v
+            inv_k, inv_v,
+            bias_ptr, qn_ptr, kn_ptr, eps_f
         );
     } else {
         TORCH_CHECK(k_cache.scalar_type() == at::kBFloat16 && v_cache.scalar_type() == at::kBFloat16,
@@ -351,7 +437,8 @@ at::Tensor fused_rope_kv_write_cuda(
             k_cache.data_ptr(),
             v_cache.data_ptr(),
             seq_q, max_len, pos_offset, num_heads_q, num_heads_kv, head_dim,
-            inv_k, inv_v
+            inv_k, inv_v,
+            bias_ptr, qn_ptr, kn_ptr, eps_f
         );
     }
     return q_out;
@@ -1503,7 +1590,7 @@ TORCH_LIBRARY(amdgpu_arch_fused, m) {
     m.def("rmsnorm(Tensor x, Tensor weight, float eps=1e-5) -> Tensor");
     m.def("add_rmsnorm(Tensor x, Tensor(a!) residual, Tensor weight, float eps=1e-5) -> Tensor");
     m.def("swiglu(Tensor gate_up) -> Tensor");
-    m.def("rope_kv_write(Tensor qkv, Tensor cos, Tensor sin, Tensor(a!) k_cache, Tensor(b!) v_cache, int pos_offset, int num_heads_q, int num_heads_kv, int head_dim, float k_scale=1.0, float v_scale=1.0) -> Tensor");
+    m.def("rope_kv_write(Tensor qkv, Tensor cos, Tensor sin, Tensor(a!) k_cache, Tensor(b!) v_cache, int pos_offset, int num_heads_q, int num_heads_kv, int head_dim, float k_scale=1.0, float v_scale=1.0, Tensor? qkv_bias=None, Tensor? q_norm_w=None, Tensor? k_norm_w=None, float qk_norm_eps=1e-6) -> Tensor");
     m.def("fp8_linear_gemv(Tensor x, Tensor w_fp8, Tensor w_scale) -> Tensor");
     m.def("dynamic_fp8_quant(Tensor x) -> (Tensor, Tensor)");
     m.def("rmsnorm_fp8_quant(Tensor x, Tensor weight, float eps=1e-5) -> (Tensor, Tensor)");

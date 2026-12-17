@@ -34,8 +34,10 @@ struct Fa2KernArgs {
     uint32_t num_heads_kv;
     float scale_log2e;
     uint32_t causal;
+    uint32_t window_size;
+    uint32_t causal_offset;
 };
-static_assert(sizeof(Fa2KernArgs) == 56, "Fa2KernArgs must be 56 bytes");
+static_assert(sizeof(Fa2KernArgs) == 64, "Fa2KernArgs must be 64 bytes");
 
 struct FdSplitKernArgs {
     uint64_t q;
@@ -263,7 +265,9 @@ at::Tensor flash_attention_cuda(
     const at::Tensor& q,
     const at::Tensor& k,
     const at::Tensor& v,
-    bool causal
+    bool causal,
+    int64_t window_size,
+    int64_t causal_offset
 ) {
     TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, "Expected 4D [B, H, S, D] tensors");
     TORCH_CHECK(q.is_cuda() && k.device() == q.device() && v.device() == q.device(),
@@ -306,7 +310,9 @@ at::Tensor flash_attention_cuda(
         static_cast<uint32_t>(num_heads_q),
         static_cast<uint32_t>(num_heads_kv),
         (1.0f / std::sqrt(static_cast<float>(head_dim))) * kLog2E,
-        static_cast<uint32_t>(causal ? 1 : 0)
+        static_cast<uint32_t>(causal ? 1 : 0),
+        static_cast<uint32_t>(window_size > 0 ? window_size : 0),
+        static_cast<uint32_t>(causal_offset > 0 ? causal_offset : 0)
     };
 
     hipStream_t stream = at::hip::getCurrentHIPStream(dev_idx).stream();
@@ -578,7 +584,7 @@ at::Tensor flash_decoding_paged_cuda(
 }  // namespace
 
 TORCH_LIBRARY(amdgpu_arch, m) {
-    m.def("flash_attention(Tensor q, Tensor k, Tensor v, bool causal=False) -> Tensor");
+    m.def("flash_attention(Tensor q, Tensor k, Tensor v, bool causal=False, int window_size=0, int causal_offset=0) -> Tensor");
     m.def("flash_decoding(Tensor q, Tensor k, Tensor v, int num_splits=0) -> Tensor");
     m.def("flash_decoding_fp8_kv(Tensor q, Tensor k, Tensor v, float k_scale=1.0, float v_scale=1.0, int num_splits=0) -> Tensor");
     m.def("flash_decoding_paged(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_table, Tensor seq_lens, float k_scale=1.0, float v_scale=1.0, int num_splits=0) -> Tensor");
