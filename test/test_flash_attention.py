@@ -201,6 +201,10 @@ def test_flash_attention_q2_vm(dtype, atol):
     _run_fa2_vm(29, 37, 64, dtype, causal=True, block_c=32, atol=atol, q_tiles_per_wave=2)
 
 
+def test_flash_attention_separate_lds_xor_vm():
+    _run_fa2_vm(29, 77, 64, DataType.BF16, causal=True, block_c=64, atol=5e-2, q_tiles_per_wave=2)
+
+
 @pytest.mark.parametrize("dtype", [DataType.FP16, DataType.BF16, DataType.FP8])
 def test_flash_attention_q2_compile_mi300x(dtype):
     from generator.flash_attention import generate_fa2_assembly

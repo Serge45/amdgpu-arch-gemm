@@ -61,10 +61,20 @@ class FlashAttentionConfig:
         return self.num_waves * 64
 
     @property
+    def use_separate_lds(self) -> bool:
+        return self.dtype == DataType.FP8
+
+    @property
+    def use_xor_swizzle(self) -> bool:
+        return self.use_separate_lds and self.dtype != DataType.FP8
+
+    @property
     def lds_stride_bytes(self) -> int:
         if self.dtype == DataType.FP8:
             # +8 bytes (8-byte aligned) shifts every row by 1 bank -> 0 bank conflicts for ds_read_b64
             return self.head_dim + 8
+        if self.use_xor_swizzle:
+            return self.head_dim * 2
         # +4 elements (8 bytes) shifts every 4 rows by 32 bytes (8 LDS banks) -> 0 bank conflicts
         return (self.head_dim + 4) * 2
 
@@ -72,11 +82,24 @@ class FlashAttentionConfig:
     def vt_lds_stride_bytes(self) -> int:
         if self.dtype == DataType.FP8:
             return self.block_c + 8
+        if self.use_xor_swizzle:
+            return self.block_c * 2
         # +4 elements (8 bytes) for transposed V_T[D, B_c] -> 0 bank conflicts
         return (self.block_c + 4) * 2
 
     @property
+    def lds_v_offset(self) -> int:
+        if self.use_separate_lds:
+            return self.block_c * self.lds_stride_bytes
+        return 0
+
+    @property
     def lds_usage_bytes(self) -> int:
+        if self.use_separate_lds:
+            return (
+                self.block_c * self.lds_stride_bytes
+                + self.head_dim * self.vt_lds_stride_bytes
+            )
         return max(
             self.block_c * self.lds_stride_bytes,
             self.head_dim * self.vt_lds_stride_bytes,
@@ -145,14 +168,35 @@ def _emit_lds_ring_mfma_multi_q(
     b_regs_list: List[List[int]],
     lds_offset_fn,
     ring_vgpr_base: int | None = None,
+    lds_xor_fn=None,
+    alloc_tmp_sgpr=None,
 ) -> None:
     """Execute multi-Q-tile MFMA sequence sharing each 4-deep ds_read_b64 LDS prefetch."""
     ring_depth = min(4, len(steps))
 
-    def emit_body(v_frags: List[VgprRange]) -> None:
+    def emit_read(v_dst: VgprRange, a_i: int, b_i: int, v_swiz: Vgpr | None) -> None:
+        const_off = lds_offset_fn(a_i, b_i)
+        if lds_xor_fn is None:
+            context.ds_read_b64(v_dst, Vgpr(lds_base_vgpr), const_off)
+            return
+        xor_mask = lds_xor_fn(a_i, b_i)
+        if xor_mask == 0:
+            context.ds_read_b64(v_dst, Vgpr(lds_base_vgpr), const_off)
+            return
+        assert v_swiz is not None
+        if xor_mask <= 64:
+            context.v_xor_b32(v_swiz, Vgpr(lds_base_vgpr), xor_mask)
+        else:
+            assert alloc_tmp_sgpr is not None
+            with alloc_tmp_sgpr(1) as s_xor:
+                context.s_mov_b32(s_xor, xor_mask)
+                context.v_xor_b32(v_swiz, Vgpr(lds_base_vgpr), s_xor)
+        context.ds_read_b64(v_dst, v_swiz, const_off)
+
+    def emit_body(v_frags: List[VgprRange], v_swiz: Vgpr | None) -> None:
         for i in range(ring_depth):
             a_i, b_i = steps[i]
-            context.ds_read_b64(v_frags[i], Vgpr(lds_base_vgpr), lds_offset_fn(a_i, b_i))
+            emit_read(v_frags[i], a_i, b_i, v_swiz)
         for s_idx, (a_idx, b_idx) in enumerate(steps):
             in_flight_after_this = min(ring_depth - 1, len(steps) - 1 - s_idx)
             context.s_waitcnt(lgkmcnt=in_flight_after_this)
@@ -166,15 +210,20 @@ def _emit_lds_ring_mfma_multi_q(
                 )
             if s_idx + ring_depth < len(steps):
                 na, nb = steps[s_idx + ring_depth]
-                context.ds_read_b64(v_frags[slot], Vgpr(lds_base_vgpr), lds_offset_fn(na, nb))
+                emit_read(v_frags[slot], na, nb, v_swiz)
 
     if ring_vgpr_base is not None:
         v_frags = [VgprRange(ring_vgpr_base + i * 2, 2) for i in range(ring_depth)]
-        emit_body(v_frags)
+        if lds_xor_fn is not None:
+            v_swiz = Vgpr(ring_vgpr_base + ring_depth * 2)
+            emit_body(v_frags, v_swiz)
+        else:
+            emit_body(v_frags, None)
     else:
-        with alloc_tmp_vgpr(ring_depth * 2) as v_ring_pool:
+        with alloc_tmp_vgpr(ring_depth * 2 + (1 if lds_xor_fn is not None else 0)) as v_ring_pool:
             v_frags = [VgprRange(v_ring_pool.index + i * 2, 2) for i in range(ring_depth)]
-            emit_body(v_frags)
+            v_swiz = Vgpr(v_ring_pool.index + ring_depth * 2) if lds_xor_fn is not None else None
+            emit_body(v_frags, v_swiz)
 
 
 @gpu_function
@@ -432,17 +481,34 @@ def flash_attention_fwd(
         context.v_lshlrev_b32(Vgpr(v_perm32), 2, Vgpr(v_perm32))
 
         # Precompute LDS read offsets for K (MFMA1) and V_T (MFMA2)
-        # K_lds[row=q_local, col=k_grp]: byte_off = q_local * lds_stride + k_grp * 2
-        with alloc_tmp_vgpr(1) as v_tmp:
-            context.v_mul_lo_u32(Vgpr(v_lds_k_read), Vgpr(v_q_local), Sgpr(s_lds_stride))
-            context.v_lshlrev_b32(v_tmp, 1, Vgpr(v_k_grp))
-            context.v_add_u32(Vgpr(v_lds_k_read), Vgpr(v_lds_k_read), v_tmp)
+        if cfg.use_xor_swizzle:
+            with alloc_tmp_vgpr(2) as vtmp_sw:
+                v_tmp, v_sw_row = vtmp_sw.split(1)
+                context.v_lshlrev_b32(v_sw_row, 3, Vgpr(v_q_local))
+                context.v_lshlrev_b32(v_tmp, 1, Vgpr(v_k_grp))
+                context.v_xor_b32(v_tmp, v_tmp, v_sw_row)
+                context.v_mul_lo_u32(Vgpr(v_lds_k_read), Vgpr(v_q_local), Sgpr(s_lds_stride))
+                context.v_add_u32(Vgpr(v_lds_k_read), Vgpr(v_lds_k_read), v_tmp)
 
-            # V_T_lds[row=q_local (d), col=k_grp (k)]: byte_off = q_local * vt_lds_stride + k_grp * 2
-            with alloc_tmp_sgpr(1) as s_vt_stride:
-                context.s_mov_b32(s_vt_stride, cfg.vt_lds_stride_bytes)
-                context.v_mul_lo_u32(Vgpr(v_lds_v_base), Vgpr(v_q_local), s_vt_stride)
-            context.v_add_u32(Vgpr(v_lds_v_base), Vgpr(v_lds_v_base), v_tmp)
+                with alloc_tmp_sgpr(1) as s_vt_stride:
+                    context.s_mov_b32(s_vt_stride, cfg.vt_lds_stride_bytes)
+                    context.v_mul_lo_u32(Vgpr(v_lds_v_base), Vgpr(v_q_local), s_vt_stride)
+                    context.v_add_u32(Vgpr(v_lds_v_base), Vgpr(v_lds_v_base), v_tmp)
+                    if cfg.lds_v_offset > 0:
+                        context.s_mov_b32(s_vt_stride, cfg.lds_v_offset)
+                        context.v_add_u32(Vgpr(v_lds_v_base), Vgpr(v_lds_v_base), s_vt_stride)
+        else:
+            # K_lds[row=q_local, col=k_grp]: byte_off = q_local * lds_stride + k_grp * 2
+            with alloc_tmp_vgpr(1) as v_tmp:
+                context.v_mul_lo_u32(Vgpr(v_lds_k_read), Vgpr(v_q_local), Sgpr(s_lds_stride))
+                context.v_lshlrev_b32(v_tmp, 1, Vgpr(v_k_grp))
+                context.v_add_u32(Vgpr(v_lds_k_read), Vgpr(v_lds_k_read), v_tmp)
+
+                # V_T_lds[row=q_local (d), col=k_grp (k)]: byte_off = q_local * vt_lds_stride + k_grp * 2
+                with alloc_tmp_sgpr(1) as s_vt_stride:
+                    context.s_mov_b32(s_vt_stride, cfg.vt_lds_stride_bytes)
+                    context.v_mul_lo_u32(Vgpr(v_lds_v_base), Vgpr(v_q_local), s_vt_stride)
+                context.v_add_u32(Vgpr(v_lds_v_base), Vgpr(v_lds_v_base), v_tmp)
 
         # 4. Load Q into v_q_reg_list[qt][d_blk][0:1]
         context.comment("Load Q tile into VGPRs")
@@ -486,16 +552,41 @@ def flash_attention_fwd(
         context.v_lshlrev_b32(Vgpr(v_kv_row0), 2, Vgpr(v_kv_row0))  # grp_id * 4
         context.v_and_b32(Vgpr(v_kv_col_elem), chunks_per_row - 1, Vgpr(v_tid))
         context.v_lshlrev_b32(Vgpr(v_kv_col_elem), 2, Vgpr(v_kv_col_elem))
-        with alloc_tmp_vgpr(1) as v_tmp:
-            context.v_mul_lo_u32(Vgpr(v_kv_lds_off), Vgpr(v_kv_row0), Sgpr(s_lds_stride))
-            context.v_lshlrev_b32(v_tmp, 1, Vgpr(v_kv_col_elem))
-            context.v_add_u32(Vgpr(v_kv_lds_off), Vgpr(v_kv_lds_off), v_tmp)
+        if cfg.use_xor_swizzle:
+            with alloc_tmp_vgpr(2) as vtmp_sw:
+                v_tmp, v_sw = vtmp_sw.split(1)
+                context.v_mul_lo_u32(Vgpr(v_kv_lds_off), Vgpr(v_kv_row0), Sgpr(s_lds_stride))
+                context.v_and_b32(v_sw, 15, Vgpr(v_kv_row0))
+                context.v_lshlrev_b32(v_sw, 3, v_sw)
+                context.v_lshlrev_b32(v_tmp, 1, Vgpr(v_kv_col_elem))
+                context.v_xor_b32(v_tmp, v_tmp, v_sw)
+                context.v_add_u32(Vgpr(v_kv_lds_off), Vgpr(v_kv_lds_off), v_tmp)
 
-            with alloc_tmp_sgpr(1) as s_vt_stride:
-                context.s_mov_b32(s_vt_stride, cfg.vt_lds_stride_bytes)
-                context.v_mul_lo_u32(Vgpr(v_vt_lds_off), Vgpr(v_kv_col_elem), s_vt_stride)
-            context.v_lshlrev_b32(v_tmp, 1, Vgpr(v_kv_row0))
-            context.v_add_u32(Vgpr(v_vt_lds_off), Vgpr(v_vt_lds_off), v_tmp)
+                with alloc_tmp_sgpr(1) as s_vt_stride:
+                    context.s_mov_b32(s_vt_stride, cfg.vt_lds_stride_bytes)
+                    context.v_mul_lo_u32(Vgpr(v_vt_lds_off), Vgpr(v_kv_col_elem), s_vt_stride)
+                    if cfg.lds_v_offset > 0:
+                        context.s_mov_b32(s_vt_stride, cfg.lds_v_offset)
+                        context.v_add_u32(Vgpr(v_vt_lds_off), Vgpr(v_vt_lds_off), s_vt_stride)
+                context.v_and_b32(v_sw, 15, Vgpr(v_kv_col_elem))
+                context.v_lshlrev_b32(v_sw, 3, v_sw)
+                context.v_lshlrev_b32(v_tmp, 1, Vgpr(v_kv_row0))
+                context.v_xor_b32(v_tmp, v_tmp, v_sw)
+                context.v_add_u32(Vgpr(v_vt_lds_off), Vgpr(v_vt_lds_off), v_tmp)
+        else:
+            with alloc_tmp_vgpr(1) as v_tmp:
+                context.v_mul_lo_u32(Vgpr(v_kv_lds_off), Vgpr(v_kv_row0), Sgpr(s_lds_stride))
+                context.v_lshlrev_b32(v_tmp, 1, Vgpr(v_kv_col_elem))
+                context.v_add_u32(Vgpr(v_kv_lds_off), Vgpr(v_kv_lds_off), v_tmp)
+
+                with alloc_tmp_sgpr(1) as s_vt_stride:
+                    context.s_mov_b32(s_vt_stride, cfg.vt_lds_stride_bytes)
+                    context.v_mul_lo_u32(Vgpr(v_vt_lds_off), Vgpr(v_kv_col_elem), s_vt_stride)
+                    if cfg.lds_v_offset > 0:
+                        context.s_mov_b32(s_vt_stride, cfg.lds_v_offset)
+                        context.v_add_u32(Vgpr(v_vt_lds_off), Vgpr(v_vt_lds_off), s_vt_stride)
+                context.v_lshlrev_b32(v_tmp, 1, Vgpr(v_kv_row0))
+                context.v_add_u32(Vgpr(v_vt_lds_off), Vgpr(v_vt_lds_off), v_tmp)
 
         # 5. Initialize O_acc = 0, m = -1e20, l = 0
         # Reuse v_kv_row0 as precomputed byte offset: (v_kv_row0 * head_dim + v_kv_col_elem) * 2
@@ -535,24 +626,38 @@ def flash_attention_fwd(
 
         def emit_lds_write_k() -> None:
             context.s_waitcnt(vmcnt=0)
-            for q in range(quads_per_thread):
-                for r in range(4):
-                    ch = q * 4 + r
-                    lds_const_off = (q * num_col_groups * 4 + r) * cfg.lds_stride_bytes
-                    context.ds_write_b64(
-                        Vgpr(v_kv_lds_off), VgprRange(v_kv_buf[ch], 2), lds_const_off
-                    )
+            if cfg.use_xor_swizzle:
+                with alloc_tmp_vgpr(1) as v_sw_k:
+                    for q in range(quads_per_thread):
+                        for r in range(4):
+                            ch = q * 4 + r
+                            lds_const_off = (q * num_col_groups * 4 + r) * cfg.lds_stride_bytes
+                            if r == 0:
+                                addr_vgpr = Vgpr(v_kv_lds_off)
+                            else:
+                                context.v_xor_b32(v_sw_k, Vgpr(v_kv_lds_off), r << 3)
+                                addr_vgpr = v_sw_k
+                            context.ds_write_b64(
+                                addr_vgpr, VgprRange(v_kv_buf[ch], 2), lds_const_off
+                            )
+            else:
+                for q in range(quads_per_thread):
+                    for r in range(4):
+                        ch = q * 4 + r
+                        lds_const_off = (q * num_col_groups * 4 + r) * cfg.lds_stride_bytes
+                        context.ds_write_b64(
+                            Vgpr(v_kv_lds_off), VgprRange(v_kv_buf[ch], 2), lds_const_off
+                        )
             context.s_waitcnt(lgkmcnt=0)
             context.s_barrier()
 
-        def emit_lds_write_v_transposed() -> None:
+        def emit_lds_write_v_transposed(do_barrier: bool = True) -> None:
             context.s_waitcnt(vmcnt=0)
             with alloc_tmp_sgpr(2) as stmp_perm:
                 s_p_lo, s_p_hi = stmp_perm.split(1)
                 context.s_mov_b32(s_p_lo, 0x05040100)
                 context.s_mov_b32(s_p_hi, 0x07060302)
-                with alloc_tmp_vgpr(8) as vtmp_oct:
-                    t_regs = vtmp_oct.split(1)
+                def emit_vt_body_bf16(t_regs: list[Vgpr], v_sw_vt: Vgpr | None) -> None:
                     for q in range(quads_per_thread):
                         r0_lo, r0_hi = Vgpr(v_kv_buf[q * 4]), Vgpr(v_kv_buf[q * 4] + 1)
                         r1_lo, r1_hi = Vgpr(v_kv_buf[q * 4 + 1]), Vgpr(v_kv_buf[q * 4 + 1] + 1)
@@ -574,15 +679,49 @@ def flash_attention_fwd(
                         context.v_perm_b32(dst[6], r1_hi, r0_hi, s_p_hi)
                         context.v_perm_b32(dst[7], r3_hi, r2_hi, s_p_hi)
                         q_col_off = q * num_col_groups * 4 * 2
-                        for c in range(4):
-                            const_off = c * cfg.vt_lds_stride_bytes + q_col_off
-                            context.ds_write_b64(
-                                Vgpr(v_vt_lds_off),
-                                VgprRange(dst[c * 2].index, 2),
-                                const_off,
-                            )
+                        if cfg.use_xor_swizzle:
+                            assert v_sw_vt is not None
+                            for c in range(4):
+                                xor_mask = q_col_off ^ (c << 3)
+                                const_off = c * cfg.vt_lds_stride_bytes
+                                if xor_mask == 0:
+                                    addr_vgpr = Vgpr(v_vt_lds_off)
+                                elif xor_mask <= 64:
+                                    context.v_xor_b32(v_sw_vt, Vgpr(v_vt_lds_off), xor_mask)
+                                    addr_vgpr = v_sw_vt
+                                else:
+                                    with alloc_tmp_sgpr(1) as s_xor_m:
+                                        context.s_mov_b32(s_xor_m, xor_mask)
+                                        context.v_xor_b32(v_sw_vt, Vgpr(v_vt_lds_off), s_xor_m)
+                                    addr_vgpr = v_sw_vt
+                                context.ds_write_b64(
+                                    addr_vgpr,
+                                    VgprRange(dst[c * 2].index, 2),
+                                    const_off,
+                                )
+                        else:
+                            for c in range(4):
+                                const_off = c * cfg.vt_lds_stride_bytes + q_col_off
+                                context.ds_write_b64(
+                                    Vgpr(v_vt_lds_off),
+                                    VgprRange(dst[c * 2].index, 2),
+                                    const_off,
+                                )
+
+                if cfg.use_separate_lds and num_c_blks * 4 >= 9:
+                    emit_vt_body_bf16(
+                        [Vgpr(v_s_vals[0] + i) for i in range(8)],
+                        Vgpr(v_s_vals[0] + 8) if cfg.use_xor_swizzle else None,
+                    )
+                else:
+                    with alloc_tmp_vgpr(8 + (1 if cfg.use_xor_swizzle else 0)) as vtmp_oct:
+                        v_all = vtmp_oct.split(1)
+                        emit_vt_body_bf16(
+                            v_all[:8], v_all[8] if cfg.use_xor_swizzle else None
+                        )
             context.s_waitcnt(lgkmcnt=0)
-            context.s_barrier()
+            if do_barrier:
+                context.s_barrier()
 
         # 6. KV Block Loop with Global-Memory Prefetch Overlap
         # s_kv_limit = min(seq_kv, q_block_end) if causal != 0 else seq_kv
@@ -627,11 +766,25 @@ def flash_attention_fwd(
             v_lds_k_read,
             a_s_acc_list,
             v_q_reg_list,
-            lambda d_blk, c_blk: c_blk * 16 * cfg.lds_stride_bytes + d_blk * 16 * 2,
+            (lambda d_blk, c_blk: c_blk * 16 * cfg.lds_stride_bytes)
+            if cfg.use_xor_swizzle
+            else (lambda d_blk, c_blk: c_blk * 16 * cfg.lds_stride_bytes + d_blk * 16 * 2),
             ring_vgpr_base=v_s_vals[0] if num_c_blks >= 2 else None,
+            lds_xor_fn=(lambda d_blk, c_blk: d_blk * 32) if cfg.use_xor_swizzle else None,
+            alloc_tmp_sgpr=alloc_tmp_sgpr,
         )
         context.s_setprio(0)
         context.s_nop(0 if num_c_blks >= 2 else 6)
+
+        if cfg.use_separate_lds:
+            context.comment("Transpose V into separate LDS_V and prefetch next K")
+            emit_lds_write_v_transposed(do_barrier=False)
+            context.s_add_i32(Sgpr(s_kv_next), Sgpr(s_kv_start), cfg.block_c)
+            context.s_cmp_lt_u32(Sgpr(s_kv_next), Sgpr(s_kv_limit))
+            context.s_cbranch_scc0(lbl("skip_next_k"))
+            context.comment("Prefetch next K block from global memory")
+            emit_global_load_kv(s_srd_k, s_kv_next)
+            context.label(lbl("skip_next_k"))
 
         # Online Softmax (per Q tile)
         context.comment("Online Softmax (2x ds_bpermute_b32, 0 LDS)")
@@ -779,18 +932,21 @@ def flash_attention_fwd(
                                 Vgpr(v_p_pack_list[qt][c_blk] + pair_idx), v1, v0, s_perm_bf16
                             )
 
-        # Barrier before overwriting LDS with V_T, then transpose & drain V -> LDS
-        context.s_barrier()
-        context.comment("Transpose V in-register (v_perm_b32) and write V_T into LDS")
-        emit_lds_write_v_transposed()
+        if cfg.use_separate_lds:
+            context.s_barrier()
+        else:
+            # Barrier before overwriting LDS with V_T, then transpose & drain V -> LDS
+            context.s_barrier()
+            context.comment("Transpose V in-register (v_perm_b32) and write V_T into LDS")
+            emit_lds_write_v_transposed()
 
-        # Prefetch next K block from global memory to overlap with MFMA2
-        context.s_add_i32(Sgpr(s_kv_next), Sgpr(s_kv_start), cfg.block_c)
-        context.s_cmp_lt_u32(Sgpr(s_kv_next), Sgpr(s_kv_limit))
-        context.s_cbranch_scc0(lbl("skip_next_k"))
-        context.comment("Prefetch next K block from global memory")
-        emit_global_load_kv(s_srd_k, s_kv_next)
-        context.label(lbl("skip_next_k"))
+            # Prefetch next K block from global memory to overlap with MFMA2
+            context.s_add_i32(Sgpr(s_kv_next), Sgpr(s_kv_start), cfg.block_c)
+            context.s_cmp_lt_u32(Sgpr(s_kv_next), Sgpr(s_kv_limit))
+            context.s_cbranch_scc0(lbl("skip_next_k"))
+            context.comment("Prefetch next K block from global memory")
+            emit_global_load_kv(s_srd_k, s_kv_next)
+            context.label(lbl("skip_next_k"))
 
         # MFMA2: O^T += V^T @ P^T (4-deep LDS prefetch ring buffer)
         context.comment("MFMA2: O^T += V^T @ P^T (4-deep LDS ring)")
@@ -808,12 +964,17 @@ def flash_attention_fwd(
             v_lds_v_base,
             a_o_acc_list,
             v_p_pack_list,
-            lambda c_blk, d_blk: d_blk * 16 * cfg.vt_lds_stride_bytes + c_blk * 16 * 2,
+            (lambda c_blk, d_blk: d_blk * 16 * cfg.vt_lds_stride_bytes)
+            if cfg.use_xor_swizzle
+            else (lambda c_blk, d_blk: d_blk * 16 * cfg.vt_lds_stride_bytes + c_blk * 16 * 2),
             ring_vgpr_base=v_s_vals[0] if num_c_blks >= 2 else None,
+            lds_xor_fn=(lambda c_blk, d_blk: c_blk * 32) if cfg.use_xor_swizzle else None,
+            alloc_tmp_sgpr=alloc_tmp_sgpr,
         )
         context.s_setprio(0)
 
-        context.s_barrier()
+        if not cfg.use_separate_lds:
+            context.s_barrier()
         context.s_mov_b32(Sgpr(s_kv_start), Sgpr(s_kv_next))
         context.s_cmp_lt_u32(Sgpr(s_kv_start), Sgpr(s_kv_limit))
         context.s_cbranch_scc1(lbl("kv_loop"))
@@ -1105,7 +1266,10 @@ def flash_attention_fwd(
             with alloc_tmp_sgpr(1) as s_vt_stride:
                 context.s_mov_b32(s_vt_stride, cfg.vt_lds_stride_bytes)
                 context.v_mul_lo_u32(Vgpr(v_lds_v_base), Vgpr(v_q_local), s_vt_stride)
-            context.v_add_u32(Vgpr(v_lds_v_base), Vgpr(v_lds_v_base), v_k_grp_fp8)
+                context.v_add_u32(Vgpr(v_lds_v_base), Vgpr(v_lds_v_base), v_k_grp_fp8)
+                if cfg.lds_v_offset > 0:
+                    context.s_mov_b32(s_vt_stride, cfg.lds_v_offset)
+                    context.v_add_u32(Vgpr(v_lds_v_base), Vgpr(v_lds_v_base), s_vt_stride)
 
         # 4. Load Q into v_q_reg_list[qt][d_blk][0:1] (FP8, 8 bytes/lane per d_blk=32)
         context.comment("Load Q FP8 tile into VGPRs")
@@ -1154,6 +1318,9 @@ def flash_attention_fwd(
             with alloc_tmp_sgpr(1) as s_vt_stride:
                 context.s_mov_b32(s_vt_stride, cfg.vt_lds_stride_bytes)
                 context.v_mul_lo_u32(Vgpr(v_vt_lds_off), Vgpr(v_kv_col_elem), s_vt_stride)
+                if cfg.lds_v_offset > 0:
+                    context.s_mov_b32(s_vt_stride, cfg.lds_v_offset)
+                    context.v_add_u32(Vgpr(v_vt_lds_off), Vgpr(v_vt_lds_off), s_vt_stride)
 
         # 5. Initialize O_acc = 0, m = -1e20, l = 0
         for qt in range(q_tiles):
@@ -1221,7 +1388,7 @@ def flash_attention_fwd(
                 context.label(skip_lbl)
             context.s_barrier()
 
-        def emit_lds_write_v_transposed() -> None:
+        def emit_lds_write_v_transposed(do_barrier: bool = True) -> None:
             skip_lbl = None
             if active_kv_waves < cfg.num_waves:
                 skip_counter[0] += 1
@@ -1305,7 +1472,8 @@ def flash_attention_fwd(
             context.s_waitcnt(lgkmcnt=0)
             if skip_lbl is not None:
                 context.label(skip_lbl)
-            context.s_barrier()
+            if do_barrier:
+                context.s_barrier()
 
         # 6. KV Block Loop
         context.s_mov_b32(Sgpr(s_kv_limit), Sgpr(s_seq_kv))
@@ -1350,6 +1518,14 @@ def flash_attention_fwd(
         )
         context.s_setprio(0)
         context.s_nop(0 if num_c_blks >= 2 else 6)
+
+        context.comment("Transpose V into separate LDS_V and prefetch next K")
+        emit_lds_write_v_transposed(do_barrier=False)
+        context.s_add_i32(Sgpr(s_kv_next), Sgpr(s_kv_start), cfg.block_c)
+        context.s_cmp_lt_u32(Sgpr(s_kv_next), Sgpr(s_kv_limit))
+        context.s_cbranch_scc0(lbl("skip_next_k"))
+        emit_global_load_kv(s_srd_k, s_kv_next)
+        context.label(lbl("skip_next_k"))
 
         # Online Softmax + P_SCALE=128.0 (+7.0 shift)
         context.comment("Online Softmax + P_SCALE=128.0 FP8 pack")
@@ -1484,13 +1660,6 @@ def flash_attention_fwd(
                 )
 
         context.s_barrier()
-        emit_lds_write_v_transposed()
-
-        context.s_add_i32(Sgpr(s_kv_next), Sgpr(s_kv_start), cfg.block_c)
-        context.s_cmp_lt_u32(Sgpr(s_kv_next), Sgpr(s_kv_limit))
-        context.s_cbranch_scc0(lbl("skip_next_k"))
-        emit_global_load_kv(s_srd_k, s_kv_next)
-        context.label(lbl("skip_next_k"))
 
         # MFMA2: O^T += V^T @ P^T (FP8 16x16x32, 4-deep LDS ring)
         context.comment("MFMA2 FP8: O^T += V^T @ P^T (4-deep LDS ring)")
@@ -1513,7 +1682,6 @@ def flash_attention_fwd(
         )
         context.s_setprio(0)
 
-        context.s_barrier()
         context.s_mov_b32(Sgpr(s_kv_start), Sgpr(s_kv_next))
         context.s_cmp_lt_u32(Sgpr(s_kv_start), Sgpr(s_kv_limit))
         context.s_cbranch_scc1(lbl("kv_loop"))
