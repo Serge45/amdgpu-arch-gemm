@@ -521,7 +521,7 @@ if torch is not None:
                 causal,
             )
             stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
-            grid = ((seq_q + block_r - 1) // block_r, num_heads_q, batch)
+            grid = (num_heads_q, batch, (seq_q + block_r - 1) // block_r)
             block = ((block_r // (16 * q_tiles_per_wave)) * 64, 1, 1)
             launch_kernel(
                 fn, grid=grid, block=block, kernargs=kernargs, stream_ptr=stream_ptr

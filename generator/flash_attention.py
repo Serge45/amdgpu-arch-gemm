@@ -189,7 +189,7 @@ def flash_attention_fwd(
     Zero-Transpose Register-Resident FlashAttention-2 Forward kernel (gfx942).
 
     Layout: Q, O = [B, H_q, S_q, D]; K, V = [B, H_kv, S_kv, D], contiguous in D.
-    Grid: (cdiv(S_q, block_r), H_q, B).
+    Grid: (H_q, B, cdiv(S_q, block_r)).
     """
     meta = FunctionMeta(name, arguments)
     meta.group_segment_fixed_size = config.lds_usage_bytes
@@ -236,7 +236,7 @@ def flash_attention_fwd(
         num_c_blks = cfg.block_c // 16
         mfma_fn = context.mfma_inst((16, 16, 1, 16), dtype=cfg.dtype, b_dtype=cfg.dtype)
 
-        # Reserve system SGPRs: s[0:1]=kernarg, s[2]=wg_id_x, s[3]=wg_id_y, s[4]=wg_id_z
+        # Reserve system SGPRs: s[0:1]=kernarg, s[2]=wg_id_x (h_q), s[3]=wg_id_y (b), s[4]=wg_id_z (q_blk)
         s_kv_start = 5
         s_q_block_end = 6
         s_h_kv = 7
@@ -365,14 +365,14 @@ def flash_attention_fwd(
             s_gqa_ratio, s_rem, s_lo, s_hi = stmp_q.split(1)
             # gqa_ratio = H_q / H_kv
             context.s_div_u32(s_gqa_ratio, s_rem, Sgpr(s_num_hq), Sgpr(s_num_hkv), label_prefix=lbl("gqa_ratio_"))
-            # h_kv = wg_id_y / gqa_ratio
-            context.s_div_u32(Sgpr(s_h_kv), s_rem, Sgpr(3), s_gqa_ratio, label_prefix=lbl("gqa_hkv_"))
+            # h_kv = wg_id_x / gqa_ratio
+            context.s_div_u32(Sgpr(s_h_kv), s_rem, Sgpr(2), s_gqa_ratio, label_prefix=lbl("gqa_hkv_"))
 
-            # Q/O head index = wg_id_z * H_q + wg_id_y; head_bytes = seq_q * head_dim * 2
+            # Q/O head index = wg_id_y * H_q + wg_id_x; head_bytes = seq_q * head_dim * 2
             s_head_idx = s_gqa_ratio
             s_head_bytes = s_rem
-            context.s_mul_i32(s_head_idx, Sgpr(4), Sgpr(s_num_hq))
-            context.s_add_i32(s_head_idx, s_head_idx, Sgpr(3))
+            context.s_mul_i32(s_head_idx, Sgpr(3), Sgpr(s_num_hq))
+            context.s_add_i32(s_head_idx, s_head_idx, Sgpr(2))
             context.s_mul_i32(s_head_bytes, Sgpr(s_seq_q), cfg.head_dim * 2)
             context.s_mul_i32(s_lo, s_head_idx, s_head_bytes)
             context.s_mul_hi_u32(s_hi, s_head_idx, s_head_bytes)
@@ -383,8 +383,8 @@ def flash_attention_fwd(
                 context.s_mov_b32(Sgpr(srd_dst + 2), s_head_bytes)
                 context.s_mov_b32(Sgpr(srd_dst + 3), 0x20000)
 
-            # K/V head index = wg_id_z * H_kv + h_kv; head_bytes = seq_kv * head_dim * 2
-            context.s_mul_i32(s_head_idx, Sgpr(4), Sgpr(s_num_hkv))
+            # K/V head index = wg_id_y * H_kv + h_kv; head_bytes = seq_kv * head_dim * 2
+            context.s_mul_i32(s_head_idx, Sgpr(3), Sgpr(s_num_hkv))
             context.s_add_i32(s_head_idx, s_head_idx, Sgpr(s_h_kv))
             context.s_mul_i32(s_head_bytes, Sgpr(s_seq_kv), cfg.head_dim * 2)
             context.s_mul_i32(s_lo, s_head_idx, s_head_bytes)
@@ -404,17 +404,17 @@ def flash_attention_fwd(
         context.v_lshlrev_b32(Vgpr(v_k_grp), 2, Vgpr(v_k_grp))
 
         # q_global = q_blk_id * B_r + w_id * 16 + q_local
-        # When causal != 0, reverse wg_id_x (heaviest last-row blocks first) to eliminate tail-wave imbalance
+        # When causal != 0, reverse wg_id_z (heaviest last-row blocks first) to eliminate tail-wave imbalance
         with alloc_tmp_sgpr(2) as stmp_qblk:
             s_q_blk_id, s_num_q_blks = stmp_qblk.split(1)
-            context.s_mov_b32(s_q_blk_id, Sgpr(2))
+            context.s_mov_b32(s_q_blk_id, Sgpr(4))
             context.s_cmp_eq_u32(Sgpr(s_causal), 0)
             context.s_cbranch_scc1(lbl("q_blk_linear"))
             log2_br = int(math.log2(cfg.block_r))
             context.s_add_i32(s_num_q_blks, Sgpr(s_seq_q), cfg.block_r - 1)
             context.s_lshr_b32(s_num_q_blks, s_num_q_blks, log2_br)
             context.s_sub_i32(s_num_q_blks, s_num_q_blks, 1)
-            context.s_sub_i32(s_q_blk_id, s_num_q_blks, Sgpr(2))
+            context.s_sub_i32(s_q_blk_id, s_num_q_blks, Sgpr(4))
             context.label(lbl("q_blk_linear"))
             context.s_mul_i32(Sgpr(s_q_block_start), s_q_blk_id, cfg.block_r)
         context.s_add_i32(Sgpr(s_q_block_end), Sgpr(s_q_block_start), cfg.block_r)
@@ -893,7 +893,7 @@ def flash_attention_fwd(
         num_d_blks_o = cfg.head_dim // 16
         mfma_fn = context.v_mfma_f32_16x16x32_fp8_fp8
 
-        # Reserve system SGPRs: s[0:1]=kernarg, s[2]=wg_id_x, s[3]=wg_id_y, s[4]=wg_id_z
+        # Reserve system SGPRs: s[0:1]=kernarg, s[2]=wg_id_x (h_q), s[3]=wg_id_y (b), s[4]=wg_id_z (q_blk)
         s_kv_start = 5
         s_q_block_end = 6
         s_h_kv = 7
@@ -1023,12 +1023,12 @@ def flash_attention_fwd(
         with alloc_tmp_sgpr(4) as stmp_q:
             s_gqa_ratio, s_rem, s_lo, s_hi = stmp_q.split(1)
             context.s_div_u32(s_gqa_ratio, s_rem, Sgpr(s_num_hq), Sgpr(s_num_hkv), label_prefix=lbl("gqa_ratio_"))
-            context.s_div_u32(Sgpr(s_h_kv), s_rem, Sgpr(3), s_gqa_ratio, label_prefix=lbl("gqa_hkv_"))
+            context.s_div_u32(Sgpr(s_h_kv), s_rem, Sgpr(2), s_gqa_ratio, label_prefix=lbl("gqa_hkv_"))
 
             s_head_idx = s_gqa_ratio
             s_head_bytes = s_rem
-            context.s_mul_i32(s_head_idx, Sgpr(4), Sgpr(s_num_hq))
-            context.s_add_i32(s_head_idx, s_head_idx, Sgpr(3))
+            context.s_mul_i32(s_head_idx, Sgpr(3), Sgpr(s_num_hq))
+            context.s_add_i32(s_head_idx, s_head_idx, Sgpr(2))
 
             # Q (FP8: seq_q * head_dim * 1)
             context.s_mul_i32(s_head_bytes, Sgpr(s_seq_q), cfg.head_dim)
@@ -1049,7 +1049,7 @@ def flash_attention_fwd(
             context.s_mov_b32(Sgpr(s_srd_o + 3), 0x20000)
 
             # K/V (FP8: seq_kv * head_dim * 1)
-            context.s_mul_i32(s_head_idx, Sgpr(4), Sgpr(s_num_hkv))
+            context.s_mul_i32(s_head_idx, Sgpr(3), Sgpr(s_num_hkv))
             context.s_add_i32(s_head_idx, s_head_idx, Sgpr(s_h_kv))
             context.s_mul_i32(s_head_bytes, Sgpr(s_seq_kv), cfg.head_dim)
             context.s_mul_i32(s_lo, s_head_idx, s_head_bytes)
@@ -1067,17 +1067,17 @@ def flash_attention_fwd(
         context.v_lshrrev_b32(Vgpr(v_k_grp), 4, Vgpr(v_lane))
         context.v_lshlrev_b32(Vgpr(v_k_grp), 2, Vgpr(v_k_grp))  # 0, 4, 8, 12 (for Softmax & O epilogue)
 
-        # Reverse wg_id_x when causal != 0
+        # Reverse wg_id_z when causal != 0
         with alloc_tmp_sgpr(2) as stmp_qblk:
             s_q_blk_id, s_num_q_blks = stmp_qblk.split(1)
-            context.s_mov_b32(s_q_blk_id, Sgpr(2))
+            context.s_mov_b32(s_q_blk_id, Sgpr(4))
             context.s_cmp_eq_u32(Sgpr(s_causal), 0)
             context.s_cbranch_scc1(lbl("q_blk_linear"))
             log2_br = int(math.log2(cfg.block_r))
             context.s_add_i32(s_num_q_blks, Sgpr(s_seq_q), cfg.block_r - 1)
             context.s_lshr_b32(s_num_q_blks, s_num_q_blks, log2_br)
             context.s_sub_i32(s_num_q_blks, s_num_q_blks, 1)
-            context.s_sub_i32(s_q_blk_id, s_num_q_blks, Sgpr(2))
+            context.s_sub_i32(s_q_blk_id, s_num_q_blks, Sgpr(4))
             context.label(lbl("q_blk_linear"))
             context.s_mul_i32(Sgpr(s_q_block_start), s_q_blk_id, cfg.block_r)
         context.s_add_i32(Sgpr(s_q_block_end), Sgpr(s_q_block_start), cfg.block_r)

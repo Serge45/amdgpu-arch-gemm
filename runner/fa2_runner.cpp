@@ -222,9 +222,9 @@ int main(int argc, char** argv) {
         HIP_LAUNCH_PARAM_END
     };
 
-    const uint32_t grid_x = (S_q + block_r - 1) / block_r;
-    const uint32_t grid_y = H_q;
-    const uint32_t grid_z = B;
+    const uint32_t grid_x = H_q;
+    const uint32_t grid_y = B;
+    const uint32_t grid_z = (S_q + block_r - 1) / block_r;
     const uint32_t block_x = (block_r / 16) * 64;
 
     double max_err = 0.0;

@@ -289,10 +289,10 @@ at::Tensor flash_attention_cuda(
     hipStream_t stream = at::hip::getCurrentHIPStream(dev_idx).stream();
     const int64_t block_r = g_fa2_block_r[dev_idx][d_idx][dt_idx] > 0 ? g_fa2_block_r[dev_idx][d_idx][dt_idx] : 64;
     const int64_t block_x = g_fa2_block_x[dev_idx][d_idx][dt_idx] > 0 ? g_fa2_block_x[dev_idx][d_idx][dt_idx] : 256;
-    const uint32_t grid_x = static_cast<uint32_t>((seq_q + block_r - 1) / block_r);
+    const uint32_t num_q_blks = static_cast<uint32_t>((seq_q + block_r - 1) / block_r);
     launch_hip_func(
         fn,
-        grid_x, static_cast<uint32_t>(num_heads_q), static_cast<uint32_t>(batch),
+        static_cast<uint32_t>(num_heads_q), static_cast<uint32_t>(batch), num_q_blks,
         static_cast<uint32_t>(block_x), 1, 1,
         &args, sizeof(args), stream
     );
