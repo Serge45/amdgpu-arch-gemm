@@ -222,3 +222,24 @@ def test_flash_attention_q2_compile_mi300x(dtype):
     with tempfile.TemporaryDirectory() as tmpdir:
         ret = compile_fa2_kernel(f"fa2_fwd_d128_r128_c64_q2_{dtype.name.lower()}", cfg, tmpdir)
         assert ret == 0
+
+
+@pytest.mark.parametrize("dtype", [DataType.BF16, DataType.FP8])
+def test_flash_attention_ping_pong_compile_mi300x(dtype):
+    from generator.flash_attention import generate_fa2_assembly
+    cfg = FlashAttentionConfig(
+        head_dim=128,
+        block_r=256,
+        block_c=64,
+        dtype=dtype,
+        arch="gfx942",
+        q_tiles_per_wave=2,
+        ping_pong=True,
+    )
+    _, meta = generate_fa2_assembly(f"fa2_fwd_d128_r256_c64_q2_pp_{dtype.name.lower()}", cfg)
+    accum_off = max((meta.vgpr_count + 3) // 4 * 4, 4)
+    assert accum_off + meta.agpr_count <= 256
+    assert cfg.lds_usage_bytes <= 65536
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ret = compile_fa2_kernel(f"fa2_fwd_d128_r256_c64_q2_pp_{dtype.name.lower()}", cfg, tmpdir)
+        assert ret == 0
