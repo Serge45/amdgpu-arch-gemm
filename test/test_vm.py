@@ -1260,3 +1260,34 @@ def test_v_cvt_pk_f32_fp8():
             assert abs(got - expected) < 1e-3
 
 
+def test_v_cmp_gt_f32_and_s_cbranch_vccz():
+    from generator.isa import Vgpr
+    context = GpuContext()
+    vm = GcnVirtualMachine(104, 256, 64)
+
+    # Case 1: all lanes f0 <= f1 -> vcc == 0 -> branch taken (v2 stays 111)
+    for lane in range(64):
+        vm.v[0][lane] = GcnVirtualMachine.float_to_gpr_val(1.0)
+        vm.v[1][lane] = GcnVirtualMachine.float_to_gpr_val(2.0)
+        vm.v[2][lane] = 111
+        vm.v[3][lane] = 222
+
+    context.v_cmp_gt_f32(Vgpr(0), Vgpr(1))
+    context.s_cbranch_vccz("skip_a")
+    context.v_mov_b32(Vgpr(2), 999)
+    context.label("skip_a")
+
+    # Case 2: one lane in v4 has f0 > f1 -> vcc != 0 -> branch not taken (v3 becomes 333)
+    for lane in range(64):
+        vm.v[4][lane] = GcnVirtualMachine.float_to_gpr_val(1.0)
+    vm.v[4][17] = GcnVirtualMachine.float_to_gpr_val(3.5)
+    context.v_cmp_gt_f32(Vgpr(4), Vgpr(1))
+    context.s_cbranch_vccz("skip_b")
+    context.v_mov_b32(Vgpr(3), 333)
+    context.label("skip_b")
+
+    vm.run(context)
+    assert all(vm.v[2][lane] == 111 for lane in range(64))
+    assert all(vm.v[3][lane] == 333 for lane in range(64))
+
+

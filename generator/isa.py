@@ -839,6 +839,9 @@ class GpuContext:
     def s_cbranch_scc0(self, name: str):
         self.instructions.append([lambda: f"s_cbranch_scc0 {self.label_name(name)}", name])
 
+    def s_cbranch_vccz(self, name: str):
+        self.instructions.append([lambda: f"s_cbranch_vccz {self.label_name(name)}", name])
+
     def s_branch(self, name: str):
         self.instructions.append([lambda: f"s_branch {self.label_name(name)}", name])
 
@@ -889,6 +892,12 @@ class GpuContext:
     def v_cmp_gt_u32(self, src0: Sgpr | Vgpr | int, vsrc1: Vgpr):
         self.instructions.append(
             [lambda: f"v_cmp_gt_u32 vcc, {str(src0)}, {str(vsrc1)}", src0, vsrc1]
+        )
+
+    @count_gprs
+    def v_cmp_gt_f32(self, src0: Sgpr | Vgpr | int | float, vsrc1: Vgpr):
+        self.instructions.append(
+            [lambda: f"v_cmp_gt_f32 vcc, {str(src0)}, {str(vsrc1)}", src0, vsrc1]
         )
 
     @count_gprs

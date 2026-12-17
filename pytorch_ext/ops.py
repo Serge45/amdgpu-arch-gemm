@@ -151,17 +151,17 @@ def get_cache_dir() -> str:
     )
 
 
-_FA2_CO_CACHE: dict[tuple[str, int, DataType, int, int, str], Tuple[str, str]] = {}
+_FA2_CO_CACHE: dict[tuple[str, int, DataType, int, int, int, str], Tuple[str, str]] = {}
 _FD_CO_CACHE: dict[
     tuple[str, int, DataType, DataType, int, int, str], Tuple[str, str, str]
 ] = {}
 
 
-def choose_fa2_tile(head_dim: int, dtype: DataType) -> Tuple[int, int]:
-    """Select (block_r, block_c) tile size for FlashAttention-2 Prefill."""
-    if head_dim == 128 and dtype in (DataType.FP16, DataType.BF16):
-        return (128, 64)
-    return (64, 64)
+def choose_fa2_tile(head_dim: int, dtype: DataType) -> Tuple[int, int, int]:
+    """Select (block_r, block_c, q_tiles_per_wave) tile size for FlashAttention-2 Prefill."""
+    if head_dim == 128 and dtype in (DataType.FP16, DataType.BF16, DataType.FP8):
+        return (128, 64, 2)
+    return (64, 64, 1)
 
 
 def choose_gqa_group_size(num_heads_q: int, num_heads_kv: int, batch: int = 2) -> int:
@@ -183,14 +183,16 @@ def get_or_compile_fa2_co(
     block_c: int = 64,
     arch: str = "gfx942",
     cache_dir: str | None = None,
+    q_tiles_per_wave: int = 1,
 ) -> Tuple[str, str]:
     """Compile (or reuse cached) FlashAttention-2 .co and return (co_path, kernel_name)."""
     out_dir = cache_dir if cache_dir is not None else get_cache_dir()
-    key = (out_dir, head_dim, dtype, block_r, block_c, arch)
+    key = (out_dir, head_dim, dtype, block_r, block_c, q_tiles_per_wave, arch)
     cached = _FA2_CO_CACHE.get(key)
     if cached is not None:
         return cached
-    kernel_name = f"fa2_fwd_{dtype.name.lower()}_d{head_dim}_r{block_r}_c{block_c}_{arch}"
+    q_tag = f"_q{q_tiles_per_wave}" if q_tiles_per_wave > 1 else ""
+    kernel_name = f"fa2_fwd_{dtype.name.lower()}_d{head_dim}_r{block_r}_c{block_c}{q_tag}_{arch}"
     co_path = os.path.join(out_dir, f"{kernel_name}.co")
     if not os.path.isfile(co_path):
         cfg = FlashAttentionConfig(
@@ -199,6 +201,7 @@ def get_or_compile_fa2_co(
             block_c=block_c,
             dtype=dtype,
             arch=arch,
+            q_tiles_per_wave=q_tiles_per_wave,
         )
         compile_fa2_kernel(kernel_name, cfg, out_dir)
     res = (co_path, kernel_name)
@@ -493,9 +496,13 @@ if torch is not None:
                 (batch, num_heads_q, seq_q, head_dim), device=q.device, dtype=out_dtype
             )
 
-            block_r, block_c = choose_fa2_tile(head_dim, data_type)
+            block_r, block_c, q_tiles_per_wave = choose_fa2_tile(head_dim, data_type)
             co_path, kernel_name = get_or_compile_fa2_co(
-                head_dim=head_dim, dtype=data_type, block_r=block_r, block_c=block_c
+                head_dim=head_dim,
+                dtype=data_type,
+                block_r=block_r,
+                block_c=block_c,
+                q_tiles_per_wave=q_tiles_per_wave,
             )
             dev_idx = q.device.index if q.device.index is not None else 0
             fn = get_kernel_function(co_path, kernel_name, device_idx=dev_idx)
@@ -515,7 +522,7 @@ if torch is not None:
             )
             stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
             grid = ((seq_q + block_r - 1) // block_r, num_heads_q, batch)
-            block = ((block_r // 16) * 64, 1, 1)
+            block = ((block_r // (16 * q_tiles_per_wave)) * 64, 1, 1)
             launch_kernel(
                 fn, grid=grid, block=block, kernargs=kernargs, stream_ptr=stream_ptr
             )
@@ -726,10 +733,14 @@ if torch is not None:
         key = (dev_idx, head_dim, q.dtype)
         if key not in _CPP_REGISTERED_FA2:
             data_type, _ = _FA2_DTYPE_MAP[q.dtype]
-            block_r, block_c = choose_fa2_tile(head_dim, data_type)
-            block_x = (block_r // 16) * 64
+            block_r, block_c, q_tiles_per_wave = choose_fa2_tile(head_dim, data_type)
+            block_x = (block_r // (16 * q_tiles_per_wave)) * 64
             co_path, kernel_name = get_or_compile_fa2_co(
-                head_dim=head_dim, dtype=data_type, block_r=block_r, block_c=block_c
+                head_dim=head_dim,
+                dtype=data_type,
+                block_r=block_r,
+                block_c=block_c,
+                q_tiles_per_wave=q_tiles_per_wave,
             )
             _CPP_EXT.register_fa2_kernel(
                 dev_idx, head_dim, _CPP_DTYPE_IDX[q.dtype], block_r, block_x, co_path, kernel_name

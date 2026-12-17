@@ -196,6 +196,11 @@ class GcnVirtualMachine:
             next_pc = self.labels[GpuContext.get_label_name(name)]
             self.pc = next_pc
 
+    def s_cbranch_vccz(self, name: str):
+        if not any(self.vcc):
+            next_pc = self.labels[GpuContext.get_label_name(name)]
+            self.pc = next_pc
+
     def s_branch(self, name: str):
         next_pc = self.labels[GpuContext.get_label_name(name)]
         self.pc = next_pc
@@ -276,6 +281,13 @@ class GcnVirtualMachine:
         val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(vsrc1)
         for i in range(self.wavefront_size):
             self.vcc[i] = int((val0[i] & 0xFFFFFFFF) > (val1[i] & 0xFFFFFFFF))
+
+    def v_cmp_gt_f32(self, src0: Sgpr | Vgpr | int | float, vsrc1: Vgpr):
+        val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(vsrc1)
+        for i in range(self.wavefront_size):
+            f0 = GcnVirtualMachine.gpr_val_to_float(val0[i])
+            f1 = GcnVirtualMachine.gpr_val_to_float(val1[i])
+            self.vcc[i] = int((not math.isnan(f0)) and (not math.isnan(f1)) and (f0 > f1))
 
     def v_cmp_lt_u32(self, src0: Sgpr | Vgpr | int, vsrc1: Vgpr):
         val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(vsrc1)

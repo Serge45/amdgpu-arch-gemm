@@ -204,6 +204,11 @@ def fused_fp8_gemm_skinny_2n(
     return torch.ops.amdgpu_arch_fused.fp8_gemm_skinny_2n(x_fp8, x_scale, w_fp8, w_scale_1d)
 
 
+def fused_bhsd_transpose_fp8_quant(x: "torch.Tensor") -> tuple["torch.Tensor", "torch.Tensor"]:
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.bhsd_transpose_fp8_quant(x)
+
+
 def fused_fp8_linear_prequant(
     x_fp8: "torch.Tensor",
     x_scale: "torch.Tensor",

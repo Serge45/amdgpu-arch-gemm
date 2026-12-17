@@ -37,6 +37,7 @@ def _run_fa2_vm(
     causal: bool,
     block_c: int = 16,
     atol: float = 2e-2,
+    q_tiles_per_wave: int = 1,
 ) -> None:
     np.random.seed(42)
     q_f32 = np.random.uniform(-0.8, 0.8, size=(seq_q, head_dim)).astype(np.float32)
@@ -86,7 +87,13 @@ def _run_fa2_vm(
 
     vm = GcnVirtualMachine(104, 256, 64)
     context = GpuContext()
-    cfg = FlashAttentionConfig(head_dim=head_dim, block_r=16, block_c=block_c, dtype=dtype)
+    cfg = FlashAttentionConfig(
+        head_dim=head_dim,
+        block_r=16 * q_tiles_per_wave,
+        block_c=block_c,
+        dtype=dtype,
+        q_tiles_per_wave=q_tiles_per_wave,
+    )
 
     for i in range(64):
         vm.v[0][i] = i
@@ -186,4 +193,28 @@ def test_flash_attention_large_tile_compile_mi300x(block_r, block_c, dtype):
         ret = compile_fa2_kernel(
             f"fa2_fwd_d128_r{block_r}_c{block_c}_{dtype.name.lower()}", cfg, tmpdir
         )
+        assert ret == 0
+
+
+@pytest.mark.parametrize("dtype,atol", [(DataType.BF16, 5e-2), (DataType.FP8, 5e-2)])
+def test_flash_attention_q2_vm(dtype, atol):
+    _run_fa2_vm(29, 37, 64, dtype, causal=True, block_c=32, atol=atol, q_tiles_per_wave=2)
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP16, DataType.BF16, DataType.FP8])
+def test_flash_attention_q2_compile_mi300x(dtype):
+    from generator.flash_attention import generate_fa2_assembly
+    cfg = FlashAttentionConfig(
+        head_dim=128,
+        block_r=128,
+        block_c=64,
+        dtype=dtype,
+        arch="gfx942",
+        q_tiles_per_wave=2,
+    )
+    _, meta = generate_fa2_assembly(f"fa2_fwd_d128_r128_c64_q2_{dtype.name.lower()}", cfg)
+    accum_off = max((meta.vgpr_count + 3) // 4 * 4, 4)
+    assert accum_off + meta.agpr_count <= 256
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ret = compile_fa2_kernel(f"fa2_fwd_d128_r128_c64_q2_{dtype.name.lower()}", cfg, tmpdir)
         assert ret == 0

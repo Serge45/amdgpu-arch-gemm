@@ -13,6 +13,7 @@ from pytorch_ext.fused_ops import (
     _ensure_fused_loaded,
     fused_add_rmsnorm,
     fused_add_rmsnorm_fp8_quant,
+    fused_bhsd_transpose_fp8_quant,
     fused_fp8_gemm_skinny_splitk,
     fused_fp8_linear,
     fused_fp8_linear_prequant,
@@ -208,6 +209,7 @@ class FusedLlamaModel:
         seq_kv_len: int,
         k_scales: Optional[Sequence[float]] = None,
         v_scales: Optional[Sequence[float]] = None,
+        last_token_only: bool = False,
     ) -> torch.Tensor:
         batch, seq_q = input_ids.shape
         residual = F.embedding(input_ids, self.embed_tokens)
@@ -268,19 +270,25 @@ class FusedLlamaModel:
                 else:
                     attn_out = pytorch_ext.flash_decoding(q, k_in, v_in)
                 attn_flat = attn_out.view(batch, 1, self.num_heads_q * self.head_dim)
+                o_proj = (
+                    fused_fp8_linear(attn_flat, lw.w_o, lw.s_o_1d, lw.s_o_1xN)
+                    if self.fp8_weights
+                    else F.linear(attn_flat, lw.w_o)
+                )
             else:
                 k_fa = (k_in.float() * k_sc).bfloat16() if is_fp8_kv else k_in
                 v_fa = (v_in.float() * v_sc).bfloat16() if is_fp8_kv else v_in
                 attn_out = pytorch_ext.flash_attention(q, k_fa, v_fa, causal=True)
-                attn_flat = attn_out.transpose(1, 2).contiguous().view(
-                    batch, seq_q, self.num_heads_q * self.head_dim
-                )
-
-            o_proj = (
-                fused_fp8_linear(attn_flat, lw.w_o, lw.s_o_1d, lw.s_o_1xN)
-                if self.fp8_weights
-                else F.linear(attn_flat, lw.w_o)
-            )
+                if self.fp8_weights:
+                    attn_fp8, attn_scale = fused_bhsd_transpose_fp8_quant(attn_out)
+                    o_proj = fused_fp8_linear_prequant(
+                        attn_fp8, attn_scale, lw.w_o, lw.s_o_1d, lw.s_o_1xN, (batch, seq_q)
+                    )
+                else:
+                    attn_flat = attn_out.transpose(1, 2).contiguous().view(
+                        batch, seq_q, self.num_heads_q * self.head_dim
+                    )
+                    o_proj = F.linear(attn_flat, lw.w_o)
             if self.fp8_weights:
                 mlp_fp8, mlp_scale = fused_add_rmsnorm_fp8_quant(
                     o_proj, residual, lw.post_attn_norm_w, self.rms_eps
@@ -326,6 +334,8 @@ class FusedLlamaModel:
                 )
                 normed = fused_add_rmsnorm(down, residual, next_norm_w, self.rms_eps)
 
+        if last_token_only and seq_q > 1:
+            normed = normed[:, -1:, :].contiguous()
         if self.fp8_weights and self.s_lm_1d is not None:
             return fused_fp8_linear(normed, self.lm_head, self.s_lm_1d, self.s_lm_1xN)
         return F.linear(normed, self.lm_head)
@@ -336,7 +346,9 @@ class FusedLlamaModel:
             batch, prompt_len + max_new_tokens, dtype=torch.bfloat16, device=input_ids.device
         )
         tokens = input_ids.clone()
-        logits = self.forward_step(tokens, k_caches, v_caches, pos_offset=0, seq_kv_len=prompt_len)
+        logits = self.forward_step(
+            tokens, k_caches, v_caches, pos_offset=0, seq_kv_len=prompt_len, last_token_only=True
+        )
         next_tok = logits[:, -1:, :].argmax(dim=-1)
         tokens = torch.cat([tokens, next_tok], dim=-1)
 
