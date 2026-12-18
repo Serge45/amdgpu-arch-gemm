@@ -2,10 +2,10 @@
 
 ![Arch](https://img.shields.io/badge/AMD_CDNA-CDNA_2_(gfx90a)_%7C_CDNA_3_(gfx942)-ED1C24?style=flat-square)
 ![Precision](https://img.shields.io/badge/Precision-INT8_%7C_FP8%2FBF8_%7C_BF16_%7C_FP16_%7C_TF32_%7C_FP32-0071C5?style=flat-square)
-![Tests](https://img.shields.io/badge/Unit_Tests-264_Passed-2EA44F?style=flat-square)
+![Tests](https://img.shields.io/badge/Unit_Tests-284_Passed-2EA44F?style=flat-square)
 ![Simulator](https://img.shields.io/badge/Verification-Zero--GPU_Python_VM-8A2BE2?style=flat-square)
 
-An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and PyTorch `TORCH_LIBRARY` custom op suite for high-performance **GEMM** and **LLM Attention** kernels on **AMD Instinct** GPUs (`gfx90a` and `gfx942`), supporting **INT8**, **FP8 (`E4M3FNUZ`)**, **BF8 (`E5M2FNUZ`)**, **mixed FP8/BF8**, **BF16**, **FP16**, **TF32 (`XF32`)**, **FP32**, **fused activations (`ReLU`, `SiLU`, `GELU`)**, **FP8/BF16/FP16 FlashAttention-2**, and **Two-Pass Split-KV + FP8 KV-Cache FlashDecoding**.
+An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and PyTorch `TORCH_LIBRARY` custom op suite for high-performance **GEMM** and **LLM Inference** on **AMD Instinct** GPUs (`gfx90a` and `gfx942`). Supports one-line HuggingFace drop-in acceleration (`amdgpu_arch.optimize(model)`) for **Llama 2/3**, **Qwen2/2.5**, **Qwen3 Dense**, **Mistral (SWA)**, and **Gemma-2/Gemma-3** (`head_dim=64/128/256`, `window_size`, `softcap`, `varlen`, and batched left-padded serving), alongside **INT8 / FP8 / BF8 / BF16 / FP16 / TF32 / FP32** GEMM, **FlashAttention-2**, and **Split-KV / Paged FlashDecoding**.
 
 ---
 
@@ -15,10 +15,12 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 | :--- | :---: | :---: | :---: |
 | **MI300X (`gfx942`) Llama-3-8B `FusedLlamaModel` (BF16)** | **160.1 / 924.4 tok/s** (`B=1 / B=8`) | **3.55x – 4.39x** (Eager) / **4.30x** (Graph) vs. SDPA | Exact (`83/83` greedy tokens) |
 | **MI300X (`gfx942`) Llama-3-8B `FusedLlamaModel` (Full FP8 W8A8+FP8KV)** | **191.6 / 1,095.0 tok/s** (`B=1 / B=8`) | **4.23x – 5.28x** (`B=1`) / **2.93x–3.30x** (`B=8`) vs. SDPA | Verified (`max_diff <= 0.031` per-layer) |
-| **MI300X (`gfx942`) Llama-3-8B Prefill (TTFT)** (`BF16 / FP8`) | **27,810 / 39,816 tok/s** (`S=4096`) | **1.19x–1.24x** (BF16) / **1.71x–1.76x** (FP8) vs. SDPA | Verified |
+| **MI300X (`gfx942`) Llama-3-8B Prefill (TTFT)** (`BF16 / FP8`) | **27,810 / 43,300 tok/s** (`S=4096`) | **1.19x–1.24x** (BF16) / **1.71x–1.86x** (FP8) vs. SDPA | Verified |
+| **MI300X (`gfx942`) Qwen2.5-7B-Instruct** (`S=2048`) | **45.86 ms Prefill / 175.2 tok/s Decode** (`FP8`) | **1.66x** Prefill vs. HF SDPA (`1.05x` BF16) | Exact (`32/32` greedy + `batch=3` `cos=1.0000`) |
+| **MI300X (`gfx942`) Qwen3-8B** (`QK-Norm`, `S=2048`) | **53.75 ms Prefill / 152.7 tok/s Decode** (`FP8`) | **1.24x** (BF16) / **1.64x** (FP8) Prefill vs. HF SDPA | Exact (`32/32` greedy, `cos=0.9999`) |
 | **MI300X (`gfx942`) Skinny-M FP8 MFMA Linear** (`M=1..16`, `W_qkv`/`W_o`) | **7.9 – 11.2 µs** | **1.74x – 2.52x** vs. `torch._scaled_mm` (`hipBLASLt`) | Verified (`0.000`–`0.250` ULP) |
 | **MI300X (`gfx942`) 32-Layer PagedAttention Decode** (`block_size=16, varlen`) | **0.96 / 0.93 ms** (`B=1, BF16 / FP8`) | **15.85x / 16.37x** (`B=1`), **11.11x / 11.85x** (`B=8`, `3.82 / 3.58 ms`) vs. SDPA | Exact (`max_diff <= 1.95e-3`) |
-| **MI300X (`gfx942`) FlashAttention-2 Forward** (`FP8 / BF16`, `S=8192`) | **517.5 / 375.0 TFLOPS** | **1.69x – 1.85x** (FP8) / **1.19x – 1.36x** (BF16) vs. SDPA | Exact (`0` mismatches) |
+| **MI300X (`gfx942`) FlashAttention-2 Forward** (`FP8 / BF16`, `S=8192`) | **651.4 / 411.6 TFLOPS** | **1.69x – 1.85x** (FP8) / **1.19x – 1.36x** (BF16) vs. SDPA | Exact (`0` mismatches) |
 | **MI300X (`gfx942`) INT8 GEMM TN** (`I8 -> FP32/I32/BF16`) | **1,472.2 / 1,128.9 TOPS** | — | Exact (`0 / 16,777,216` mismatches) |
 | **MI300X (`gfx942`) FP8 GEMM TN** (`init-const`, `0x3c`) | **1,513.8 TFLOPS** | **90.8% – 102.0%** vs. `hipBLASLt` (Best of 256, >=4K) | Exact (`0 / 67,108,864` mismatches) |
 | **MI300X (`gfx942`) FP8 GEMM TN** (`init-random`, `E4M3FNUZ`) | **1,130.0 TFLOPS** | **97.4% – 104.9%** vs. `hipBLASLt` (Best of 256, >=4K) | Exact (`0 / 67,108,864` mismatches) |
@@ -29,6 +31,86 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 | **MI300X (`gfx942`) TF32 (`XF32`) GEMM TN** (`8192^3`) | **342.9 / 267.3 TFLOPS** | — | Exact (`0 / 16,777,216` mismatches) |
 | **MI300X (`gfx942`) Fused Epilogue** (`ReLU` / `GELU` / `SiLU`) | **795.2 / 795.1 / 793.6 TFLOPS** | **+0.35% – +1.14%** fusion overhead | Exact (`0 / 67,108,864` mismatches) |
 | **MI210 (`gfx90a`) SGEMM** (`NN / NT / TN / TT`, 4K) | **34.74 TFLOPS** | **100.7% – 103.4%** vs. `rocBLAS` | Exact Match |
+
+---
+
+## Quickstart: Drop-In LLM Acceleration (1 Line of Code)
+
+### 1. Install & Verify Environment
+```bash
+pip install -e . --no-build-isolation
+amdgpu-arch-doctor   # or: python3 -m amdgpu_arch.doctor
+```
+
+### 2. Supported Model Families
+| Model Family | Integration Mode | Key Fused Primitives | Verified Status (MI300X) |
+| :--- | :---: | :--- | :--- |
+| **Llama 2 / 3 / 3.1 / 3.2 / 3.3** | Full Fusion (`optimize`) | RMSNorm, QKV, RoPE+KV, FA2/FD, SwiGLU, Skinny-MFMA | `83/83` greedy match, `191.6 tok/s` (`B=1`) / `1,095 tok/s` (`B=8`) |
+| **Qwen2 / Qwen2.5** (`7B–72B`) | Full Fusion (`optimize`) | Fused `qkv_bias` inside `fused_rope_kv_write`, GQA, optional SWA | `Qwen2.5-7B-Instruct`: `32/32` greedy match, `batch=3` `cos=1.000000`, `175.2 tok/s` |
+| **Qwen3 Dense** (`0.6B–32B`) | Full Fusion (`optimize`) | Fused per-head `QK-Norm` + RoPE + KV-Write, explicit `head_dim` | `Qwen3-8B`: `32/32` greedy match (`cos=0.9999`), `1.64x` FP8 Prefill |
+| **Mistral** (`SWA`) | Full Fusion (`optimize`) | `window_size` FA2/FD + chunked prefill `causal_offset` | `sliding_window=64`: `cos=0.99997` (Prefill & Decode) |
+| **Gemma-2 / Gemma-3 Dense** | Full Fusion (`optimize`) | `head_dim=256`, `(1+w)` RMSNorm, `GeGLU`, `tanh` `softcap`, 4-norm sandwich, dual RoPE | `Gemma2` `cos=0.99995+` / `Gemma3` `cos=0.99994+` (BF16), `0.994` (FP8) |
+| **MoE & Other PyTorch Models** | Attention-only (`sdpa_kernel` / `attn_implementation`) | Auto-routes `head_dim ∈ {64, 128, 256}` SDPA to FA2/FD; safe fallback otherwise | Automatic fallback on unsupported masks/dtypes/training |
+
+### 3. Three Ways to Plug Into Your Model
+
+#### Option A (Recommended): One-Line Full-Stack Optimization (`amdgpu_arch.optimize`)
+Works out of the box with HuggingFace `transformers` `.forward()` and `.generate()`, including **left-padded batched prompts** (`attention_mask`):
+```python
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+import amdgpu_arch
+
+model_id = "Qwen/Qwen3-8B"  # Also works for Llama-3, Qwen2.5, Mistral, Gemma-2, Gemma-3
+tokenizer = AutoTokenizer.from_pretrained(model_id)
+tokenizer.padding_side = "left"
+if tokenizer.pad_token is None:
+    tokenizer.pad_token = tokenizer.eos_token
+
+model = AutoModelForCausalLM.from_pretrained(
+    model_id, dtype=torch.bfloat16, device_map="cuda"
+).eval()
+
+# 1-line drop-in:
+#   amdgpu_arch.optimize(model)                  -> Lossless BF16 full fusion
+#   amdgpu_arch.optimize(model, fp8=True)        -> FP8 W8A8 + Skinny-MFMA
+#   amdgpu_arch.optimize(model, fp8=True, fp8_kv=True) -> Full FP8 weights + FP8 KV cache
+model = amdgpu_arch.optimize(model, fp8=True)
+
+prompts = ["Explain FlashAttention-2 briefly:", "What is HBM3 bandwidth on MI300X?"]
+inputs = tokenizer(prompts, return_tensors="pt", padding=True).to("cuda")
+out = model.generate(**inputs, max_new_tokens=64, do_sample=False)
+print(tokenizer.batch_decode(out, skip_special_tokens=True))
+```
+> If `model` uses an unsupported architecture (e.g., MoE) or runs on a non-`gfx942` device, `amdgpu_arch.optimize(model)` automatically falls back to `attn_implementation="amdgpu_arch"` without raising an error.
+
+#### Option B: HuggingFace Attention-Only Drop-In (`attn_implementation="amdgpu_arch"`)
+Importing `amdgpu_arch` automatically registers `"amdgpu_arch"` in HuggingFace `ALL_ATTENTION_FUNCTIONS` (safe for MoE or custom models):
+```python
+import torch
+from transformers import AutoModelForCausalLM
+import amdgpu_arch  # registers "amdgpu_arch" attention backend
+
+model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen3-30B-A3B",
+    dtype=torch.bfloat16,
+    device_map="cuda",
+    attn_implementation="amdgpu_arch",
+)
+```
+
+#### Option C: Pure PyTorch SDPA Context Manager & Low-Level Ops
+```python
+import amdgpu_arch
+
+# Intercept F.scaled_dot_product_attention inside any PyTorch module:
+with amdgpu_arch.sdpa_kernel():
+    out = any_pytorch_model(x)
+
+# Or call custom ops directly (supports window_size, causal_offset, softcap, scale, varlen):
+out = amdgpu_arch.flash_attention(q, k, v, causal=True, window_size=4096, softcap=50.0)
+out_var = amdgpu_arch.flash_attention_varlen(q_packed, k_packed, v_packed, cu_q, cu_k, causal=True)
+```
 
 ---
 
@@ -46,7 +128,7 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 ```mermaid
 graph LR
     DSL["GemmKernel / Attention Codegen (GEMM + FA2 + FlashDecoding)"] -->|"AST & Scheduler"| GEN["AMDGPU Codegen (DP / Split-K / Stream-K / FP8-KV)"]
-    GEN -->|"Instructions"| VM["Python GCN VM Simulator (264 Tests)"]
+    GEN -->|"Instructions"| VM["Python GCN VM Simulator (284 Tests)"]
     GEN -->|"Single-Pass clang++"| CO["Code Object (.co) + TOML"]
     CO -->|"C++ TORCH_LIBRARY / torch.compile"| PT["PyTorch & Llama-3-8B (Eager / HIP Graph)"]
     CO -->|"--auto / KernelSelector"| RUN["GeneratorRunner (HIP)"]
@@ -456,28 +538,8 @@ Run single-kernel validation, batch benchmarking, or automatic size-to-kernel se
 ./GeneratorRunner out_bundle/mi300_bundle.co out_bundle/mi300_bundle.toml 8192 8192 8192 1 1 1 <kernel_name> 0.0
 ```
 
-### 5. Drop-In Release Package (`amdgpu_arch`) & PyTorch Custom Op (`pytorch_ext`)
-Install as a standard package (`pip install -e . --no-build-isolation`) and drop into HuggingFace `transformers` or any PyTorch model with **1 line of code** (automatically falls back to native PyTorch SDPA on unsupported shapes/masks/devices or during training):
-
-```python
-import torch
-import amdgpu_arch
-from transformers import AutoModelForCausalLM
-
-# Option A: Full-stack Llama-3 optimization (3.45x BF16 / 4.07x FP8 end-to-end .generate())
-model = AutoModelForCausalLM.from_pretrained("NousResearch/Meta-Llama-3-8B-Instruct", dtype=torch.bfloat16, device_map="cuda")
-model = amdgpu_arch.optimize(model, fp8=True, fp8_kv=True)  # 198.1 tok/s on MI300X!
-out = model.generate(**inputs, max_new_tokens=64, do_sample=False)
-
-# Option B: HuggingFace Attention-only drop-in (any Llama / Qwen / Mistral / Gemma model)
-model = AutoModelForCausalLM.from_pretrained("...", dtype=torch.bfloat16, attn_implementation="amdgpu_arch")
-
-# Option C: Generic PyTorch SDPA context manager
-with amdgpu_arch.sdpa_kernel():
-    out = any_pytorch_model(x)
-```
-
-Verify your MI300X environment & kernel accuracy in 5 seconds via `amdgpu-arch-doctor` (or `python3 -m amdgpu_arch.doctor`).
+### 5. Drop-In Release Package (`amdgpu_arch`) & Low-Level Custom Ops (`pytorch_ext`)
+See [Quickstart: Drop-In LLM Acceleration](#quickstart-drop-in-llm-acceleration-1-line-of-code) for `amdgpu_arch.optimize()`, `attn_implementation="amdgpu_arch"`, and `amdgpu_arch.sdpa_kernel()`.
 
 Low-level custom op API (`pytorch_ext`):
 
@@ -492,10 +554,14 @@ k = torch.randn(2, 8, 4096, 128, device="cuda", dtype=torch.bfloat16)
 v = torch.randn(2, 8, 4096, 128, device="cuda", dtype=torch.bfloat16)
 out = pytorch_ext.attention(q, k, v, causal=True)
 
-# FP8 E4M3FNUZ FlashAttention-2 (outputs FP16)
+# FlashAttention-2 with SWA, chunked prefill offset, softcap, or FP8 E4M3FNUZ
+out_swa = pytorch_ext.flash_attention(q, k, v, causal=True, window_size=4096, causal_offset=0, softcap=50.0)
 out_fp8 = pytorch_ext.flash_attention(
     q.to(torch.float8_e4m3fnuz), k.to(torch.float8_e4m3fnuz), v.to(torch.float8_e4m3fnuz), causal=True
 )
+
+# Variable-length packed attention ([total_tokens, H, D] + cu_seqlens)
+out_varlen = pytorch_ext.flash_attention_varlen(q_packed, k_packed, v_packed, cu_seqlens_q, cu_seqlens_k, causal=True)
 
 # Decode (S_q == 1) & torch.compile(fullgraph=True)
 compiled_attn = torch.compile(pytorch_ext.attention, fullgraph=True)
@@ -503,12 +569,10 @@ q_dec = torch.randn(1, 32, 1, 128, device="cuda", dtype=torch.bfloat16)
 out_dec = compiled_attn(q_dec, k, v)
 
 # PagedAttention Decode (block_table + varlen seq_lens, [num_blocks, H_kv, 16, D])
-out_paged = pytorch_ext.flash_decoding_paged(
-    q_dec, k_pool, v_pool, block_table, seq_lens, block_size=16
-)
+out_paged = pytorch_ext.flash_decoding_paged(q_dec, k_pool, v_pool, block_table, seq_lens)
 
-# Full-stack Llama-3-8B wrapper (FP8 W8A8 + FP8 KV or lossless BF16)
-fused_model = FusedLlamaModel.from_hf(hf_model, fp8_weights=True, fp8_kv=True)
+# Direct FusedLlamaModel wrapper (supports Llama, Qwen2/2.5, Qwen3, Mistral, Gemma-2/3)
+fused_model = FusedLlamaModel.from_hf(hf_model, fp8_weights=True)
 ```
 
 End-to-end PyTorch MI300X (`torch.cuda.Event`) vs. `F.scaled_dot_product_attention`:
