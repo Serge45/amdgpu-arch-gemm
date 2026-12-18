@@ -23,14 +23,26 @@ def _ensure_fused_loaded() -> None:
     if torch is None:
         raise RuntimeError("PyTorch is required for amdgpu_arch_fused ops")
 
-    hip_src = os.path.join(os.path.dirname(__file__), "csrc", "fused_llama_kernels.hip")
+    from amdgpu_arch.integrations import detect_device_target
+
+    spec = detect_device_target()
+    arch = spec.name if spec is not None else "gfx942"
+    fp8_fnuz_mode = 1 if (spec is None or spec.fp8_format == "fnuz") else 0
+    fp8_mfma_mode = 1 if (spec is None or spec.has_skinny_fp8_mfma) else 0
+    wave_size_mode = spec.wavefront_size if spec is not None else 64
+
+    csrc_dir = os.path.join(os.path.dirname(__file__), "csrc")
+    hip_src = os.path.join(csrc_dir, "fused_llama_kernels.hip")
+    traits_hdr = os.path.join(csrc_dir, "arch_traits.cuh")
     out_dir = os.path.join(get_cache_dir(), "cpp_ext")
     os.makedirs(out_dir, exist_ok=True)
-    so_path = os.path.join(out_dir, "amdgpu_arch_fused_ops.so")
+    so_path = os.path.join(out_dir, f"amdgpu_arch_fused_ops_{arch}.so")
 
-    need_build = (not os.path.isfile(so_path)) or (
-        os.path.getmtime(hip_src) > os.path.getmtime(so_path)
+    src_mtime = max(
+        os.path.getmtime(hip_src),
+        os.path.getmtime(traits_hdr) if os.path.isfile(traits_hdr) else 0.0,
     )
+    need_build = (not os.path.isfile(so_path)) or (src_mtime > os.path.getmtime(so_path))
     if need_build:
         import sysconfig
         from torch.utils.cpp_extension import include_paths
@@ -41,8 +53,13 @@ def _ensure_fused_loaded() -> None:
             "-shared",
             "-fPIC",
             "-O3",
-            "--offload-arch=gfx942",
+            f"--offload-arch={arch}",
+            f"-DAMDGPU_ARCH_FP8_FNUZ_MODE={fp8_fnuz_mode}",
+            f"-DAMDGPU_ARCH_HAS_FP8_MFMA_MODE={fp8_mfma_mode}",
+            f"-DAMDGPU_ARCH_WAVE_SIZE_MODE={wave_size_mode}",
             "-DTORCH_API_INCLUDE_EXTENSION_H",
+            "-I",
+            csrc_dir,
             "-I",
             sysconfig.get_path("include"),
         ]
@@ -248,9 +265,12 @@ def fused_fp8_linear_prequant(
     out_prefix_shape: tuple[int, ...],
 ) -> "torch.Tensor":
     """FP8 linear layer from pre-quantized FP8 activation [M, K]."""
+    from amdgpu_arch.integrations import detect_device_target
+
+    spec = detect_device_target(x_fp8.device)
     M, K = x_fp8.shape
     N = w_fp8.shape[0]
-    if M <= 16 and K <= 4096 and (K % 256 == 0):
+    if spec is not None and spec.has_skinny_fp8_mfma and M <= 16 and K <= 4096 and (K % 256 == 0):
         if N <= 8192 and (N % 16 == 0):
             out = fused_fp8_gemm_skinny(x_fp8, x_scale, w_fp8, w_scale_1d)
             return out.view(*out_prefix_shape, N)

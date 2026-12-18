@@ -328,8 +328,13 @@ if torch is not None:
         torch.float16: (DataType.FP16, torch.float16),
         torch.bfloat16: (DataType.BF16, torch.bfloat16),
     }
-    if hasattr(torch, "float8_e4m3fnuz"):
-        _FA2_DTYPE_MAP[torch.float8_e4m3fnuz] = (DataType.FP8, torch.float16)
+    _FP8_DTYPES: tuple[torch.dtype, ...] = tuple(
+        dt
+        for name in ("float8_e4m3fnuz", "float8_e4m3fn")
+        if (dt := getattr(torch, name, None)) is not None
+    )
+    for _fp8_dt in _FP8_DTYPES:
+        _FA2_DTYPE_MAP[_fp8_dt] = (DataType.FP8, torch.float16)
 
     _FD_DTYPE_MAP = {
         torch.float16: DataType.FP16,
@@ -339,8 +344,17 @@ if torch is not None:
         torch.float16: 0,
         torch.bfloat16: 1,
     }
-    if hasattr(torch, "float8_e4m3fnuz"):
-        _CPP_DTYPE_IDX[torch.float8_e4m3fnuz] = 2
+    for _fp8_dt in _FP8_DTYPES:
+        _CPP_DTYPE_IDX[_fp8_dt] = 2
+
+    def _is_fp8_dtype(dt: torch.dtype) -> bool:
+        return dt in _FP8_DTYPES
+
+    def _detect_arch_for_tensor(t: torch.Tensor) -> str:
+        from amdgpu_arch.integrations import detect_device_target
+
+        spec = detect_device_target(t.device)
+        return spec.name if spec is not None else "gfx942"
 
     _CPP_EXT = None
     _CPP_REGISTERED_FA2: set[tuple[int, int, torch.dtype]] = set()
@@ -406,10 +420,9 @@ if torch is not None:
                 f"num_heads_q ({num_heads_q}) must be divisible by num_heads_kv ({num_heads_kv})"
             )
         if allow_kv_fp8:
-            fp8_dtype = getattr(torch, "float8_e4m3fnuz", None)
-            if fp8_dtype is None or k.dtype != fp8_dtype or v.dtype != fp8_dtype:
+            if not _is_fp8_dtype(k.dtype) or v.dtype != k.dtype:
                 raise ValueError(
-                    f"FP8 KV flash_decoding requires float8_e4m3fnuz K/V, got {k.dtype}, {v.dtype}"
+                    f"FP8 KV flash_decoding requires matching FP8 K/V, got {k.dtype}, {v.dtype}"
                 )
         elif k.dtype != q.dtype or v.dtype != q.dtype:
             raise ValueError(
@@ -490,7 +503,7 @@ if torch is not None:
         if q.dtype not in _FD_DTYPE_MAP:
             raise ValueError(f"Unsupported Q dtype={q.dtype} for flash_decoding_paged")
         if _CPP_EXT is not None and q.device.type == "cuda":
-            kv_dt = DataType.FP8 if k_cache.dtype == getattr(torch, "float8_e4m3fnuz", None) else _FD_DTYPE_MAP[k_cache.dtype]
+            kv_dt = DataType.FP8 if _is_fp8_dtype(k_cache.dtype) else _FD_DTYPE_MAP[k_cache.dtype]
             gqa_g = choose_gqa_group_size(q.shape[1], k_cache.shape[1], batch=q.shape[0])
             _ensure_cpp_fd_paged_registered(q, k_cache.dtype, kv_dt, gqa_g)
         return torch.empty_like(q)
@@ -764,8 +777,7 @@ if torch is not None:
             num_heads_kv = k_cache.shape[1]
             max_num_blocks = block_table.shape[1]
             data_type = _FD_DTYPE_MAP[q.dtype]
-            fp8_dt = getattr(torch, "float8_e4m3fnuz", None)
-            kv_dt = DataType.FP8 if (fp8_dt is not None and k_cache.dtype == fp8_dt) else _FD_DTYPE_MAP[k_cache.dtype]
+            kv_dt = DataType.FP8 if _is_fp8_dtype(k_cache.dtype) else _FD_DTYPE_MAP[k_cache.dtype]
             gqa_g = choose_gqa_group_size(num_heads_q, num_heads_kv, batch=batch)
             eff_heads = num_heads_q // gqa_g
             splits = num_splits if num_splits > 0 else choose_num_splits(batch, eff_heads, max_num_blocks * 16)
@@ -811,6 +823,7 @@ if torch is not None:
         head_dim = q.shape[3]
         key = (dev_idx, head_dim, q.dtype)
         if key not in _CPP_REGISTERED_FA2:
+            arch = _detect_arch_for_tensor(q)
             data_type, _ = _FA2_DTYPE_MAP[q.dtype]
             block_r, block_c, q_tiles_per_wave = choose_fa2_tile(head_dim, data_type)
             block_x = (block_r // (16 * q_tiles_per_wave)) * 64
@@ -820,6 +833,7 @@ if torch is not None:
                 block_r=block_r,
                 block_c=block_c,
                 q_tiles_per_wave=q_tiles_per_wave,
+                arch=arch,
             )
             _CPP_EXT.register_fa2_kernel(
                 dev_idx, head_dim, _CPP_DTYPE_IDX[q.dtype], block_r, block_x, co_path, kernel_name
@@ -831,6 +845,7 @@ if torch is not None:
                     block_r=64,
                     block_c=64,
                     q_tiles_per_wave=1,
+                    arch=arch,
                 )
                 _CPP_EXT.register_fa2_small_kernel(
                     dev_idx, head_dim, _CPP_DTYPE_IDX[q.dtype], 64, 256, sm_co, sm_name
@@ -842,6 +857,7 @@ if torch is not None:
                     block_r=128,
                     block_c=128,
                     q_tiles_per_wave=2,
+                    arch=arch,
                 )
                 _CPP_EXT.register_fa2_small_kernel(
                     dev_idx, head_dim, _CPP_DTYPE_IDX[q.dtype], 128, 256, sm_co, sm_name
@@ -860,6 +876,7 @@ if torch is not None:
                 dtype=_FD_DTYPE_MAP[q.dtype],
                 kv_dtype=kv_data_type,
                 gqa_group_size=gqa_group_size,
+                arch=_detect_arch_for_tensor(q),
             )
             _CPP_EXT.register_fd_kernel(
                 dev_idx,
@@ -885,6 +902,7 @@ if torch is not None:
                 dtype=_FD_DTYPE_MAP[q.dtype],
                 kv_dtype=kv_data_type,
                 gqa_group_size=gqa_group_size,
+                arch=_detect_arch_for_tensor(q),
             )
             _CPP_EXT.register_fd_paged_kernel(
                 dev_idx,
@@ -937,7 +955,7 @@ if torch is not None:
         cu_k_list = cu_seqlens_k.tolist()
         if len(cu_q_list) != len(cu_k_list) or len(cu_q_list) < 2:
             raise ValueError("cu_seqlens_q and cu_seqlens_k must have matching length >= 2")
-        out_dtype = torch.float16 if q.dtype == getattr(torch, "float8_e4m3fnuz", None) else q.dtype
+        out_dtype = torch.float16 if _is_fp8_dtype(q.dtype) else q.dtype
         out = torch.empty(q.shape, device=q.device, dtype=out_dtype)
         for i in range(len(cu_q_list) - 1):
             qs, qe = int(cu_q_list[i]), int(cu_q_list[i + 1])
@@ -1010,8 +1028,7 @@ if torch is not None:
     ) -> torch.Tensor:
         """PagedAttention Split-KV FlashDecoding (block_size=16, varlen seq_lens, BF16/FP16 or FP8 KV)."""
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
-            fp8_dt = getattr(torch, "float8_e4m3fnuz", None)
-            kv_dt = DataType.FP8 if (fp8_dt is not None and k_cache.dtype == fp8_dt) else _FD_DTYPE_MAP[k_cache.dtype]
+            kv_dt = DataType.FP8 if _is_fp8_dtype(k_cache.dtype) else _FD_DTYPE_MAP[k_cache.dtype]
             gqa_g = choose_gqa_group_size(q.shape[1], k_cache.shape[1], batch=q.shape[0])
             _ensure_cpp_fd_paged_registered(q, k_cache.dtype, kv_dt, gqa_g)
         return torch.ops.amdgpu_arch.flash_decoding_paged(
@@ -1023,8 +1040,7 @@ if torch is not None:
     ) -> torch.Tensor:
         """Unified attention entry point: auto-routes S_q==1 to FlashDecoding (BF16/FP16 or FP8 KV)."""
         if q.ndim == 4 and q.shape[2] == 1 and q.dtype in _FD_DTYPE_MAP:
-            fp8_dtype = getattr(torch, "float8_e4m3fnuz", None)
-            if fp8_dtype is not None and k.dtype == fp8_dtype:
+            if _is_fp8_dtype(k.dtype):
                 return flash_decoding_fp8_kv(q, k, v)
             return flash_decoding(q, k, v)
         return flash_attention(q, k, v, causal=causal)

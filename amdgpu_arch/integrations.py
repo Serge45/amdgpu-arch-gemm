@@ -13,15 +13,17 @@ except ImportError:
     torch = None  # type: ignore[assignment]
     F = None  # type: ignore[assignment]
 
-_GFX942_CACHE: dict[int, bool] = {}
+from generator.target_spec import TargetSpec, get_target_spec
+
+_TARGET_CACHE: dict[int, Optional[TargetSpec]] = {}
 _ORIG_SDPA: Optional[Callable[..., Any]] = None
 _REGISTERED_TRANSFORMERS_NAMES: set[str] = set()
 
 
-def is_gfx942_device(device: Any = None) -> bool:
-    """Return True if the given (or current) CUDA/ROCm device is gfx942 (MI300X/MI325X)."""
+def detect_device_target(device: Any = None) -> Optional[TargetSpec]:
+    """Return the TargetSpec for the given (or current) CUDA/ROCm device, or None."""
     if torch is None or not torch.cuda.is_available():
-        return False
+        return None
     if device is None:
         dev_idx = torch.cuda.current_device()
     elif isinstance(device, int):
@@ -29,19 +31,24 @@ def is_gfx942_device(device: Any = None) -> bool:
     else:
         dev = torch.device(device)
         if dev.type != "cuda":
-            return False
+            return None
         dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    cached = _GFX942_CACHE.get(dev_idx)
-    if cached is not None:
-        return cached
+    if dev_idx in _TARGET_CACHE:
+        return _TARGET_CACHE[dev_idx]
     try:
         props = torch.cuda.get_device_properties(dev_idx)
         arch_name = str(getattr(props, "gcnArchName", "") or "")
-        ok = arch_name.startswith("gfx942")
+        spec = get_target_spec(arch_name)
     except Exception:
-        ok = False
-    _GFX942_CACHE[dev_idx] = ok
-    return ok
+        spec = None
+    _TARGET_CACHE[dev_idx] = spec
+    return spec
+
+
+def is_gfx942_device(device: Any = None) -> bool:
+    """Return True if the given (or current) CUDA/ROCm device is gfx942 (MI300X/MI325X)."""
+    spec = detect_device_target(device)
+    return spec is not None and spec.name == "gfx942"
 
 
 def can_use_amdgpu_arch_sdpa(
@@ -61,7 +68,13 @@ def can_use_amdgpu_arch_sdpa(
         return False
     if not (query.is_cuda and key.device == query.device and value.device == query.device):
         return False
-    if not is_gfx942_device(query.device):
+    spec = detect_device_target(query.device)
+    if spec is None:
+        return False
+    seq_q = query.shape[2]
+    if seq_q == 1 and not spec.has_asm_fd:
+        return False
+    if seq_q != 1 and not spec.has_asm_fa2:
         return False
     if query.requires_grad or key.requires_grad or value.requires_grad:
         return False
@@ -80,8 +93,7 @@ def can_use_amdgpu_arch_sdpa(
         return False
     if query.dtype not in (torch.float16, torch.bfloat16):
         return False
-    fp8_dt = getattr(torch, "float8_e4m3fnuz", None)
-    seq_q = query.shape[2]
+    fp8_dt = getattr(torch, spec.torch_fp8_dtype_name, None)
     if seq_q == 1:
         if not ((key.dtype == query.dtype and value.dtype == query.dtype) or (fp8_dt is not None and key.dtype == fp8_dt and value.dtype == fp8_dt)):
             return False

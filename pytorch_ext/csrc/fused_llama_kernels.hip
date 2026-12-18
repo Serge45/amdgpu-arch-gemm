@@ -4,6 +4,8 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_fp8.h>
 
+#include "arch_traits.cuh"
+
 #include <cmath>
 #include <cstdint>
 
@@ -21,13 +23,6 @@ __device__ __forceinline__ uint16_t f32_to_bf16(float val) {
     return static_cast<uint16_t>(u >> 16);
 }
 
-__device__ __forceinline__ uint8_t f32_to_fp8_fnuz(float val, float inv_scale) {
-    float scaled = val * inv_scale;
-    if (scaled > 240.0f) scaled = 240.0f;
-    if (scaled < -240.0f) scaled = -240.0f;
-    return static_cast<uint8_t>(__hip_cvt_float_to_fp8(scaled, __HIP_SATFINITE, __HIP_E4M3_FNUZ));
-}
-
 template <bool HAS_RESIDUAL>
 __global__ void fused_rmsnorm_kernel(
     const uint16_t* __restrict__ x,
@@ -40,8 +35,6 @@ __global__ void fused_rmsnorm_kernel(
 ) {
     const int64_t row = blockIdx.x;
     const int tid = threadIdx.x;
-    const int lane = tid & 63;
-    const int wave = tid >> 6;
 
     const uint4* x_vec = reinterpret_cast<const uint4*>(x + row * hidden_dim);
     uint4* res_vec = HAS_RESIDUAL ? reinterpret_cast<uint4*>(residual + row * hidden_dim) : nullptr;
@@ -72,18 +65,7 @@ __global__ void fused_rmsnorm_kernel(
         }
     }
 
-    // Wave64 reduction
-    #pragma unroll
-    for (int offset = 32; offset > 0; offset >>= 1) {
-        sum_sq += __shfl_xor(sum_sq, offset, 64);
-    }
-    __shared__ float s_wave[4];
-    if (lane == 0) {
-        s_wave[wave] = sum_sq;
-    }
-    __syncthreads();
-
-    float total_sq = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3];
+    float total_sq = amdgpu_arch_traits::block_reduce_sum<256>(sum_sq);
     float rstd = rsqrtf(total_sq / static_cast<float>(hidden_dim) + eps);
 
     const uint4* src_vec = HAS_RESIDUAL ? res_vec : x_vec;
@@ -296,10 +278,10 @@ __global__ void fused_rope_kv_write_kernel(
                     if (KV_FP8) {
                         uint8_t* kc = reinterpret_cast<uint8_t*>(k_cache) + cache_off;
                         uint8_t* vc = reinterpret_cast<uint8_t*>(v_cache) + cache_off;
-                        kc[d0] = f32_to_fp8_fnuz(rk0, inv_k_scale);
-                        kc[d0 + half_d] = f32_to_fp8_fnuz(rk1, inv_k_scale);
-                        vc[d0] = f32_to_fp8_fnuz(v0_arr[p], inv_v_scale);
-                        vc[d0 + half_d] = f32_to_fp8_fnuz(v1_arr[p], inv_v_scale);
+                        kc[d0] = amdgpu_arch_traits::f32_to_fp8_val(rk0, inv_k_scale);
+                        kc[d0 + half_d] = amdgpu_arch_traits::f32_to_fp8_val(rk1, inv_k_scale);
+                        vc[d0] = amdgpu_arch_traits::f32_to_fp8_val(v0_arr[p], inv_v_scale);
+                        vc[d0 + half_d] = amdgpu_arch_traits::f32_to_fp8_val(v1_arr[p], inv_v_scale);
                     } else {
                         uint16_t* kc = reinterpret_cast<uint16_t*>(k_cache) + cache_off;
                         uint16_t* vc = reinterpret_cast<uint16_t*>(v_cache) + cache_off;
@@ -468,7 +450,7 @@ at::Tensor fused_rope_kv_write_cuda(
     const float eps_f = static_cast<float>(qk_norm_eps);
     const float off_f = static_cast<float>(qk_norm_weight_offset);
 
-    if (k_cache.scalar_type() == at::kFloat8_e4m3fnuz) {
+    if (k_cache.scalar_type() == amdgpu_arch_traits::kTorchFp8ScalarType) {
         hipLaunchKernelGGL(
             HIP_KERNEL_NAME(fused_rope_kv_write_kernel<true>),
             grid, block, 0, stream,
@@ -484,7 +466,7 @@ at::Tensor fused_rope_kv_write_cuda(
         );
     } else {
         TORCH_CHECK(k_cache.scalar_type() == at::kBFloat16 && v_cache.scalar_type() == at::kBFloat16,
-                    "k_cache/v_cache must be BF16 or float8_e4m3fnuz");
+                    "k_cache/v_cache must be BF16 or FP8");
         hipLaunchKernelGGL(
             HIP_KERNEL_NAME(fused_rope_kv_write_kernel<false>),
             grid, block, 0, stream,
@@ -502,11 +484,6 @@ at::Tensor fused_rope_kv_write_cuda(
     return q_out;
 }
 
-__device__ __forceinline__ float2 fp8x2_fnuz_to_f32x2(uint16_t b2) {
-    __half2_raw h2 = __hip_cvt_fp8x2_to_halfraw2(b2, __HIP_E4M3_FNUZ);
-    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
-}
-
 template <int M_CONST>
 __global__ void fused_fp8_linear_gemv_kernel(
     const uint16_t* __restrict__ x,
@@ -517,9 +494,11 @@ __global__ void fused_fp8_linear_gemv_kernel(
     int64_t N,
     int64_t K
 ) {
-    const int wave = threadIdx.x >> 6;
-    const int lane = threadIdx.x & 63;
-    const int64_t n = static_cast<int64_t>(blockIdx.x) * 4 + wave;
+    const int ws = amdgpu_arch_traits::kWaveSize;
+    const int waves_per_block = 256 / ws;
+    const int wave = threadIdx.x / ws;
+    const int lane = threadIdx.x % ws;
+    const int64_t n = static_cast<int64_t>(blockIdx.x) * waves_per_block + wave;
     if (n >= N) return;
 
     const int M = (M_CONST > 0) ? M_CONST : static_cast<int>(M_dyn);
@@ -532,13 +511,13 @@ __global__ void fused_fp8_linear_gemv_kernel(
     const uint2* w_vec = reinterpret_cast<const uint2*>(w_fp8 + n * K);
     const int64_t num_vec = K >> 3;  // 8 FP8 bytes per uint2
 
-    for (int64_t idx = lane; idx < num_vec; idx += 64) {
+    for (int64_t idx = lane; idx < num_vec; idx += ws) {
         uint2 wv = w_vec[idx];
         const uint16_t* wp2 = reinterpret_cast<const uint16_t*>(&wv);
-        float2 wf0 = fp8x2_fnuz_to_f32x2(wp2[0]);
-        float2 wf1 = fp8x2_fnuz_to_f32x2(wp2[1]);
-        float2 wf2 = fp8x2_fnuz_to_f32x2(wp2[2]);
-        float2 wf3 = fp8x2_fnuz_to_f32x2(wp2[3]);
+        float2 wf0 = amdgpu_arch_traits::fp8x2_to_f32x2(wp2[0]);
+        float2 wf1 = amdgpu_arch_traits::fp8x2_to_f32x2(wp2[1]);
+        float2 wf2 = amdgpu_arch_traits::fp8x2_to_f32x2(wp2[2]);
+        float2 wf3 = amdgpu_arch_traits::fp8x2_to_f32x2(wp2[3]);
 
         const int64_t k_base = idx << 3;
         if (M_CONST == 1) {
@@ -562,11 +541,7 @@ __global__ void fused_fp8_linear_gemv_kernel(
 
     const float scale = w_scale[n];
     for (int m = 0; m < M; ++m) {
-        float sum = acc[m];
-        #pragma unroll
-        for (int offset = 32; offset > 0; offset >>= 1) {
-            sum += __shfl_xor(sum, offset, 64);
-        }
+        float sum = amdgpu_arch_traits::wave_reduce_sum(acc[m]);
         if (lane == 0) {
             out[m * N + n] = f32_to_bf16(sum * scale);
         }
@@ -581,8 +556,6 @@ __global__ void fused_dynamic_fp8_quant_kernel(
 ) {
     const int64_t row = blockIdx.x;
     const int tid = threadIdx.x;
-    const int lane = tid & 63;
-    const int wave = tid >> 6;
 
     const uint4* x_vec = reinterpret_cast<const uint4*>(x + row * K);
     const int64_t num_vec = K >> 3;  // 8 BF16 per uint4
@@ -598,17 +571,8 @@ __global__ void fused_dynamic_fp8_quant_kernel(
         }
     }
 
-    #pragma unroll
-    for (int offset = 32; offset > 0; offset >>= 1) {
-        float other = __shfl_xor(max_abs, offset, 64);
-        if (other > max_abs) max_abs = other;
-    }
-    __shared__ float s_max[4];
-    if (lane == 0) s_max[wave] = max_abs;
-    __syncthreads();
-
-    float row_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
-    float scale = fmaxf(row_max / 240.0f, 1e-6f);
+    float row_max = amdgpu_arch_traits::block_reduce_max<256>(max_abs);
+    float scale = fmaxf(row_max / amdgpu_arch_traits::kFp8Max, 1e-6f);
     float inv_scale = 1.0f / scale;
     if (tid == 0) {
         x_scale[row] = scale;
@@ -622,7 +586,7 @@ __global__ void fused_dynamic_fp8_quant_kernel(
         uint8_t* op = reinterpret_cast<uint8_t*>(&ov);
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            op[k] = f32_to_fp8_fnuz(bf16_to_f32(xp[k]), inv_scale);
+            op[k] = amdgpu_arch_traits::f32_to_fp8_val(bf16_to_f32(xp[k]), inv_scale);
         }
         out_vec[idx] = ov;
     }
@@ -634,8 +598,8 @@ at::Tensor fused_fp8_linear_gemv_cuda(
     const at::Tensor& w_scale
 ) {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16, "x must be BF16 GPU tensor");
-    TORCH_CHECK(w_fp8.is_cuda() && w_fp8.scalar_type() == at::kFloat8_e4m3fnuz && w_fp8.is_contiguous(),
-                "w_fp8 must be contiguous float8_e4m3fnuz GPU tensor");
+    TORCH_CHECK(w_fp8.is_cuda() && w_fp8.scalar_type() == amdgpu_arch_traits::kTorchFp8ScalarType && w_fp8.is_contiguous(),
+                "w_fp8 must be contiguous FP8 GPU tensor");
     TORCH_CHECK(w_scale.is_cuda() && w_scale.scalar_type() == at::kFloat && w_scale.is_contiguous(),
                 "w_scale must be contiguous FP32 GPU tensor");
 
@@ -651,7 +615,8 @@ at::Tensor fused_fp8_linear_gemv_cuda(
     at::Tensor out = at::empty(out_sizes, x_c.options());
 
     hipStream_t stream = c10::hip::getCurrentHIPStream(x.get_device()).stream();
-    dim3 grid(static_cast<uint32_t>((N + 3) / 4));
+    constexpr int waves_per_block = 256 / amdgpu_arch_traits::kWaveSize;
+    dim3 grid(static_cast<uint32_t>((N + waves_per_block - 1) / waves_per_block));
     dim3 block(256);
 
     if (M == 1) {
@@ -695,7 +660,7 @@ std::tuple<at::Tensor, at::Tensor> fused_dynamic_fp8_quant_cuda(const at::Tensor
     TORCH_CHECK(K % 8 == 0, "K must be divisible by 8");
     const int64_t M = x_c.numel() / K;
 
-    at::Tensor x_fp8 = at::empty({M, K}, x_c.options().dtype(at::kFloat8_e4m3fnuz));
+    at::Tensor x_fp8 = at::empty({M, K}, x_c.options().dtype(amdgpu_arch_traits::kTorchFp8ScalarType));
     at::Tensor x_scale = at::empty({M, 1}, x_c.options().dtype(at::kFloat));
     hipStream_t stream = c10::hip::getCurrentHIPStream(x.get_device()).stream();
     hipLaunchKernelGGL(
@@ -722,8 +687,6 @@ __global__ void fused_rmsnorm_fp8_quant_kernel(
 ) {
     const int64_t row = blockIdx.x;
     const int tid = threadIdx.x;
-    const int lane = tid & 63;
-    const int wave = tid >> 6;
 
     const uint4* x_vec = reinterpret_cast<const uint4*>(x + row * hidden_dim);
     uint4* res_vec = HAS_RESIDUAL ? reinterpret_cast<uint4*>(residual + row * hidden_dim) : nullptr;
@@ -759,15 +722,7 @@ __global__ void fused_rmsnorm_fp8_quant_kernel(
         }
     }
 
-    #pragma unroll
-    for (int offset = 32; offset > 0; offset >>= 1) {
-        sum_sq += __shfl_xor(sum_sq, offset, 64);
-    }
-    __shared__ float s_wave[4];
-    if (lane == 0) s_wave[wave] = sum_sq;
-    __syncthreads();
-
-    float total_sq = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3];
+    float total_sq = amdgpu_arch_traits::block_reduce_sum<256>(sum_sq);
     float rstd = rsqrtf(total_sq / static_cast<float>(hidden_dim) + eps);
 
     float max_abs = 0.0f;
@@ -799,17 +754,8 @@ __global__ void fused_rmsnorm_fp8_quant_kernel(
         }
     }
 
-    #pragma unroll
-    for (int offset = 32; offset > 0; offset >>= 1) {
-        float other = __shfl_xor(max_abs, offset, 64);
-        if (other > max_abs) max_abs = other;
-    }
-    __shared__ float s_max[4];
-    if (lane == 0) s_max[wave] = max_abs;
-    __syncthreads();
-
-    float row_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
-    float scale = fmaxf(row_max / 240.0f, 1e-6f);
+    float row_max = amdgpu_arch_traits::block_reduce_max<256>(max_abs);
+    float scale = fmaxf(row_max / amdgpu_arch_traits::kFp8Max, 1e-6f);
     float inv_scale = 1.0f / scale;
     if (tid == 0) out_scale[row] = scale;
 
@@ -819,7 +765,7 @@ __global__ void fused_rmsnorm_fp8_quant_kernel(
             uint8_t* op = reinterpret_cast<uint8_t*>(&ov);
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                op[k] = f32_to_fp8_fnuz(reg_vals[iter * 8 + k], inv_scale);
+                op[k] = amdgpu_arch_traits::f32_to_fp8_val(reg_vals[iter * 8 + k], inv_scale);
             }
             out_vec[idx] = ov;
         }
@@ -835,7 +781,7 @@ __global__ void fused_rmsnorm_fp8_quant_kernel(
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 float y = bf16_to_f32(sp[k]) * rstd * (bf16_to_f32(wp[k]) + weight_offset);
-                op[k] = f32_to_fp8_fnuz(y, inv_scale);
+                op[k] = amdgpu_arch_traits::f32_to_fp8_val(y, inv_scale);
             }
             out_vec[idx] = ov;
         }
@@ -851,15 +797,12 @@ __global__ void fused_swiglu_fp8_quant_kernel(
 ) {
     const int64_t row = blockIdx.x;
     const int tid = threadIdx.x;
-    const int lane = tid & 63;
-    const int wave = tid >> 6;
     const int64_t num_vec = inter_dim >> 3;
 
     const uint4* g_vec = reinterpret_cast<const uint4*>(gate_up + row * (2 * inter_dim));
     const uint4* u_vec = reinterpret_cast<const uint4*>(gate_up + row * (2 * inter_dim) + inter_dim);
     uint2* o_vec = reinterpret_cast<uint2*>(out_fp8 + row * inter_dim);
 
-    __shared__ float s_max[8];
     float max_abs = 0.0f;
 
     if (num_vec <= 2048) {
@@ -886,19 +829,8 @@ __global__ void fused_swiglu_fp8_quant_kernel(
                 }
             }
         }
-        #pragma unroll
-        for (int offset = 32; offset > 0; offset >>= 1) {
-            float other = __shfl_xor(max_abs, offset, 64);
-            if (other > max_abs) max_abs = other;
-        }
-        if (lane == 0) s_max[wave] = max_abs;
-        __syncthreads();
-
-        float row_max = fmaxf(
-            fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3])),
-            fmaxf(fmaxf(s_max[4], s_max[5]), fmaxf(s_max[6], s_max[7]))
-        );
-        float scale = fmaxf(row_max / 240.0f, 1e-6f);
+        float row_max = amdgpu_arch_traits::block_reduce_max<512>(max_abs);
+        float scale = fmaxf(row_max / amdgpu_arch_traits::kFp8Max, 1e-6f);
         float inv_scale = 1.0f / scale;
         if (tid == 0) out_scale[row] = scale;
 
@@ -910,7 +842,7 @@ __global__ void fused_swiglu_fp8_quant_kernel(
                 uint8_t* op = reinterpret_cast<uint8_t*>(&ov);
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    op[k] = f32_to_fp8_fnuz(vals[c][k], inv_scale);
+                    op[k] = amdgpu_arch_traits::f32_to_fp8_val(vals[c][k], inv_scale);
                 }
                 o_vec[idx] = ov;
             }
@@ -935,19 +867,8 @@ __global__ void fused_swiglu_fp8_quant_kernel(
         }
     }
 
-    #pragma unroll
-    for (int offset = 32; offset > 0; offset >>= 1) {
-        float other = __shfl_xor(max_abs, offset, 64);
-        if (other > max_abs) max_abs = other;
-    }
-    if (lane == 0) s_max[wave] = max_abs;
-    __syncthreads();
-
-    float row_max = fmaxf(
-        fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3])),
-        fmaxf(fmaxf(s_max[4], s_max[5]), fmaxf(s_max[6], s_max[7]))
-    );
-    float scale = fmaxf(row_max / 240.0f, 1e-6f);
+    float row_max = amdgpu_arch_traits::block_reduce_max<512>(max_abs);
+    float scale = fmaxf(row_max / amdgpu_arch_traits::kFp8Max, 1e-6f);
     float inv_scale = 1.0f / scale;
     if (tid == 0) out_scale[row] = scale;
 
@@ -965,12 +886,13 @@ __global__ void fused_swiglu_fp8_quant_kernel(
             float act = IS_GEGLU
                 ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
                 : (g / (1.0f + __expf(-g)));
-            op[k] = f32_to_fp8_fnuz(act * u, inv_scale);
+            op[k] = amdgpu_arch_traits::f32_to_fp8_val(act * u, inv_scale);
         }
         o_vec[idx] = ov;
     }
 }
 
+#if AMDGPU_ARCH_HAS_FP8_MFMA
 using fp32x4_t = float __attribute__((ext_vector_type(4)));
 
 __global__ void fused_fp8_gemm_skinny_kernel(
@@ -1022,6 +944,7 @@ __global__ void fused_fp8_gemm_skinny_kernel(
         }
     }
 }
+#endif  // AMDGPU_ARCH_HAS_FP8_MFMA
 
 std::tuple<at::Tensor, at::Tensor> fused_rmsnorm_fp8_quant_cuda(
     const at::Tensor& x,
@@ -1036,7 +959,7 @@ std::tuple<at::Tensor, at::Tensor> fused_rmsnorm_fp8_quant_cuda(
     const int64_t hidden_dim = x_c.size(-1);
     TORCH_CHECK(hidden_dim % 8 == 0, "hidden_dim must be divisible by 8");
     const int64_t rows = x_c.numel() / hidden_dim;
-    at::Tensor out_fp8 = at::empty({rows, hidden_dim}, x_c.options().dtype(at::kFloat8_e4m3fnuz));
+    at::Tensor out_fp8 = at::empty({rows, hidden_dim}, x_c.options().dtype(amdgpu_arch_traits::kTorchFp8ScalarType));
     at::Tensor out_scale = at::empty({rows, 1}, x_c.options().dtype(at::kFloat));
     hipStream_t stream = c10::hip::getCurrentHIPStream(x.get_device()).stream();
     hipLaunchKernelGGL(
@@ -1070,7 +993,7 @@ std::tuple<at::Tensor, at::Tensor> fused_add_rmsnorm_fp8_quant_cuda(
     const int64_t hidden_dim = x_c.size(-1);
     TORCH_CHECK(hidden_dim % 8 == 0 && x_c.numel() == residual.numel(), "Shape mismatch");
     const int64_t rows = x_c.numel() / hidden_dim;
-    at::Tensor out_fp8 = at::empty({rows, hidden_dim}, x_c.options().dtype(at::kFloat8_e4m3fnuz));
+    at::Tensor out_fp8 = at::empty({rows, hidden_dim}, x_c.options().dtype(amdgpu_arch_traits::kTorchFp8ScalarType));
     at::Tensor out_scale = at::empty({rows, 1}, x_c.options().dtype(at::kFloat));
     hipStream_t stream = c10::hip::getCurrentHIPStream(x.get_device()).stream();
     hipLaunchKernelGGL(
@@ -1096,7 +1019,7 @@ std::tuple<at::Tensor, at::Tensor> launch_gated_act_fp8_quant_cuda(const at::Ten
     TORCH_CHECK(two_inter % 16 == 0, "gate_up last dim must be divisible by 16");
     const int64_t inter_dim = two_inter >> 1;
     const int64_t rows = gu_c.numel() / two_inter;
-    at::Tensor out_fp8 = at::empty({rows, inter_dim}, gu_c.options().dtype(at::kFloat8_e4m3fnuz));
+    at::Tensor out_fp8 = at::empty({rows, inter_dim}, gu_c.options().dtype(amdgpu_arch_traits::kTorchFp8ScalarType));
     at::Tensor out_scale = at::empty({rows, 1}, gu_c.options().dtype(at::kFloat));
     hipStream_t stream = c10::hip::getCurrentHIPStream(gate_up.get_device()).stream();
     hipLaunchKernelGGL(
@@ -1156,17 +1079,8 @@ __global__ void fused_bhsd_transpose_fp8_quant_kernel(
         }
     }
 
-    #pragma unroll
-    for (int offset = 32; offset > 0; offset >>= 1) {
-        float other = __shfl_xor(max_abs, offset, 64);
-        if (other > max_abs) max_abs = other;
-    }
-    __shared__ float s_max[4];
-    if (lane == 0) s_max[wave] = max_abs;
-    __syncthreads();
-
-    float row_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
-    float scale = fmaxf(row_max / 240.0f, 1e-6f);
+    float row_max = amdgpu_arch_traits::block_reduce_max<256>(max_abs);
+    float scale = fmaxf(row_max / amdgpu_arch_traits::kFp8Max, 1e-6f);
     float inv_scale = 1.0f / scale;
     if (tid == 0) out_scale[bs] = scale;
 
@@ -1175,7 +1089,7 @@ __global__ void fused_bhsd_transpose_fp8_quant_kernel(
         uint8_t* op = reinterpret_cast<uint8_t*>(&ov);
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            op[k] = f32_to_fp8_fnuz(vals[c][k], inv_scale);
+            op[k] = amdgpu_arch_traits::f32_to_fp8_val(vals[c][k], inv_scale);
         }
         o_vec[idx] = ov;
     }
@@ -1193,7 +1107,7 @@ std::tuple<at::Tensor, at::Tensor> fused_bhsd_transpose_fp8_quant_cuda(const at:
     const int64_t hidden = num_heads * head_dim;
     TORCH_CHECK(hidden <= 16384, "hidden_dim must be <= 16384");
     const int64_t rows = batch * seq_len;
-    at::Tensor out_fp8 = at::empty({rows, hidden}, x_c.options().dtype(at::kFloat8_e4m3fnuz));
+    at::Tensor out_fp8 = at::empty({rows, hidden}, x_c.options().dtype(amdgpu_arch_traits::kTorchFp8ScalarType));
     at::Tensor out_scale = at::empty({rows, 1}, x_c.options().dtype(at::kFloat));
     hipStream_t stream = c10::hip::getCurrentHIPStream(x.get_device()).stream();
     hipLaunchKernelGGL(
@@ -1215,10 +1129,11 @@ at::Tensor fused_fp8_gemm_skinny_cuda(
     const at::Tensor& w_fp8,
     const at::Tensor& w_scale
 ) {
-    TORCH_CHECK(x_fp8.is_cuda() && x_fp8.scalar_type() == at::kFloat8_e4m3fnuz && x_fp8.is_contiguous(),
-                "x_fp8 must be contiguous float8_e4m3fnuz GPU tensor");
-    TORCH_CHECK(w_fp8.is_cuda() && w_fp8.scalar_type() == at::kFloat8_e4m3fnuz && w_fp8.is_contiguous(),
-                "w_fp8 must be contiguous float8_e4m3fnuz GPU tensor");
+#if AMDGPU_ARCH_HAS_FP8_MFMA
+    TORCH_CHECK(x_fp8.is_cuda() && x_fp8.scalar_type() == amdgpu_arch_traits::kTorchFp8ScalarType && x_fp8.is_contiguous(),
+                "x_fp8 must be contiguous FP8 GPU tensor");
+    TORCH_CHECK(w_fp8.is_cuda() && w_fp8.scalar_type() == amdgpu_arch_traits::kTorchFp8ScalarType && w_fp8.is_contiguous(),
+                "w_fp8 must be contiguous FP8 GPU tensor");
     TORCH_CHECK(x_scale.is_cuda() && x_scale.scalar_type() == at::kFloat && x_scale.is_contiguous(),
                 "x_scale must be contiguous FP32 GPU tensor");
     TORCH_CHECK(w_scale.is_cuda() && w_scale.scalar_type() == at::kFloat && w_scale.is_contiguous(),
@@ -1243,8 +1158,13 @@ at::Tensor fused_fp8_gemm_skinny_cuda(
         M, N, K
     );
     return out;
+#else
+    TORCH_CHECK(false, "fused_fp8_gemm_skinny requires an architecture with FP8 MFMA (gfx942)");
+    return at::Tensor();
+#endif
 }
 
+#if AMDGPU_ARCH_HAS_FP8_MFMA
 __global__ void fused_fp8_gemm_skinny_splitk_kernel(
     const uint8_t* __restrict__ x_fp8,
     const float* __restrict__ x_scale,
@@ -1302,6 +1222,7 @@ __global__ void fused_fp8_gemm_skinny_splitk_kernel(
         }
     }
 }
+#endif  // AMDGPU_ARCH_HAS_FP8_MFMA
 
 template <bool OUT_FP8>
 __global__ void fused_splitk_reduce_add_rmsnorm_kernel(
@@ -1353,15 +1274,7 @@ __global__ void fused_splitk_reduce_add_rmsnorm_kernel(
         res_vec[idx] = rv;
     }
 
-    #pragma unroll
-    for (int offset = 32; offset > 0; offset >>= 1) {
-        sum_sq += __shfl_xor(sum_sq, offset, 64);
-    }
-    __shared__ float s_wave[4];
-    if (lane == 0) s_wave[wave] = sum_sq;
-    __syncthreads();
-
-    float total_sq = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3];
+    float total_sq = amdgpu_arch_traits::block_reduce_sum<256>(sum_sq);
     float rstd = rsqrtf(total_sq / static_cast<float>(N) + eps);
 
     if (OUT_FP8) {
@@ -1393,17 +1306,8 @@ __global__ void fused_splitk_reduce_add_rmsnorm_kernel(
             }
         }
 
-        #pragma unroll
-        for (int offset = 32; offset > 0; offset >>= 1) {
-            float other = __shfl_xor(max_abs, offset, 64);
-            if (other > max_abs) max_abs = other;
-        }
-        __shared__ float s_max[4];
-        if (lane == 0) s_max[wave] = max_abs;
-        __syncthreads();
-
-        float row_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
-        float scale = fmaxf(row_max / 240.0f, 1e-6f);
+        float row_max = amdgpu_arch_traits::block_reduce_max<256>(max_abs);
+        float scale = fmaxf(row_max / amdgpu_arch_traits::kFp8Max, 1e-6f);
         float inv_scale = 1.0f / scale;
         if (tid == 0) out_scale[row] = scale;
 
@@ -1414,7 +1318,7 @@ __global__ void fused_splitk_reduce_add_rmsnorm_kernel(
                 uint8_t* op = reinterpret_cast<uint8_t*>(&ov);
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    op[k] = f32_to_fp8_fnuz(reg_vals[iter * 8 + k], inv_scale);
+                    op[k] = amdgpu_arch_traits::f32_to_fp8_val(reg_vals[iter * 8 + k], inv_scale);
                 }
                 out_vec[idx] = ov;
             }
@@ -1429,7 +1333,7 @@ __global__ void fused_splitk_reduce_add_rmsnorm_kernel(
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
                     float y = bf16_to_f32(rp[k]) * rstd * bf16_to_f32(wp[k]);
-                    op[k] = f32_to_fp8_fnuz(y, inv_scale);
+                    op[k] = amdgpu_arch_traits::f32_to_fp8_val(y, inv_scale);
                 }
                 out_vec[idx] = ov;
             }
@@ -1466,6 +1370,7 @@ __global__ void fused_splitk_reduce_add_rmsnorm_kernel(
     }
 }
 
+#if AMDGPU_ARCH_HAS_FP8_MFMA
 __global__ void fused_fp8_gemm_skinny_2n_kernel(
     const uint8_t* __restrict__ x_fp8,
     const float* __restrict__ x_scale,
@@ -1526,6 +1431,7 @@ __global__ void fused_fp8_gemm_skinny_2n_kernel(
         }
     }
 }
+#endif  // AMDGPU_ARCH_HAS_FP8_MFMA
 
 at::Tensor fused_fp8_gemm_skinny_splitk_cuda(
     const at::Tensor& x_fp8,
@@ -1534,10 +1440,11 @@ at::Tensor fused_fp8_gemm_skinny_splitk_cuda(
     const at::Tensor& w_scale,
     int64_t split_k
 ) {
-    TORCH_CHECK(x_fp8.is_cuda() && x_fp8.scalar_type() == at::kFloat8_e4m3fnuz && x_fp8.is_contiguous(),
-                "x_fp8 must be contiguous float8_e4m3fnuz GPU tensor");
-    TORCH_CHECK(w_fp8.is_cuda() && w_fp8.scalar_type() == at::kFloat8_e4m3fnuz && w_fp8.is_contiguous(),
-                "w_fp8 must be contiguous float8_e4m3fnuz GPU tensor");
+#if AMDGPU_ARCH_HAS_FP8_MFMA
+    TORCH_CHECK(x_fp8.is_cuda() && x_fp8.scalar_type() == amdgpu_arch_traits::kTorchFp8ScalarType && x_fp8.is_contiguous(),
+                "x_fp8 must be contiguous FP8 GPU tensor");
+    TORCH_CHECK(w_fp8.is_cuda() && w_fp8.scalar_type() == amdgpu_arch_traits::kTorchFp8ScalarType && w_fp8.is_contiguous(),
+                "w_fp8 must be contiguous FP8 GPU tensor");
     TORCH_CHECK(x_scale.is_cuda() && x_scale.scalar_type() == at::kFloat && x_scale.is_contiguous(),
                 "x_scale must be contiguous FP32 GPU tensor");
     TORCH_CHECK(w_scale.is_cuda() && w_scale.scalar_type() == at::kFloat && w_scale.is_contiguous(),
@@ -1561,6 +1468,10 @@ at::Tensor fused_fp8_gemm_skinny_splitk_cuda(
         M, N, K, split_k
     );
     return partials;
+#else
+    TORCH_CHECK(false, "fused_fp8_gemm_skinny_splitk requires an architecture with FP8 MFMA (gfx942)");
+    return at::Tensor();
+#endif
 }
 
 std::tuple<at::Tensor, at::Tensor> fused_splitk_reduce_add_rmsnorm_fp8_quant_cuda(
@@ -1580,7 +1491,7 @@ std::tuple<at::Tensor, at::Tensor> fused_splitk_reduce_add_rmsnorm_fp8_quant_cud
     const int64_t N = partials.size(2);
     TORCH_CHECK(N % 8 == 0 && residual.numel() == M * N, "Shape mismatch");
 
-    at::Tensor out_fp8 = at::empty({M, N}, residual.options().dtype(at::kFloat8_e4m3fnuz));
+    at::Tensor out_fp8 = at::empty({M, N}, residual.options().dtype(amdgpu_arch_traits::kTorchFp8ScalarType));
     at::Tensor out_scale = at::empty({M, 1}, residual.options().dtype(at::kFloat));
     hipStream_t stream = c10::hip::getCurrentHIPStream(partials.get_device()).stream();
     hipLaunchKernelGGL(
@@ -1634,10 +1545,11 @@ at::Tensor fused_fp8_gemm_skinny_2n_cuda(
     const at::Tensor& w_fp8,
     const at::Tensor& w_scale
 ) {
-    TORCH_CHECK(x_fp8.is_cuda() && x_fp8.scalar_type() == at::kFloat8_e4m3fnuz && x_fp8.is_contiguous(),
-                "x_fp8 must be contiguous float8_e4m3fnuz GPU tensor");
-    TORCH_CHECK(w_fp8.is_cuda() && w_fp8.scalar_type() == at::kFloat8_e4m3fnuz && w_fp8.is_contiguous(),
-                "w_fp8 must be contiguous float8_e4m3fnuz GPU tensor");
+#if AMDGPU_ARCH_HAS_FP8_MFMA
+    TORCH_CHECK(x_fp8.is_cuda() && x_fp8.scalar_type() == amdgpu_arch_traits::kTorchFp8ScalarType && x_fp8.is_contiguous(),
+                "x_fp8 must be contiguous FP8 GPU tensor");
+    TORCH_CHECK(w_fp8.is_cuda() && w_fp8.scalar_type() == amdgpu_arch_traits::kTorchFp8ScalarType && w_fp8.is_contiguous(),
+                "w_fp8 must be contiguous FP8 GPU tensor");
     TORCH_CHECK(x_scale.is_cuda() && x_scale.scalar_type() == at::kFloat && x_scale.is_contiguous(),
                 "x_scale must be contiguous FP32 GPU tensor");
     TORCH_CHECK(w_scale.is_cuda() && w_scale.scalar_type() == at::kFloat && w_scale.is_contiguous(),
@@ -1662,6 +1574,10 @@ at::Tensor fused_fp8_gemm_skinny_2n_cuda(
         M, N, K
     );
     return out;
+#else
+    TORCH_CHECK(false, "fused_fp8_gemm_skinny_2n requires an architecture with FP8 MFMA (gfx942)");
+    return at::Tensor();
+#endif
 }
 
 }  // namespace

@@ -5,11 +5,11 @@ from __future__ import annotations
 import platform
 import sys
 
-from amdgpu_arch.integrations import is_gfx942_device, register_transformers_attention
+from amdgpu_arch.integrations import detect_device_target, register_transformers_attention
 
 
 def run_doctor(run_kernel_check: bool = True) -> int:
-    """Print environment readiness and optionally run a quick gfx942 numerical check."""
+    """Print environment readiness and optionally run a quick kernel numerical check."""
     print(f"Python       : {sys.version.split()[0]} ({platform.machine()})")
     try:
         import torch
@@ -23,19 +23,25 @@ def run_doctor(run_kernel_check: bool = True) -> int:
     cuda_ok = torch.cuda.is_available()
     print(f"GPU Available: {cuda_ok}")
 
-    gfx942_ok = False
+    spec = None
     if cuda_ok:
         dev = torch.cuda.current_device()
         props = torch.cuda.get_device_properties(dev)
         arch_name = getattr(props, "gcnArchName", "unknown")
-        gfx942_ok = is_gfx942_device(dev)
+        spec = detect_device_target(dev)
         print(f"Device [0]   : {props.name} ({arch_name})")
-    print(f"gfx942 Ready : {gfx942_ok}")
+    if spec is not None:
+        print(
+            f"Target Spec  : {spec.name} ({spec.family.name}, wave{spec.wavefront_size}, "
+            f"fp8={spec.fp8_format}, asm_fa2={spec.has_asm_fa2}, asm_fd={spec.has_asm_fd})"
+        )
+    else:
+        print("Target Spec  : unsupported / CPU")
 
     tf_ok = register_transformers_attention("amdgpu_arch")
     print(f"transformers : {'registered (amdgpu_arch)' if tf_ok else 'not available / skipped'}")
 
-    if run_kernel_check and gfx942_ok:
+    if run_kernel_check and spec is not None and spec.has_asm_fa2 and spec.has_asm_fd:
         import torch.nn.functional as F
         import pytorch_ext
 

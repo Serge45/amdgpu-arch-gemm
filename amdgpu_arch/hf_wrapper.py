@@ -11,7 +11,7 @@ except ImportError:
     torch = None  # type: ignore[assignment]
     nn = None  # type: ignore[assignment]
 
-from amdgpu_arch.integrations import is_gfx942_device, register_transformers_attention
+from amdgpu_arch.integrations import detect_device_target, register_transformers_attention
 
 
 class _FusedCache:
@@ -89,7 +89,7 @@ if torch is not None and nn is not None:
         def alloc_cache(self, batch: int, max_len: Optional[int] = None) -> _FusedCache:
             cap = int(max_len if max_len is not None else self.max_seq_len)
             kv_dt = (
-                getattr(torch, "float8_e4m3fnuz")
+                getattr(torch, self._fused.fp8_dtype_name)
                 if self.fp8_kv
                 else torch.bfloat16
             )
@@ -319,7 +319,7 @@ def _is_supported_decoder_hf(model: Any, check_device: bool = True) -> bool:
         param = next(model.parameters())
     except StopIteration:
         return False
-    return param.is_cuda and param.dtype == torch.bfloat16 and is_gfx942_device(param.device)
+    return param.is_cuda and param.dtype == torch.bfloat16 and detect_device_target(param.device) is not None
 
 
 def _is_supported_llama_hf(model: Any) -> bool:

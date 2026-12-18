@@ -5,6 +5,7 @@ from __future__ import annotations
 from amdgpu_arch.hf_wrapper import optimize
 from amdgpu_arch.integrations import (
     can_use_amdgpu_arch_sdpa,
+    detect_device_target,
     disable_sdpa_patch,
     enable_sdpa_patch,
     is_gfx942_device,
@@ -38,6 +39,7 @@ __all__ = [
     "__version__",
     "attention",
     "can_use_amdgpu_arch_sdpa",
+    "detect_device_target",
     "disable_sdpa_patch",
     "enable_sdpa_patch",
     "flash_attention",

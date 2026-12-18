@@ -106,8 +106,12 @@ int g_fa2_small_block_r[kMaxDevices][3][3] = {};
 int g_fa2_small_block_x[kMaxDevices][3][3] = {};
 hipFunction_t g_fd_split_funcs[kMaxDevices][3][2][3][2] = {};
 hipFunction_t g_fd_reduce_funcs[kMaxDevices][3][2][3][2] = {};
+int g_fd_split_block_x[kMaxDevices][3][2][3][2] = {};
+int g_fd_reduce_block_x[kMaxDevices][3][2][3][2] = {};
 hipFunction_t g_fd_paged_split_funcs[kMaxDevices][3][2][3][2] = {};
 hipFunction_t g_fd_paged_reduce_funcs[kMaxDevices][3][2][3][2] = {};
+int g_fd_paged_split_block_x[kMaxDevices][3][2][3][2] = {};
+int g_fd_paged_reduce_block_x[kMaxDevices][3][2][3][2] = {};
 std::unordered_map<uint64_t, FdWorkspace> g_fd_workspaces;
 
 inline int head_dim_to_idx(int64_t head_dim) {
@@ -120,7 +124,7 @@ inline int head_dim_to_idx(int64_t head_dim) {
 inline int scalar_type_to_idx(at::ScalarType st) {
     if (st == at::kHalf) return 0;
     if (st == at::kBFloat16) return 1;
-    if (st == at::kFloat8_e4m3fnuz) return 2;
+    if (st == at::kFloat8_e4m3fnuz || st == at::kFloat8_e4m3fn) return 2;
     TORCH_CHECK(false, "Unsupported dtype ", st, " for amdgpu_arch ops");
 }
 
@@ -228,7 +232,9 @@ void register_fd_kernel(
     int64_t gqa_group_size,
     const std::string& co_path,
     const std::string& split_name,
-    const std::string& reduce_name
+    const std::string& reduce_name,
+    int64_t split_block_x = 256,
+    int64_t reduce_block_x = 64
 ) {
     TORCH_CHECK(dev_idx >= 0 && dev_idx < kMaxDevices, "Invalid dev_idx=", dev_idx);
     TORCH_CHECK(q_dtype_idx >= 0 && q_dtype_idx < 2, "Invalid q_dtype_idx=", q_dtype_idx);
@@ -242,6 +248,10 @@ void register_fd_kernel(
     HIP_DRV_CHECK(hipModuleGetFunction(&fn_reduce, mod, reduce_name.c_str()));
     g_fd_split_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx][g_idx] = fn_split;
     g_fd_reduce_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx][g_idx] = fn_reduce;
+    g_fd_split_block_x[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx][g_idx] =
+        static_cast<int>(split_block_x > 0 ? split_block_x : 256);
+    g_fd_reduce_block_x[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx][g_idx] =
+        static_cast<int>(reduce_block_x > 0 ? reduce_block_x : 64);
 }
 
 void register_fd_paged_kernel(
@@ -252,7 +262,9 @@ void register_fd_paged_kernel(
     int64_t gqa_group_size,
     const std::string& co_path,
     const std::string& split_name,
-    const std::string& reduce_name
+    const std::string& reduce_name,
+    int64_t split_block_x = 256,
+    int64_t reduce_block_x = 64
 ) {
     TORCH_CHECK(dev_idx >= 0 && dev_idx < kMaxDevices, "Invalid dev_idx=", dev_idx);
     TORCH_CHECK(q_dtype_idx >= 0 && q_dtype_idx < 2, "Invalid q_dtype_idx=", q_dtype_idx);
@@ -266,6 +278,10 @@ void register_fd_paged_kernel(
     HIP_DRV_CHECK(hipModuleGetFunction(&fn_reduce, mod, reduce_name.c_str()));
     g_fd_paged_split_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx][g_idx] = fn_split;
     g_fd_paged_reduce_funcs[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx][g_idx] = fn_reduce;
+    g_fd_paged_split_block_x[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx][g_idx] =
+        static_cast<int>(split_block_x > 0 ? split_block_x : 256);
+    g_fd_paged_reduce_block_x[dev_idx][d_idx][q_dtype_idx][kv_dtype_idx][g_idx] =
+        static_cast<int>(reduce_block_x > 0 ? reduce_block_x : 64);
 }
 
 at::Tensor flash_attention_cuda(
@@ -383,8 +399,9 @@ at::Tensor launch_flash_decoding_impl(
     const int q_dt_idx = scalar_type_to_idx(q.scalar_type());
     TORCH_CHECK(q_dt_idx == 0 || q_dt_idx == 1, "flash_decoding requires FP16 or BF16 Q");
     if (kv_dtype_idx == 2) {
-        TORCH_CHECK(k.scalar_type() == at::kFloat8_e4m3fnuz && v.scalar_type() == at::kFloat8_e4m3fnuz,
-                    "FP8 KV flash_decoding requires float8_e4m3fnuz K/V");
+        TORCH_CHECK((k.scalar_type() == at::kFloat8_e4m3fnuz || k.scalar_type() == at::kFloat8_e4m3fn)
+                        && v.scalar_type() == k.scalar_type(),
+                    "FP8 KV flash_decoding requires FP8 E4M3 K/V");
     } else {
         TORCH_CHECK(k.scalar_type() == q.scalar_type() && v.scalar_type() == q.scalar_type(),
                     "Q, K, V dtypes must match");
@@ -443,10 +460,12 @@ at::Tensor launch_flash_decoding_impl(
         sc_log2e,
         two_over_sc
     };
+    const int split_bx = g_fd_split_block_x[dev_idx][d_idx][q_dt_idx][kv_dtype_idx][gqa_idx];
+    const int reduce_bx = g_fd_reduce_block_x[dev_idx][d_idx][q_dt_idx][kv_dtype_idx][gqa_idx];
     launch_hip_func(
         fn_split,
         static_cast<uint32_t>(splits), static_cast<uint32_t>(eff_heads), static_cast<uint32_t>(batch),
-        256, 1, 1,
+        static_cast<uint32_t>(split_bx > 0 ? split_bx : 256), 1, 1,
         &split_args, sizeof(split_args), stream
     );
 
@@ -463,7 +482,7 @@ at::Tensor launch_flash_decoding_impl(
     launch_hip_func(
         fn_reduce,
         1, static_cast<uint32_t>(num_heads_q), static_cast<uint32_t>(batch),
-        64, 1, 1,
+        static_cast<uint32_t>(reduce_bx > 0 ? reduce_bx : 64), 1, 1,
         &reduce_args, sizeof(reduce_args), stream
     );
     return o;
@@ -593,10 +612,12 @@ at::Tensor flash_decoding_paged_cuda(
         sc_log2e,
         two_over_sc
     };
+    const int paged_split_bx = g_fd_paged_split_block_x[dev_idx][d_idx][q_dt_idx][kv_dt_idx][gqa_idx];
+    const int paged_reduce_bx = g_fd_paged_reduce_block_x[dev_idx][d_idx][q_dt_idx][kv_dt_idx][gqa_idx];
     launch_hip_func(
         fn_split,
         static_cast<uint32_t>(splits), static_cast<uint32_t>(eff_heads), static_cast<uint32_t>(batch),
-        256, 1, 1,
+        static_cast<uint32_t>(paged_split_bx > 0 ? paged_split_bx : 256), 1, 1,
         &split_args, sizeof(split_args), stream
     );
 
@@ -613,7 +634,7 @@ at::Tensor flash_decoding_paged_cuda(
     launch_hip_func(
         fn_reduce,
         1, static_cast<uint32_t>(num_heads_q), static_cast<uint32_t>(batch),
-        64, 1, 1,
+        static_cast<uint32_t>(paged_reduce_bx > 0 ? paged_reduce_bx : 64), 1, 1,
         &reduce_args, sizeof(reduce_args), stream
     );
     return o;
@@ -638,6 +659,34 @@ TORCH_LIBRARY_IMPL(amdgpu_arch, CUDA, m) {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("register_fa2_kernel", &register_fa2_kernel, "Register compiled FA2 .co kernel");
     m.def("register_fa2_small_kernel", &register_fa2_small_kernel, "Register small-grid FA2 .co kernel");
-    m.def("register_fd_kernel", &register_fd_kernel, "Register compiled FlashDecoding .co kernels");
-    m.def("register_fd_paged_kernel", &register_fd_paged_kernel, "Register compiled Paged FlashDecoding .co kernels");
+    m.def(
+        "register_fd_kernel",
+        &register_fd_kernel,
+        "Register compiled FlashDecoding .co kernels",
+        py::arg("dev_idx"),
+        py::arg("head_dim"),
+        py::arg("q_dtype_idx"),
+        py::arg("kv_dtype_idx"),
+        py::arg("gqa_group_size"),
+        py::arg("co_path"),
+        py::arg("split_name"),
+        py::arg("reduce_name"),
+        py::arg("split_block_x") = 256,
+        py::arg("reduce_block_x") = 64
+    );
+    m.def(
+        "register_fd_paged_kernel",
+        &register_fd_paged_kernel,
+        "Register compiled Paged FlashDecoding .co kernels",
+        py::arg("dev_idx"),
+        py::arg("head_dim"),
+        py::arg("q_dtype_idx"),
+        py::arg("kv_dtype_idx"),
+        py::arg("gqa_group_size"),
+        py::arg("co_path"),
+        py::arg("split_name"),
+        py::arg("reduce_name"),
+        py::arg("split_block_x") = 256,
+        py::arg("reduce_block_x") = 64
+    );
 }

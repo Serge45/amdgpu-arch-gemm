@@ -207,3 +207,44 @@ def test_supported_decoder_detection_and_sliding_window() -> None:
     assert _get_layer_sliding_window(qwen_cfg_on, 20) == 4096
     mistral_cfg = types.SimpleNamespace(model_type="mistral", sliding_window=4096)
     assert _get_layer_sliding_window(mistral_cfg, 0) == 4096
+
+
+def test_target_spec_and_device_detection() -> None:
+    from amdgpu_arch import detect_device_target
+    from generator.target_spec import get_target_spec
+
+    s942 = get_target_spec("gfx942")
+    assert s942 is not None
+    assert s942.name == "gfx942"
+    assert s942.wavefront_size == 64
+    assert s942.fp8_format == "fnuz"
+    assert s942.fp8_max == 240.0
+    assert s942.torch_fp8_dtype_name == "float8_e4m3fnuz"
+    assert s942.has_asm_fa2 is True
+    assert s942.has_asm_fd is True
+    assert s942.has_skinny_fp8_mfma is True
+
+    # Suffix stripping
+    assert get_target_spec("gfx942:sramecc+:xnack-") == s942
+
+    s1201 = get_target_spec("gfx1201")
+    assert s1201 is not None
+    assert s1201.name == "gfx1201"
+    assert s1201.wavefront_size == 32
+    assert s1201.fp8_format == "ocp"
+    assert s1201.fp8_max == 448.0
+    assert s1201.torch_fp8_dtype_name == "float8_e4m3fn"
+    assert s1201.has_asm_fa2 is False
+    assert s1201.has_asm_fd is False
+    assert s1201.has_skinny_fp8_mfma is False
+
+    s950 = get_target_spec("gfx950")
+    assert s950 is not None
+    assert s950.wavefront_size == 64
+    assert s950.fp8_format == "ocp"
+    assert s950.fp8_max == 448.0
+
+    assert get_target_spec("unknown_arch") is None
+
+    torch = pytest.importorskip("torch")
+    assert detect_device_target(torch.device("cpu")) is None

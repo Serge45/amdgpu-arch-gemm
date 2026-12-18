@@ -32,10 +32,19 @@ from pytorch_ext.fused_ops import (
 
 def _quantize_weight_fp8_per_channel(
     w: torch.Tensor,
+    fp8_max: float = 240.0,
+    fp8_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if fp8_dtype is None:
+        from amdgpu_arch.integrations import detect_device_target
+
+        spec = detect_device_target(w.device)
+        fp8_max = spec.fp8_max if spec is not None else 240.0
+        dtype_name = spec.torch_fp8_dtype_name if spec is not None else "float8_e4m3fnuz"
+        fp8_dtype = getattr(torch, dtype_name)
     w_f32 = w.float()
-    scale_1d = (w_f32.abs().amax(dim=-1) / 240.0).clamp(min=1e-6).contiguous()
-    w_fp8 = (w_f32 / scale_1d.unsqueeze(-1)).clamp(-240.0, 240.0).to(torch.float8_e4m3fnuz).contiguous()
+    scale_1d = (w_f32.abs().amax(dim=-1) / fp8_max).clamp(min=1e-6).contiguous()
+    w_fp8 = (w_f32 / scale_1d.unsqueeze(-1)).clamp(-fp8_max, fp8_max).to(fp8_dtype).contiguous()
     scale_1xN = scale_1d.view(1, -1).contiguous()
     return w_fp8, scale_1d, scale_1xN
 
@@ -108,6 +117,16 @@ class FusedLlamaModel:
         local_sin_tab: Optional[torch.Tensor] = None,
     ) -> None:
         _ensure_fused_loaded()
+        from amdgpu_arch.integrations import detect_device_target
+
+        spec = detect_device_target(embed_tokens.device)
+        self.fp8_max = spec.fp8_max if spec is not None else 240.0
+        self.fp8_dtype_name = spec.torch_fp8_dtype_name if spec is not None else "float8_e4m3fnuz"
+        self.fp8_dtype = getattr(torch, self.fp8_dtype_name, None)
+        self.has_asm_fa2 = spec.has_asm_fa2 if spec is not None else True
+        self.has_asm_fd = spec.has_asm_fd if spec is not None else True
+        self.has_skinny_fp8_mfma = spec.has_skinny_fp8_mfma if spec is not None else True
+
         self.embed_tokens = embed_tokens
         self.fp8_weights = fp8_weights
         self.rms_weight_offset = float(rms_weight_offset)
@@ -119,7 +138,9 @@ class FusedLlamaModel:
         self.local_cos_tab = local_cos_tab
         self.local_sin_tab = local_sin_tab
         if fp8_weights and lm_head.dtype == torch.bfloat16:
-            lm_fp8, lm_s1d, lm_s1n = _quantize_weight_fp8_per_channel(lm_head)
+            lm_fp8, lm_s1d, lm_s1n = _quantize_weight_fp8_per_channel(
+                lm_head, fp8_max=self.fp8_max, fp8_dtype=self.fp8_dtype
+            )
             self.lm_head = lm_fp8
             self.s_lm_1d: Optional[torch.Tensor] = lm_s1d
             self.s_lm_1xN: Optional[torch.Tensor] = lm_s1n
@@ -197,11 +218,25 @@ class FusedLlamaModel:
                 dim=0,
             ).contiguous()
             if fp8_weights:
-                qkv_w, s_qkv_1d, s_qkv_1xN = _quantize_weight_fp8_per_channel(w_qkv)
-                o_w, s_o_1d, s_o_1xN = _quantize_weight_fp8_per_channel(attn.o_proj.weight.data)
-                gu_w, s_gu_1d, s_gu_1xN = _quantize_weight_fp8_per_channel(w_gate_up)
+                from amdgpu_arch.integrations import detect_device_target
+
+                spec = detect_device_target(w_qkv.device)
+                fp8_max = spec.fp8_max if spec is not None else 240.0
+                fp8_dtype = getattr(
+                    torch,
+                    spec.torch_fp8_dtype_name if spec is not None else "float8_e4m3fnuz",
+                )
+                qkv_w, s_qkv_1d, s_qkv_1xN = _quantize_weight_fp8_per_channel(
+                    w_qkv, fp8_max=fp8_max, fp8_dtype=fp8_dtype
+                )
+                o_w, s_o_1d, s_o_1xN = _quantize_weight_fp8_per_channel(
+                    attn.o_proj.weight.data, fp8_max=fp8_max, fp8_dtype=fp8_dtype
+                )
+                gu_w, s_gu_1d, s_gu_1xN = _quantize_weight_fp8_per_channel(
+                    w_gate_up, fp8_max=fp8_max, fp8_dtype=fp8_dtype
+                )
                 down_w, s_down_1d, s_down_1xN = _quantize_weight_fp8_per_channel(
-                    mlp.down_proj.weight.data
+                    mlp.down_proj.weight.data, fp8_max=fp8_max, fp8_dtype=fp8_dtype
                 )
                 layers.append(
                     FusedLlamaLayerWeights(
@@ -349,7 +384,7 @@ class FusedLlamaModel:
             normed_fp8 = None
             normed_scale = None
 
-        is_fp8_kv = k_caches[0].dtype == getattr(torch, "float8_e4m3fnuz", None)
+        is_fp8_kv = self.fp8_dtype is not None and k_caches[0].dtype == self.fp8_dtype
         max_cache_len = k_caches[0].shape[2]
         act_fn = fused_geglu if self.is_geglu else fused_swiglu
         act_fp8_fn = fused_geglu_fp8_quant if self.is_geglu else fused_swiglu_fp8_quant
@@ -393,15 +428,27 @@ class FusedLlamaModel:
                     b_kv_start = max(0, b_kv_len - lw.sliding_window) if lw.sliding_window > 0 else 0
                     kb_in = k_caches[idx][b : b + 1, :, b_kv_start:b_kv_len, :].contiguous()
                     vb_in = v_caches[idx][b : b + 1, :, b_kv_start:b_kv_len, :].contiguous()
-                    if is_fp8_kv:
-                        ob = pytorch_ext.flash_decoding_fp8_kv(
-                            qb, kb_in, vb_in, k_scale=k_sc, v_scale=v_sc,
-                            softcap=self.attn_logit_softcap, scale=self.attn_scale,
-                        )
+                    if self.has_asm_fd:
+                        if is_fp8_kv:
+                            ob = pytorch_ext.flash_decoding_fp8_kv(
+                                qb, kb_in, vb_in, k_scale=k_sc, v_scale=v_sc,
+                                softcap=self.attn_logit_softcap, scale=self.attn_scale,
+                            )
+                        else:
+                            ob = pytorch_ext.flash_decoding(
+                                qb, kb_in, vb_in,
+                                softcap=self.attn_logit_softcap, scale=self.attn_scale,
+                            )
                     else:
-                        ob = pytorch_ext.flash_decoding(
-                            qb, kb_in, vb_in,
-                            softcap=self.attn_logit_softcap, scale=self.attn_scale,
+                        k_sdpa = (kb_in.float() * k_sc).bfloat16() if is_fp8_kv else kb_in
+                        v_sdpa = (vb_in.float() * v_sc).bfloat16() if is_fp8_kv else vb_in
+                        ob = F.scaled_dot_product_attention(
+                            qb,
+                            k_sdpa,
+                            v_sdpa,
+                            is_causal=False,
+                            enable_gqa=(self.num_heads_q != self.num_heads_kv),
+                            scale=self.attn_scale if self.attn_scale > 0 else None,
                         )
                     attn_parts.append(ob)
                 attn_out = torch.cat(attn_parts, dim=0)
@@ -447,15 +494,27 @@ class FusedLlamaModel:
                 )
 
                 if seq_q == 1:
-                    if is_fp8_kv:
-                        attn_out = pytorch_ext.flash_decoding_fp8_kv(
-                            q, k_in, v_in, k_scale=k_sc, v_scale=v_sc,
-                            softcap=self.attn_logit_softcap, scale=self.attn_scale,
-                        )
+                    if self.has_asm_fd:
+                        if is_fp8_kv:
+                            attn_out = pytorch_ext.flash_decoding_fp8_kv(
+                                q, k_in, v_in, k_scale=k_sc, v_scale=v_sc,
+                                softcap=self.attn_logit_softcap, scale=self.attn_scale,
+                            )
+                        else:
+                            attn_out = pytorch_ext.flash_decoding(
+                                q, k_in, v_in,
+                                softcap=self.attn_logit_softcap, scale=self.attn_scale,
+                            )
                     else:
-                        attn_out = pytorch_ext.flash_decoding(
-                            q, k_in, v_in,
-                            softcap=self.attn_logit_softcap, scale=self.attn_scale,
+                        k_sdpa = (k_in.float() * k_sc).bfloat16() if is_fp8_kv else k_in
+                        v_sdpa = (v_in.float() * v_sc).bfloat16() if is_fp8_kv else v_in
+                        attn_out = F.scaled_dot_product_attention(
+                            q,
+                            k_sdpa,
+                            v_sdpa,
+                            is_causal=False,
+                            enable_gqa=(self.num_heads_q != self.num_heads_kv),
+                            scale=self.attn_scale if self.attn_scale > 0 else None,
                         )
                     attn_flat = attn_out.view(batch, 1, self.num_heads_q * self.head_dim)
                     o_proj = (
@@ -466,16 +525,26 @@ class FusedLlamaModel:
                 else:
                     k_fa = (k_in.float() * k_sc).bfloat16() if is_fp8_kv else k_in
                     v_fa = (v_in.float() * v_sc).bfloat16() if is_fp8_kv else v_in
-                    attn_out = pytorch_ext.flash_attention(
-                        q,
-                        k_fa,
-                        v_fa,
-                        causal=True,
-                        window_size=lw.sliding_window,
-                        causal_offset=pos_offset,
-                        softcap=self.attn_logit_softcap,
-                        scale=self.attn_scale,
-                    )
+                    if self.has_asm_fa2:
+                        attn_out = pytorch_ext.flash_attention(
+                            q,
+                            k_fa,
+                            v_fa,
+                            causal=True,
+                            window_size=lw.sliding_window,
+                            causal_offset=pos_offset,
+                            softcap=self.attn_logit_softcap,
+                            scale=self.attn_scale,
+                        )
+                    else:
+                        attn_out = F.scaled_dot_product_attention(
+                            q,
+                            k_fa,
+                            v_fa,
+                            is_causal=True,
+                            enable_gqa=(self.num_heads_q != self.num_heads_kv),
+                            scale=self.attn_scale if self.attn_scale > 0 else None,
+                        )
                     if self.fp8_weights:
                         attn_fp8, attn_scale = fused_bhsd_transpose_fp8_quant(attn_out)
                         o_proj = fused_fp8_linear_prequant(
@@ -541,7 +610,13 @@ class FusedLlamaModel:
                 act_fp8, act_scale = act_fp8_fn(gate_up)
                 M_cur, K_down = act_fp8.shape
                 N_down = lw.w_down.shape[0]
-                if M_cur <= 16 and K_down >= 8192 and (K_down % 256 == 0) and (N_down % 16 == 0):
+                if (
+                    self.has_skinny_fp8_mfma
+                    and M_cur <= 16
+                    and K_down >= 8192
+                    and (K_down % 256 == 0)
+                    and (N_down % 16 == 0)
+                ):
                     partials = fused_fp8_gemm_skinny_splitk(
                         act_fp8, act_scale, lw.w_down, lw.s_down_1d, split_k=4
                     )
