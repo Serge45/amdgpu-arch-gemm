@@ -62,6 +62,7 @@ if torch is not None and nn is not None:
             fp8: bool = False,
             fp8_kv: bool = False,
             max_seq_len: int = 16384,
+            device: Optional[torch.device] = None,
         ) -> None:
             super().__init__()
             from pytorch_ext.llama_fused import FusedLlamaModel
@@ -69,13 +70,13 @@ if torch is not None and nn is not None:
             self.config = hf_model.config
             self.generation_config = getattr(hf_model, "generation_config", None)
             first_param = next(hf_model.parameters())
-            self._device = first_param.device
+            self._device = first_param.device if device is None else torch.device(device)
             self._dtype = first_param.dtype
             self.fp8 = fp8
             self.fp8_kv = fp8_kv
             self.max_seq_len = max_seq_len
             self._fused = FusedLlamaModel.from_hf(
-                hf_model, max_seq_len=max_seq_len, fp8_weights=fp8
+                hf_model, max_seq_len=max_seq_len, fp8_weights=fp8, device=self._device
             )
 
         @property
@@ -331,16 +332,32 @@ def optimize(
     fp8: bool = False,
     fp8_kv: bool = False,
     max_seq_len: int = 16384,
+    *,
+    device: Any = None,
 ) -> Any:
     """
-    One-line inference optimizer for HuggingFace LLMs on MI300X (gfx942).
+    Inference optimizer for HuggingFace models on supported AMD GPUs.
 
     For BF16 Llama, Qwen2/Qwen2.5, Qwen3 Dense, Mistral, and Gemma-2/Gemma-3 Dense CausalLMs on gfx942,
     replaces the model with `OptimizedLlamaForCausalLM` (full RMSNorm/QKV+Bias/
     QK-Norm+RoPE+KV/SwiGLU+GeGLU/Skinny-MFMA fusion).
+    Pass `device="cuda"` with a CPU BF16 model and `fp8=True` to pack weights
+    on the CPU before transferring them to the GPU.
+
     For all other models or devices, safely registers and enables `attn_implementation="amdgpu_arch"`
     with automatic fallback to PyTorch SDPA.
     """
+    if device is not None:
+        if not fp8 or not _is_supported_decoder_hf(model, check_device=False):
+            raise ValueError("device requires a supported decoder model and fp8=True")
+        param = next(model.parameters())
+        if param.dtype != torch.bfloat16 or detect_device_target(device) is None:
+            raise ValueError("device requires BF16 weights and a supported ROCm destination")
+        if isinstance(device, int):
+            device = torch.device("cuda", device)
+        return OptimizedLlamaForCausalLM(
+            model, fp8=fp8, fp8_kv=fp8_kv, max_seq_len=max_seq_len, device=device
+        )
     if _is_supported_decoder_hf(model):
         return OptimizedLlamaForCausalLM(
             model, fp8=fp8, fp8_kv=fp8_kv, max_seq_len=max_seq_len

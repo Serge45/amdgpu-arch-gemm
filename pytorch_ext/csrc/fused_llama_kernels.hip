@@ -146,15 +146,20 @@ __global__ void fused_rope_kv_write_kernel(
     const int64_t b = bs / seq_q;
     const int64_t s = bs % seq_q;
     const int tid = threadIdx.x;
-    const int wave = tid >> 6;
+    // Each head uses a 64-thread group, spanning two hardware waves on RDNA.
+    const int head_group = tid >> 6;
     const int lane = tid & 63;
     const int half_d = static_cast<int>(head_dim >> 1);
     const int num_pairs = (half_d + 63) >> 6;
+    constexpr int wave_size = amdgpu_arch_traits::kWaveSize;
+    const bool cross_wave_norm = wave_size == 32 && half_d >= 64
+        && (q_norm_w != nullptr || k_norm_w != nullptr);
 
     __shared__ float s_cos[256];
     __shared__ float s_sin[256];
     __shared__ float s_qn[256];
     __shared__ float s_kn[256];
+    __shared__ float s_qk_sub[8];
     const int64_t pos = pos_offset + s;
     if (tid < head_dim) {
         s_cos[tid] = cos_tab[pos * head_dim + tid];
@@ -170,125 +175,96 @@ __global__ void fused_rope_kv_write_kernel(
 
     if (lane >= half_d) return;
     const float inv_hd = 1.0f / static_cast<float>(head_dim);
-
     const int64_t qkv_stride = (num_heads_q + 2 * num_heads_kv) * head_dim;
     const uint16_t* row_qkv = qkv + bs * qkv_stride;
     const int64_t total_heads = num_heads_q + num_heads_kv;
+    const int64_t total_iters = cross_wave_norm ? ((total_heads + 3) & ~3LL) : total_heads;
 
-    for (int64_t h = wave; h < total_heads; h += 4) {
-        if (h < num_heads_q) {
-            const int64_t q_off = h * head_dim;
-            const uint16_t* q_in = row_qkv + q_off;
-            float x0_arr[2], x1_arr[2];
-            float ss = 0.0f;
+    for (int64_t h = head_group; h < total_iters; h += 4) {
+        const bool active = h < total_heads;
+        const bool is_q = h < num_heads_q;
+        const bool normalize = active && (is_q ? q_norm_w != nullptr : k_norm_w != nullptr);
+        float x0_arr[2], x1_arr[2];
+        float ss = 0.0f;
+        if (active) {
+            const int64_t off = h * head_dim;
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
                 if (p < num_pairs) {
                     const int d0 = lane + p * 64;
-                    float x0 = bf16_to_f32(q_in[d0]);
-                    float x1 = bf16_to_f32(q_in[d0 + half_d]);
+                    float x0 = bf16_to_f32(row_qkv[off + d0]);
+                    float x1 = bf16_to_f32(row_qkv[off + d0 + half_d]);
                     if (qkv_bias != nullptr) {
-                        x0 += bf16_to_f32(qkv_bias[q_off + d0]);
-                        x1 += bf16_to_f32(qkv_bias[q_off + d0 + half_d]);
+                        x0 += bf16_to_f32(qkv_bias[off + d0]);
+                        x1 += bf16_to_f32(qkv_bias[off + d0 + half_d]);
                     }
                     x0_arr[p] = x0;
                     x1_arr[p] = x1;
                     ss += x0 * x0 + x1 * x1;
                 }
             }
-            float inv_rms = 1.0f;
-            if (q_norm_w != nullptr) {
-                if (half_d >= 64) ss += __shfl_xor(ss, 32);
-                ss += __shfl_xor(ss, 16);
-                ss += __shfl_xor(ss, 8);
-                ss += __shfl_xor(ss, 4);
-                ss += __shfl_xor(ss, 2);
-                ss += __shfl_xor(ss, 1);
-                inv_rms = rsqrtf(ss * inv_hd + qk_norm_eps);
+        }
+        if (normalize) {
+            if constexpr (wave_size == 64) {
+                if (half_d >= 64) ss += __shfl_xor(ss, 32, 64);
             }
-            uint16_t* q_dst = q_out + ((b * num_heads_q + h) * seq_q + s) * head_dim;
             #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                if (p < num_pairs) {
-                    const int d0 = lane + p * 64;
-                    float x0 = x0_arr[p];
-                    float x1 = x1_arr[p];
-                    if (q_norm_w != nullptr) {
-                        x0 = x0 * inv_rms * s_qn[d0];
-                        x1 = x1 * inv_rms * s_qn[d0 + half_d];
-                    }
-                    float r0 = x0 * s_cos[d0] - x1 * s_sin[d0];
-                    float r1 = x1 * s_cos[d0 + half_d] + x0 * s_sin[d0 + half_d];
-                    q_dst[d0] = f32_to_bf16(r0);
-                    q_dst[d0 + half_d] = f32_to_bf16(r1);
+            for (int delta = 16; delta > 0; delta >>= 1) {
+                ss += __shfl_xor(ss, delta, 32);
+            }
+        }
+        if (cross_wave_norm) {
+            const int sub_w = tid >> 5;
+            if ((tid & 31) == 0) s_qk_sub[sub_w] = ss;
+            __syncthreads();
+            ss += s_qk_sub[sub_w ^ 1];
+            // Finish all reads before a wave can overwrite its slot for the next head.
+            __syncthreads();
+        }
+        if (!active) continue;
+
+        const float inv_rms = normalize ? rsqrtf(ss * inv_hd + qk_norm_eps) : 1.0f;
+        const float* norm_w = is_q ? s_qn : s_kn;
+        const int64_t h_kv = h - num_heads_q;
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            if (p < num_pairs) {
+                const int d0 = lane + p * 64;
+                float x0 = x0_arr[p];
+                float x1 = x1_arr[p];
+                if (normalize) {
+                    x0 = x0 * inv_rms * norm_w[d0];
+                    x1 = x1 * inv_rms * norm_w[d0 + half_d];
                 }
-            }
-        } else {
-            const int64_t h_kv = h - num_heads_q;
-            const int64_t k_off = (num_heads_q + h_kv) * head_dim;
-            const int64_t v_off = (num_heads_q + num_heads_kv + h_kv) * head_dim;
-            const uint16_t* k_in = row_qkv + k_off;
-            const uint16_t* v_in = row_qkv + v_off;
-            float k0_arr[2], k1_arr[2], v0_arr[2], v1_arr[2];
-            float ss = 0.0f;
-            #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                if (p < num_pairs) {
-                    const int d0 = lane + p * 64;
-                    float k0 = bf16_to_f32(k_in[d0]);
-                    float k1 = bf16_to_f32(k_in[d0 + half_d]);
-                    float v0 = bf16_to_f32(v_in[d0]);
-                    float v1 = bf16_to_f32(v_in[d0 + half_d]);
+                const float r0 = x0 * s_cos[d0] - x1 * s_sin[d0];
+                const float r1 = x1 * s_cos[d0 + half_d] + x0 * s_sin[d0 + half_d];
+                if (is_q) {
+                    uint16_t* dst = q_out + ((b * num_heads_q + h) * seq_q + s) * head_dim;
+                    dst[d0] = f32_to_bf16(r0);
+                    dst[d0 + half_d] = f32_to_bf16(r1);
+                } else {
+                    const int64_t v_off = (h + num_heads_kv) * head_dim;
+                    float v0 = bf16_to_f32(row_qkv[v_off + d0]);
+                    float v1 = bf16_to_f32(row_qkv[v_off + d0 + half_d]);
                     if (qkv_bias != nullptr) {
-                        k0 += bf16_to_f32(qkv_bias[k_off + d0]);
-                        k1 += bf16_to_f32(qkv_bias[k_off + d0 + half_d]);
                         v0 += bf16_to_f32(qkv_bias[v_off + d0]);
                         v1 += bf16_to_f32(qkv_bias[v_off + d0 + half_d]);
                     }
-                    k0_arr[p] = k0;
-                    k1_arr[p] = k1;
-                    v0_arr[p] = v0;
-                    v1_arr[p] = v1;
-                    ss += k0 * k0 + k1 * k1;
-                }
-            }
-            float inv_rms = 1.0f;
-            if (k_norm_w != nullptr) {
-                if (half_d >= 64) ss += __shfl_xor(ss, 32);
-                ss += __shfl_xor(ss, 16);
-                ss += __shfl_xor(ss, 8);
-                ss += __shfl_xor(ss, 4);
-                ss += __shfl_xor(ss, 2);
-                ss += __shfl_xor(ss, 1);
-                inv_rms = rsqrtf(ss * inv_hd + qk_norm_eps);
-            }
-            const int64_t cache_off = ((b * num_heads_kv + h_kv) * max_len + pos) * head_dim;
-            #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                if (p < num_pairs) {
-                    const int d0 = lane + p * 64;
-                    float k0 = k0_arr[p];
-                    float k1 = k1_arr[p];
-                    if (k_norm_w != nullptr) {
-                        k0 = k0 * inv_rms * s_kn[d0];
-                        k1 = k1 * inv_rms * s_kn[d0 + half_d];
-                    }
-                    float rk0 = k0 * s_cos[d0] - k1 * s_sin[d0];
-                    float rk1 = k1 * s_cos[d0 + half_d] + k0 * s_sin[d0 + half_d];
+                    const int64_t off = ((b * num_heads_kv + h_kv) * max_len + pos) * head_dim;
                     if (KV_FP8) {
-                        uint8_t* kc = reinterpret_cast<uint8_t*>(k_cache) + cache_off;
-                        uint8_t* vc = reinterpret_cast<uint8_t*>(v_cache) + cache_off;
-                        kc[d0] = amdgpu_arch_traits::f32_to_fp8_val(rk0, inv_k_scale);
-                        kc[d0 + half_d] = amdgpu_arch_traits::f32_to_fp8_val(rk1, inv_k_scale);
-                        vc[d0] = amdgpu_arch_traits::f32_to_fp8_val(v0_arr[p], inv_v_scale);
-                        vc[d0 + half_d] = amdgpu_arch_traits::f32_to_fp8_val(v1_arr[p], inv_v_scale);
+                        uint8_t* kc = reinterpret_cast<uint8_t*>(k_cache) + off;
+                        uint8_t* vc = reinterpret_cast<uint8_t*>(v_cache) + off;
+                        kc[d0] = amdgpu_arch_traits::f32_to_fp8_val(r0, inv_k_scale);
+                        kc[d0 + half_d] = amdgpu_arch_traits::f32_to_fp8_val(r1, inv_k_scale);
+                        vc[d0] = amdgpu_arch_traits::f32_to_fp8_val(v0, inv_v_scale);
+                        vc[d0 + half_d] = amdgpu_arch_traits::f32_to_fp8_val(v1, inv_v_scale);
                     } else {
-                        uint16_t* kc = reinterpret_cast<uint16_t*>(k_cache) + cache_off;
-                        uint16_t* vc = reinterpret_cast<uint16_t*>(v_cache) + cache_off;
-                        kc[d0] = f32_to_bf16(rk0);
-                        kc[d0 + half_d] = f32_to_bf16(rk1);
-                        vc[d0] = f32_to_bf16(v0_arr[p]);
-                        vc[d0 + half_d] = f32_to_bf16(v1_arr[p]);
+                        uint16_t* kc = reinterpret_cast<uint16_t*>(k_cache) + off;
+                        uint16_t* vc = reinterpret_cast<uint16_t*>(v_cache) + off;
+                        kc[d0] = f32_to_bf16(r0);
+                        kc[d0 + half_d] = f32_to_bf16(r1);
+                        vc[d0] = f32_to_bf16(v0);
+                        vc[d0 + half_d] = f32_to_bf16(v1);
                     }
                 }
             }
@@ -674,7 +650,7 @@ std::tuple<at::Tensor, at::Tensor> fused_dynamic_fp8_quant_cuda(const at::Tensor
     return std::make_tuple(x_fp8, x_scale);
 }
 
-template <bool HAS_RESIDUAL>
+template <bool HAS_RESIDUAL, bool USE_REG_CACHE>
 __global__ void fused_rmsnorm_fp8_quant_kernel(
     const uint16_t* __restrict__ x,
     uint16_t* __restrict__ residual,
@@ -696,7 +672,6 @@ __global__ void fused_rmsnorm_fp8_quant_kernel(
 
     float sum_sq = 0.0f;
     float reg_vals[16];
-    const bool use_reg_cache = (num_vec <= 512);
 
     for (int iter = 0, idx = tid; idx < num_vec; ++iter, idx += 256) {
         uint4 xv = x_vec[idx];
@@ -709,7 +684,7 @@ __global__ void fused_rmsnorm_fp8_quant_kernel(
                 float v = bf16_to_f32(xp[k]) + bf16_to_f32(rp[k]);
                 rp[k] = f32_to_bf16(v);
                 sum_sq += v * v;
-                if (use_reg_cache) reg_vals[iter * 8 + k] = v;
+                if constexpr (USE_REG_CACHE) reg_vals[iter * 8 + k] = v;
             }
             res_vec[idx] = rv;
         } else {
@@ -717,7 +692,7 @@ __global__ void fused_rmsnorm_fp8_quant_kernel(
             for (int k = 0; k < 8; ++k) {
                 float v = bf16_to_f32(xp[k]);
                 sum_sq += v * v;
-                if (use_reg_cache) reg_vals[iter * 8 + k] = v;
+                if constexpr (USE_REG_CACHE) reg_vals[iter * 8 + k] = v;
             }
         }
     }
@@ -726,7 +701,7 @@ __global__ void fused_rmsnorm_fp8_quant_kernel(
     float rstd = rsqrtf(total_sq / static_cast<float>(hidden_dim) + eps);
 
     float max_abs = 0.0f;
-    if (use_reg_cache) {
+    if constexpr (USE_REG_CACHE) {
         for (int iter = 0, idx = tid; idx < num_vec; ++iter, idx += 256) {
             uint4 wv = w_vec[idx];
             uint16_t* wp = reinterpret_cast<uint16_t*>(&wv);
@@ -759,7 +734,7 @@ __global__ void fused_rmsnorm_fp8_quant_kernel(
     float inv_scale = 1.0f / scale;
     if (tid == 0) out_scale[row] = scale;
 
-    if (use_reg_cache) {
+    if constexpr (USE_REG_CACHE) {
         for (int iter = 0, idx = tid; idx < num_vec; ++iter, idx += 256) {
             uint2 ov;
             uint8_t* op = reinterpret_cast<uint8_t*>(&ov);
@@ -962,8 +937,10 @@ std::tuple<at::Tensor, at::Tensor> fused_rmsnorm_fp8_quant_cuda(
     at::Tensor out_fp8 = at::empty({rows, hidden_dim}, x_c.options().dtype(amdgpu_arch_traits::kTorchFp8ScalarType));
     at::Tensor out_scale = at::empty({rows, 1}, x_c.options().dtype(at::kFloat));
     hipStream_t stream = c10::hip::getCurrentHIPStream(x.get_device()).stream();
+    auto kernel = hidden_dim <= 4096 ? fused_rmsnorm_fp8_quant_kernel<false, true>
+                                   : fused_rmsnorm_fp8_quant_kernel<false, false>;
     hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(fused_rmsnorm_fp8_quant_kernel<false>),
+        kernel,
         dim3(static_cast<uint32_t>(rows)), dim3(256), 0, stream,
         reinterpret_cast<const uint16_t*>(x_c.data_ptr()),
         nullptr,
@@ -996,8 +973,10 @@ std::tuple<at::Tensor, at::Tensor> fused_add_rmsnorm_fp8_quant_cuda(
     at::Tensor out_fp8 = at::empty({rows, hidden_dim}, x_c.options().dtype(amdgpu_arch_traits::kTorchFp8ScalarType));
     at::Tensor out_scale = at::empty({rows, 1}, x_c.options().dtype(at::kFloat));
     hipStream_t stream = c10::hip::getCurrentHIPStream(x.get_device()).stream();
+    auto kernel = hidden_dim <= 4096 ? fused_rmsnorm_fp8_quant_kernel<true, true>
+                                   : fused_rmsnorm_fp8_quant_kernel<true, false>;
     hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(fused_rmsnorm_fp8_quant_kernel<true>),
+        kernel,
         dim3(static_cast<uint32_t>(rows)), dim3(256), 0, stream,
         reinterpret_cast<const uint16_t*>(x_c.data_ptr()),
         reinterpret_cast<uint16_t*>(residual.data_ptr()),
@@ -1053,8 +1032,6 @@ __global__ void fused_bhsd_transpose_fp8_quant_kernel(
     const int64_t b = bs / seq_len;
     const int64_t s = bs % seq_len;
     const int tid = threadIdx.x;
-    const int lane = tid & 63;
-    const int wave = tid >> 6;
     const int64_t hidden = num_heads * head_dim;
     const int64_t num_vec = hidden >> 3;
 
@@ -1224,7 +1201,7 @@ __global__ void fused_fp8_gemm_skinny_splitk_kernel(
 }
 #endif  // AMDGPU_ARCH_HAS_FP8_MFMA
 
-template <bool OUT_FP8>
+template <bool OUT_FP8, bool USE_REG_CACHE>
 __global__ void fused_splitk_reduce_add_rmsnorm_kernel(
     const float* __restrict__ partials,
     uint16_t* __restrict__ residual,
@@ -1238,16 +1215,12 @@ __global__ void fused_splitk_reduce_add_rmsnorm_kernel(
 ) {
     const int64_t row = blockIdx.x;
     const int tid = threadIdx.x;
-    const int lane = tid & 63;
-    const int wave = tid >> 6;
-
     uint4* res_vec = reinterpret_cast<uint4*>(residual + row * N);
     const uint4* w_vec = reinterpret_cast<const uint4*>(weight);
     const int64_t num_vec = N >> 3;  // 8 elements per uint4
 
     float sum_sq = 0.0f;
     float reg_vals[16];
-    const bool use_reg_cache = (num_vec <= 512);
 
     for (int iter = 0, idx = tid; idx < num_vec; ++iter, idx += 256) {
         uint4 rv = res_vec[idx];
@@ -1269,7 +1242,7 @@ __global__ void fused_splitk_reduce_add_rmsnorm_kernel(
         for (int k = 0; k < 8; ++k) {
             rp[k] = f32_to_bf16(acc_v[k]);
             sum_sq += acc_v[k] * acc_v[k];
-            if (use_reg_cache) reg_vals[iter * 8 + k] = acc_v[k];
+            if constexpr (USE_REG_CACHE) reg_vals[iter * 8 + k] = acc_v[k];
         }
         res_vec[idx] = rv;
     }
@@ -1279,7 +1252,7 @@ __global__ void fused_splitk_reduce_add_rmsnorm_kernel(
 
     if (OUT_FP8) {
         float max_abs = 0.0f;
-        if (use_reg_cache) {
+        if constexpr (USE_REG_CACHE) {
             for (int iter = 0, idx = tid; idx < num_vec; ++iter, idx += 256) {
                 uint4 wv = w_vec[idx];
                 uint16_t* wp = reinterpret_cast<uint16_t*>(&wv);
@@ -1312,7 +1285,7 @@ __global__ void fused_splitk_reduce_add_rmsnorm_kernel(
         if (tid == 0) out_scale[row] = scale;
 
         uint2* out_vec = reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out_ptr) + row * N);
-        if (use_reg_cache) {
+        if constexpr (USE_REG_CACHE) {
             for (int iter = 0, idx = tid; idx < num_vec; ++iter, idx += 256) {
                 uint2 ov;
                 uint8_t* op = reinterpret_cast<uint8_t*>(&ov);
@@ -1340,7 +1313,7 @@ __global__ void fused_splitk_reduce_add_rmsnorm_kernel(
         }
     } else {
         uint4* out_vec = reinterpret_cast<uint4*>(reinterpret_cast<uint16_t*>(out_ptr) + row * N);
-        if (use_reg_cache) {
+        if constexpr (USE_REG_CACHE) {
             for (int iter = 0, idx = tid; idx < num_vec; ++iter, idx += 256) {
                 uint4 wv = w_vec[idx];
                 uint16_t* wp = reinterpret_cast<uint16_t*>(&wv);
@@ -1494,8 +1467,10 @@ std::tuple<at::Tensor, at::Tensor> fused_splitk_reduce_add_rmsnorm_fp8_quant_cud
     at::Tensor out_fp8 = at::empty({M, N}, residual.options().dtype(amdgpu_arch_traits::kTorchFp8ScalarType));
     at::Tensor out_scale = at::empty({M, 1}, residual.options().dtype(at::kFloat));
     hipStream_t stream = c10::hip::getCurrentHIPStream(partials.get_device()).stream();
+    auto kernel = N <= 4096 ? fused_splitk_reduce_add_rmsnorm_kernel<true, true>
+                                   : fused_splitk_reduce_add_rmsnorm_kernel<true, false>;
     hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(fused_splitk_reduce_add_rmsnorm_kernel<true>),
+        kernel,
         dim3(static_cast<uint32_t>(M)), dim3(256), 0, stream,
         partials.data_ptr<float>(),
         reinterpret_cast<uint16_t*>(residual.data_ptr()),
@@ -1526,8 +1501,10 @@ at::Tensor fused_splitk_reduce_add_rmsnorm_cuda(
 
     at::Tensor out = at::empty_like(residual);
     hipStream_t stream = c10::hip::getCurrentHIPStream(partials.get_device()).stream();
+    auto kernel = N <= 4096 ? fused_splitk_reduce_add_rmsnorm_kernel<false, true>
+                                   : fused_splitk_reduce_add_rmsnorm_kernel<false, false>;
     hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(fused_splitk_reduce_add_rmsnorm_kernel<false>),
+        kernel,
         dim3(static_cast<uint32_t>(M)), dim3(256), 0, stream,
         partials.data_ptr<float>(),
         reinterpret_cast<uint16_t*>(residual.data_ptr()),

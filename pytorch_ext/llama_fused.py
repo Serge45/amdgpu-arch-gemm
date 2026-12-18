@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import math
 from typing import List, Optional, Sequence, Tuple
 
@@ -141,9 +141,9 @@ class FusedLlamaModel:
             lm_fp8, lm_s1d, lm_s1n = _quantize_weight_fp8_per_channel(
                 lm_head, fp8_max=self.fp8_max, fp8_dtype=self.fp8_dtype
             )
-            self.lm_head = lm_fp8
-            self.s_lm_1d: Optional[torch.Tensor] = lm_s1d
-            self.s_lm_1xN: Optional[torch.Tensor] = lm_s1n
+            self.lm_head = lm_fp8.to(embed_tokens.device)
+            self.s_lm_1d: Optional[torch.Tensor] = lm_s1d.to(embed_tokens.device)
+            self.s_lm_1xN: Optional[torch.Tensor] = self.s_lm_1d.view_as(lm_s1n)
         else:
             self.lm_head = lm_head
             self.s_lm_1d = None
@@ -164,9 +164,14 @@ class FusedLlamaModel:
         hf_model: torch.nn.Module,
         max_seq_len: int = 16384,
         fp8_weights: bool = False,
+        device: Optional[torch.device] = None,
     ) -> "FusedLlamaModel":
+        from amdgpu_arch.integrations import detect_device_target
+
         cfg = hf_model.config
-        device = next(hf_model.parameters()).device
+        source_device = next(hf_model.parameters()).device
+        device = source_device if device is None else torch.device(device)
+        spec = detect_device_target(device)
         num_heads_q = cfg.num_attention_heads
         num_heads_kv = cfg.num_key_value_heads
         cfg_hd = getattr(cfg, "head_dim", None)
@@ -199,9 +204,9 @@ class FusedLlamaModel:
             vb = getattr(attn.v_proj, "bias", None)
             b_qkv: Optional[torch.Tensor] = None
             if qb is not None or kb is not None or vb is not None:
-                qb_t = qb.data if qb is not None else torch.zeros(num_heads_q * head_dim, device=device, dtype=torch.bfloat16)
-                kb_t = kb.data if kb is not None else torch.zeros(num_heads_kv * head_dim, device=device, dtype=torch.bfloat16)
-                vb_t = vb.data if vb is not None else torch.zeros(num_heads_kv * head_dim, device=device, dtype=torch.bfloat16)
+                qb_t = qb.data if qb is not None else torch.zeros(num_heads_q * head_dim, device=source_device, dtype=torch.bfloat16)
+                kb_t = kb.data if kb is not None else torch.zeros(num_heads_kv * head_dim, device=source_device, dtype=torch.bfloat16)
+                vb_t = vb.data if vb is not None else torch.zeros(num_heads_kv * head_dim, device=source_device, dtype=torch.bfloat16)
                 b_qkv = torch.cat([qb_t, kb_t, vb_t], dim=0).to(torch.bfloat16).contiguous()
             q_norm_mod = getattr(attn, "q_norm", None)
             k_norm_mod = getattr(attn, "k_norm", None)
@@ -218,9 +223,6 @@ class FusedLlamaModel:
                 dim=0,
             ).contiguous()
             if fp8_weights:
-                from amdgpu_arch.integrations import detect_device_target
-
-                spec = detect_device_target(w_qkv.device)
                 fp8_max = spec.fp8_max if spec is not None else 240.0
                 fp8_dtype = getattr(
                     torch,
@@ -282,14 +284,22 @@ class FusedLlamaModel:
                     )
                 )
 
+            if source_device != device:
+                # Move the packed layer after quantizing on its source device.
+                packed = layers[-1]
+                for field in fields(packed):
+                    tensor = getattr(packed, field.name)
+                    if isinstance(tensor, torch.Tensor):
+                        setattr(packed, field.name, tensor.to(device))
+
         rotary_emb = getattr(hf_model.model, "rotary_emb", None)
         if rotary_emb is None:
             rotary_emb = getattr(hf_model.model.layers[0].self_attn, "rotary_emb", None)
         if rotary_emb is None:
             raise ValueError("Could not locate rotary_emb on model or layer 0 self_attn")
         with torch.no_grad():
-            dummy = torch.empty((1, max_seq_len, head_dim), device=device, dtype=torch.float32)
-            pos_ids = torch.arange(max_seq_len, device=device, dtype=torch.long).unsqueeze(0)
+            dummy = torch.empty((1, max_seq_len, head_dim), device=source_device, dtype=torch.float32)
+            pos_ids = torch.arange(max_seq_len, device=source_device, dtype=torch.long).unsqueeze(0)
             local_cos_tab: Optional[torch.Tensor] = None
             local_sin_tab: Optional[torch.Tensor] = None
             try:
@@ -313,12 +323,12 @@ class FusedLlamaModel:
                 local_sin_tab = lsin.squeeze(0).float().contiguous()
 
         return cls(
-            embed_tokens=hf_model.model.embed_tokens.weight.data.contiguous(),
+            embed_tokens=hf_model.model.embed_tokens.weight.data.contiguous().to(device),
             lm_head=hf_model.lm_head.weight.data.contiguous(),
-            final_norm_w=hf_model.model.norm.weight.data.contiguous(),
+            final_norm_w=hf_model.model.norm.weight.data.contiguous().to(device),
             layers=layers,
-            cos_tab=cos_tab,
-            sin_tab=sin_tab,
+            cos_tab=cos_tab.to(device),
+            sin_tab=sin_tab.to(device),
             num_heads_q=num_heads_q,
             num_heads_kv=num_heads_kv,
             head_dim=head_dim,
@@ -330,8 +340,8 @@ class FusedLlamaModel:
             attn_scale=attn_scale,
             attn_logit_softcap=attn_logit_softcap,
             final_logit_softcap=final_logit_softcap,
-            local_cos_tab=local_cos_tab,
-            local_sin_tab=local_sin_tab,
+            local_cos_tab=local_cos_tab.to(device) if local_cos_tab is not None else None,
+            local_sin_tab=local_sin_tab.to(device) if local_sin_tab is not None else None,
         )
 
     def alloc_kv_caches(

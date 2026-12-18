@@ -270,6 +270,12 @@ def fused_fp8_linear_prequant(
     spec = detect_device_target(x_fp8.device)
     M, K = x_fp8.shape
     N = w_fp8.shape[0]
+    # On gfx1201 this QKV shape benefits from GEMV even after dequantizing
+    # its already-quantized activation. Other prequantized shapes use scaled MM.
+    if (M, N, K) == (1, 6144, 4096) and spec is not None and spec.name == "gfx1201":
+        activation = (x_fp8.float() * x_scale).bfloat16()
+        out = fused_fp8_linear_gemv(activation, w_fp8, w_scale_1d)
+        return out.view(*out_prefix_shape, N)
     if spec is not None and spec.has_skinny_fp8_mfma and M <= 16 and K <= 4096 and (K % 256 == 0):
         if N <= 8192 and (N % 16 == 0):
             out = fused_fp8_gemm_skinny(x_fp8, x_scale, w_fp8, w_scale_1d)
@@ -293,9 +299,17 @@ def fused_fp8_linear(
     w_scale_1d: "torch.Tensor",
     w_scale_1xN: "torch.Tensor",
 ) -> "torch.Tensor":
-    """FP8 linear layer: fused dynamic row-wise FP8 quant + _scaled_mm / skinny MFMA."""
+    """FP8 linear layer with a dispatch based on activation and weight shape."""
+    from amdgpu_arch.integrations import detect_device_target
+
     K = x.shape[-1]
     M = x.numel() // K
+    N = w_fp8.shape[0]
+    # Measured against dynamic quantization followed by scaled MM on gfx1201.
+    if K == 4096 and (N == 6144 and M in (1, 2) or N == 24576 and M == 1):
+        spec = detect_device_target(x.device)
+        if spec is not None and spec.name == "gfx1201":
+            return fused_fp8_linear_gemv(x, w_fp8, w_scale_1d)
     x_2d = x.view(M, K)
     x_fp8, x_scale = fused_dynamic_fp8_quant(x_2d)
     return fused_fp8_linear_prequant(
