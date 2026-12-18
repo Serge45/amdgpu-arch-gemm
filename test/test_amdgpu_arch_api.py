@@ -55,14 +55,13 @@ def test_sdpa_fallback_and_context_manager() -> None:
 def test_can_use_sdpa_mocked_gfx942() -> None:
     torch = pytest.importorskip("torch")
 
-    class _FakeTensor(torch.Tensor):
-        pass
+    from generator.target_spec import GFX942
 
     q = torch.randn(1, 32, 16, 128, dtype=torch.bfloat16)
     k = torch.randn(1, 8, 16, 128, dtype=torch.bfloat16)
     v = torch.randn(1, 8, 16, 128, dtype=torch.bfloat16)
 
-    with mock.patch("amdgpu_arch.integrations.is_gfx942_device", return_value=True):
+    with mock.patch("amdgpu_arch.integrations.detect_device_target", return_value=GFX942):
         with mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True):
             assert can_use_amdgpu_arch_sdpa(q, k, v, is_causal=True) is True
             # Custom attn_mask -> fallback
