@@ -1,11 +1,11 @@
 # AMD GPU Architecture GEMM (`amdgpu-arch-gemm`)
 
-![Arch](https://img.shields.io/badge/AMD_CDNA-CDNA_2_(gfx90a)_%7C_CDNA_3_(gfx942)-ED1C24?style=flat-square)
-![Precision](https://img.shields.io/badge/Precision-INT8_%7C_FP8%2FBF8_%7C_BF16_%7C_FP16_%7C_TF32_%7C_FP32-0071C5?style=flat-square)
+![Arch](https://img.shields.io/badge/AMD_GPU-CDNA_2_(gfx90a)_%7C_CDNA_3_(gfx942)_%7C_RDNA_4_(gfx1201)-ED1C24?style=flat-square)
+![Precision](https://img.shields.io/badge/Precision-W4A16_%7C_INT8_%7C_FP8%2FBF8_%7C_BF16_%7C_FP16_%7C_TF32_%7C_FP32-0071C5?style=flat-square)
 ![Tests](https://img.shields.io/badge/Unit_Tests-284_Passed-2EA44F?style=flat-square)
 ![Simulator](https://img.shields.io/badge/Verification-Zero--GPU_Python_VM-8A2BE2?style=flat-square)
 
-An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and PyTorch `TORCH_LIBRARY` custom op suite for high-performance **GEMM** and **LLM Inference** on **AMD Instinct** GPUs (`gfx90a` and `gfx942`). Supports one-line HuggingFace drop-in acceleration (`amdgpu_arch.optimize(model)`) for **Llama 2/3**, **Qwen2/2.5**, **Qwen3 Dense**, **Mistral (SWA)**, and **Gemma-2/Gemma-3** (`head_dim=64/128/256`, `window_size`, `softcap`, `varlen`, and batched left-padded serving), alongside **INT8 / FP8 / BF8 / BF16 / FP16 / TF32 / FP32** GEMM, **FlashAttention-2**, and **Split-KV / Paged FlashDecoding**.
+An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and PyTorch/HIP custom op suite for high-performance **GEMM** and **LLM Inference** on **AMD Instinct** (`gfx90a`, `gfx942`) and **AMD Radeon RDNA 4** (`gfx1201`) GPUs. Supports one-line HuggingFace drop-in acceleration (`amdgpu_arch.optimize(model)`) for **Llama 2/3**, **Qwen2/2.5**, **Qwen3 Dense**, **Mistral (SWA)**, and **Gemma-2/Gemma-3** (`head_dim=64/128/256`, `window_size`, `softcap`, `varlen`, and batched left-padded serving), alongside **W4A16 (AWQ)**, **INT8 / FP8 (FNUZ & OCP) / BF8 / BF16 / FP16 / TF32 / FP32** GEMM, **FlashAttention-2**, and **Split-KV / Paged FlashDecoding**.
 
 ---
 
@@ -18,6 +18,9 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 | **MI300X (`gfx942`) Llama-3-8B Prefill (TTFT)** (`BF16 / FP8`) | **27,810 / 43,300 tok/s** (`S=4096`) | **1.19x–1.24x** (BF16) / **1.71x–1.86x** (FP8) vs. SDPA | Verified |
 | **MI300X (`gfx942`) Qwen2.5-7B-Instruct** (`S=2048`) | **45.86 ms Prefill / 175.2 tok/s Decode** (`FP8`) | **1.66x** Prefill vs. HF SDPA (`1.05x` BF16) | Exact (`32/32` greedy + `batch=3` `cos=1.0000`) |
 | **MI300X (`gfx942`) Qwen3-8B** (`QK-Norm`, `S=2048`) | **53.75 ms Prefill / 152.7 tok/s Decode** (`FP8`) | **1.24x** (BF16) / **1.64x** (FP8) Prefill vs. HF SDPA | Exact (`32/32` greedy, `cos=0.9999`) |
+| **RX 9070 XT (`gfx1201`) Qwen2.5-7B-Instruct** (`OCP FP8 + FP8KV`) | **65.5 / 64.6 tok/s** (`S=512 / 2048`) | **2.36x – 2.52x** vs. BF16 Eager | Verified (`8.42–8.84 GB` VRAM) |
+| **RX 9070 XT (`gfx1201`) Qwen3-8B** (`OCP FP8 + FP8KV`) | **49.1 / 48.2 tok/s** (`S=512 / 2048`) | **2.07x** (`S=512`) / avoids Eager OOM (`S=2048`) | Verified (`9.05–9.45 GB` VRAM) |
+| **RX 9070 XT (`gfx1201`) Qwen2.5-14B-Instruct-AWQ** (`W4A16`) | **10.35 GB Peak VRAM** (16 GB card) | Fits & generates on 16 GB VRAM | Verified |
 | **MI300X (`gfx942`) Skinny-M FP8 MFMA Linear** (`M=1..16`, `W_qkv`/`W_o`) | **7.9 – 11.2 µs** | **1.74x – 2.52x** vs. `torch._scaled_mm` (`hipBLASLt`) | Verified (`0.000`–`0.250` ULP) |
 | **MI300X (`gfx942`) 32-Layer PagedAttention Decode** (`block_size=16, varlen`) | **0.96 / 0.93 ms** (`B=1, BF16 / FP8`) | **15.85x / 16.37x** (`B=1`), **11.11x / 11.85x** (`B=8`, `3.82 / 3.58 ms`) vs. SDPA | Exact (`max_diff <= 1.95e-3`) |
 | **MI300X (`gfx942`) FlashAttention-2 Forward** (`FP8 / BF16`, `S=8192`) | **651.4 / 411.6 TFLOPS** | **1.69x – 1.85x** (FP8) / **1.19x – 1.36x** (BF16) vs. SDPA | Exact (`0` mismatches) |
@@ -99,11 +102,11 @@ amdgpu-arch-doctor   # or: python3 -m amdgpu_arch.doctor
 ```
 
 ### 2. Supported Model Families
-| Model Family | Integration Mode | Key Fused Primitives | Verified Status (MI300X) |
+| Model Family | Integration Mode | Key Fused Primitives | Verified Status (MI300X & RX 9070 XT) |
 | :--- | :---: | :--- | :--- |
-| **Llama 2 / 3 / 3.1 / 3.2 / 3.3** | Full Fusion (`optimize`) | RMSNorm, QKV, RoPE+KV, FA2/FD, SwiGLU, Skinny-MFMA | `83/83` greedy match, `191.6 tok/s` (`B=1`) / `1,095 tok/s` (`B=8`) |
-| **Qwen2 / Qwen2.5** (`7B–72B`) | Full Fusion (`optimize`) | Fused `qkv_bias` inside `fused_rope_kv_write`, GQA, optional SWA | `Qwen2.5-7B-Instruct`: `32/32` greedy match, `batch=3` `cos=1.000000`, `175.2 tok/s` |
-| **Qwen3 Dense** (`0.6B–32B`) | Full Fusion (`optimize`) | Fused per-head `QK-Norm` + RoPE + KV-Write, explicit `head_dim` | `Qwen3-8B`: `32/32` greedy match (`cos=0.9999`), `1.64x` FP8 Prefill |
+| **Llama 2 / 3 / 3.1 / 3.2 / 3.3** | Full Fusion (`optimize`) | RMSNorm, QKV, RoPE+KV, FA2/FD, SwiGLU, Skinny-MFMA | **MI300X**: `83/83` greedy match, `191.6 tok/s` (`B=1`) / `1,095 tok/s` (`B=8`) |
+| **Qwen2 / Qwen2.5** (`7B–72B`, `14B-AWQ`) | Full Fusion (`optimize` / `load_awq_model`) | Fused `qkv_bias` inside `fused_rope_kv_write`, GQA, optional SWA, W4A16 | **MI300X**: `Qwen2.5-7B` `32/32` match (`175.2 tok/s`); **RX 9070 XT**: `7B` `65.5 tok/s` (`2.36x`), `14B-AWQ` `10.35 GB` |
+| **Qwen3 Dense** (`0.6B–32B`) | Full Fusion (`optimize`) | Fused per-head `QK-Norm` + RoPE + KV-Write, explicit `head_dim` | **MI300X**: `Qwen3-8B` `32/32` match (`1.64x` Prefill); **RX 9070 XT**: `Qwen3-8B` `49.1 tok/s` (`2.07x`) |
 | **Mistral** (`SWA`) | Full Fusion (`optimize`) | `window_size` FA2/FD + chunked prefill `causal_offset` | `sliding_window=64`: `cos=0.99997` (Prefill & Decode) |
 | **Gemma-2 / Gemma-3 Dense** | Full Fusion (`optimize`) | `head_dim=256`, `(1+w)` RMSNorm, `GeGLU`, `tanh` `softcap`, 4-norm sandwich, dual RoPE | `Gemma2` `cos=0.99995+` / `Gemma3` `cos=0.99994+` (BF16), `0.994` (FP8) |
 | **MoE & Other PyTorch Models** | Attention-only (`sdpa_kernel` / `attn_implementation`) | Auto-routes `head_dim ∈ {64, 128, 256}` SDPA to FA2/FD; safe fallback otherwise | Automatic fallback on unsupported masks/dtypes/training |
@@ -128,8 +131,8 @@ model = AutoModelForCausalLM.from_pretrained(
 ).eval()
 
 # 1-line drop-in:
-#   amdgpu_arch.optimize(model)                  -> Lossless BF16 full fusion
-#   amdgpu_arch.optimize(model, fp8=True)        -> FP8 W8A8 + Skinny-MFMA
+#   amdgpu_arch.optimize(model)                        -> Lossless BF16 full fusion
+#   amdgpu_arch.optimize(model, fp8=True)              -> FP8 W8A8 + Skinny-MFMA (gfx942) / Skinny-WMMA (gfx1201)
 #   amdgpu_arch.optimize(model, fp8=True, fp8_kv=True) -> Full FP8 weights + FP8 KV cache
 model = amdgpu_arch.optimize(model, fp8=True)
 
@@ -138,7 +141,7 @@ inputs = tokenizer(prompts, return_tensors="pt", padding=True).to("cuda")
 out = model.generate(**inputs, max_new_tokens=64, do_sample=False)
 print(tokenizer.batch_decode(out, skip_special_tokens=True))
 ```
-> If `model` uses an unsupported architecture (e.g., MoE) or runs on a non-`gfx942` device, `amdgpu_arch.optimize(model)` automatically falls back to `attn_implementation="amdgpu_arch"` without raising an error.
+> If `model` uses an unsupported architecture (e.g., MoE) or runs on an unsupported device, `amdgpu_arch.optimize(model)` automatically falls back to `attn_implementation="amdgpu_arch"` (or native PyTorch attention) without raising an error.
 
 #### Option B: HuggingFace Attention-Only Drop-In (`attn_implementation="amdgpu_arch"`)
 Importing `amdgpu_arch` automatically registers `"amdgpu_arch"` in HuggingFace `ALL_ATTENTION_FUNCTIONS` (safe for MoE or custom models):
