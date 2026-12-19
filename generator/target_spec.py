@@ -33,6 +33,7 @@ class TargetSpec:
     has_asm_fd: bool = False
     has_skinny_fp8_mfma: bool = False
     has_hip_fd: bool = False
+    has_hip_fa2: bool = False
     has_skinny_fp8_wmma: bool = False
 
     @property
@@ -126,6 +127,7 @@ GFX1200 = TargetSpec(
     fp8_format="ocp",
     isa_dialect="gfx12",
     has_hip_fd=True,
+    has_hip_fa2=True,
     has_skinny_fp8_wmma=True,
 )
 
@@ -143,6 +145,7 @@ GFX1201 = TargetSpec(
     fp8_format="ocp",
     isa_dialect="gfx12",
     has_hip_fd=True,
+    has_hip_fa2=True,
     has_skinny_fp8_wmma=True,
 )
 

@@ -39,6 +39,8 @@ def _ensure_fused_loaded() -> None:
         sources.append(os.path.join(csrc_dir, "flash_decoding_hip.hip"))
     if fp8_wmma_mode:
         sources.append(os.path.join(csrc_dir, "skinny_wmma_hip.hip"))
+    if spec is not None and spec.has_hip_fa2:
+        sources.append(os.path.join(csrc_dir, "flash_attn_wmma_hip.hip"))
     if arch in ("gfx1200", "gfx1201"):
         sources.append(os.path.join(csrc_dir, "w4a16_hip.hip"))
     traits_hdr = os.path.join(csrc_dir, "arch_traits.cuh")
@@ -381,3 +383,26 @@ def fused_fp8_skinny_wmma(
     """Multiply OCP FP8 matrices with row scales using RDNA 4 WMMA."""
     _ensure_fused_loaded()
     return torch.ops.amdgpu_arch_fused.fp8_skinny_wmma(x, x_scale, w, w_scale, split_k, return_partials)
+
+
+def wmma_flash_attention(
+    q: "torch.Tensor",
+    k: "torch.Tensor",
+    v: "torch.Tensor",
+    *,
+    causal: bool = True,
+    window_size: int = 0,
+    causal_offset: int = 0,
+    softcap: float = 0.0,
+    scale: float = 0.0,
+) -> "torch.Tensor":
+    """Run the RDNA 4 BF16 WMMA tiled prefill kernel."""
+    from amdgpu_arch.integrations import detect_device_target
+
+    spec = detect_device_target(q.device)
+    if spec is None or not spec.has_hip_fa2:
+        raise ValueError("WMMA prefill requires an RDNA 4 GPU")
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.flash_prefill(
+        q, k, v, causal, window_size, causal_offset, softcap, scale
+    )

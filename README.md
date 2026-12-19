@@ -77,6 +77,17 @@ Reproduce the Radeon measurements with
 [`bench_gfx1201_inference.py`](benchmarks/bench_gfx1201_inference.py) and
 [`check_gfx1201_awq.py`](benchmarks/check_gfx1201_awq.py).
 
+Use `optimized.generate(..., use_decode_graph=True)` to capture single-token
+decode for an unpadded batch. On gfx1201, full-model graph replay was verified
+through 128 generated tokens with both Qwen checkpoints.
+
+The experimental BF16 WMMA prefill is available as
+`amdgpu_arch.wmma_flash_attention(q, k, v, causal=True)`. On the Qwen2.5 GQA
+shape at 2048 tokens, it took about 1.16 ms per layer versus 1.52 ms for PyTorch
+SDPA. Unscaled BF16 inputs still exceeded the `3e-3` maximum-difference target
+against SDPA. Standard model prefill uses SDPA. Reproduce the comparison with
+[`bench_gfx1201_prefill.py`](benchmarks/bench_gfx1201_prefill.py).
+
 ---
 
 ## Quickstart: Drop-In LLM Acceleration (1 Line of Code)

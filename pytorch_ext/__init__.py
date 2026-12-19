@@ -4,6 +4,7 @@ try:
     from pytorch_ext.llama_fused import FusedLlamaModel
 except ImportError:
     FusedLlamaModel = None  # type: ignore[assignment,misc]
+from pytorch_ext.fused_ops import wmma_flash_attention
 from pytorch_ext.ops import (
     attention,
     choose_num_splits,
@@ -29,4 +30,5 @@ __all__ = [
     "get_or_compile_fa2_co",
     "get_or_compile_fd_co",
     "get_or_compile_fd_paged_co",
+    "wmma_flash_attention",
 ]

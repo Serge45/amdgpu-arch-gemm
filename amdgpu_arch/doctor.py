@@ -35,6 +35,11 @@ def run_doctor(run_kernel_check: bool = True) -> int:
             f"Target Spec  : {spec.name} ({spec.family.name}, wave{spec.wavefront_size}, "
             f"fp8={spec.fp8_format}, asm_fa2={spec.has_asm_fa2}, asm_fd={spec.has_asm_fd})"
         )
+        if spec.has_hip_fd or spec.has_hip_fa2 or spec.has_skinny_fp8_wmma:
+            print(
+                f"HIP Kernels  : flash_decode={spec.has_hip_fd}, "
+                f"wmma_prefill={spec.has_hip_fa2}, skinny_fp8_wmma={spec.has_skinny_fp8_wmma}"
+            )
     else:
         print("Target Spec  : unsupported / CPU")
 

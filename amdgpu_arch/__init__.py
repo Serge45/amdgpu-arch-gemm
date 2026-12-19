@@ -26,6 +26,7 @@ from pytorch_ext import (
     flash_decoding,
     flash_decoding_fp8_kv,
     flash_decoding_paged,
+    wmma_flash_attention,
 )
 
 # Best-effort auto-registration so `attn_implementation="amdgpu_arch"` works right after `import amdgpu_arch`.
@@ -47,6 +48,7 @@ __all__ = [
     "flash_decoding",
     "flash_decoding_fp8_kv",
     "flash_decoding_paged",
+    "wmma_flash_attention",
     "is_gfx942_device",
     "optimize",
     "register_transformers_attention",
