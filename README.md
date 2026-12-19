@@ -5,7 +5,7 @@
 ![Tests](https://img.shields.io/badge/Unit_Tests-284_Passed-2EA44F?style=flat-square)
 ![Simulator](https://img.shields.io/badge/Verification-Zero--GPU_Python_VM-8A2BE2?style=flat-square)
 
-An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel bundler, and PyTorch/HIP custom op suite for high-performance **GEMM** and **LLM Inference** on **AMD Instinct** (`gfx90a`, `gfx942`) and **AMD Radeon RDNA 4** (`gfx1201`) GPUs. Supports one-line HuggingFace drop-in acceleration (`amdgpu_arch.optimize(model)`) for **Llama 2/3**, **Qwen2/2.5**, **Qwen3 Dense**, **Mistral (SWA)**, and **Gemma-2/Gemma-3** (`head_dim=64/128/256`, `window_size`, `softcap`, `varlen`, and batched left-padded serving), alongside **W4A16 (AWQ)**, **INT8 / FP8 (FNUZ & OCP) / BF8 / BF16 / FP16 / TF32 / FP32** GEMM, **FlashAttention-2**, and **Split-KV / Paged FlashDecoding**.
+An AMD CDNA and RDNA 4 assembly generator, software virtual machine simulator, multi-kernel bundler, and PyTorch/HIP custom op suite for high-performance **GEMM** and **LLM Inference** on **AMD Instinct** (`gfx90a`, `gfx942`) and **AMD Radeon RDNA 4** (`gfx1201`) GPUs. Supports one-line HuggingFace drop-in acceleration (`amdgpu_arch.optimize(model)`) for **Llama 2/3**, **Qwen2/2.5**, **Qwen3 Dense**, **Mistral (SWA)**, and **Gemma-2/Gemma-3** (`head_dim=64/128/256`, `window_size`, `softcap`, `varlen`, and batched left-padded serving), alongside **W4A16 (AWQ)**, **INT8 / FP8 (FNUZ & OCP) / BF8 / BF16 / FP16 / TF32 / FP32** GEMM, **FlashAttention-2**, and **Split-KV / Paged FlashDecoding**.
 
 ---
 
@@ -38,9 +38,9 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 
 ## Radeon RX 9070 XT (`gfx1201`)
 
-The RDNA 4 inference path uses Wave32 HIP kernels, OCP E4M3 FP8, split-KV decoding,
-and shape-selected skinny WMMA. The MI300X measurements above use the CDNA assembly
-and FNUZ FP8 paths.
+The RDNA 4 inference path uses native Wave32 assembly for selected prefill shapes
+and HIP kernels for OCP E4M3 FP8, split-KV decoding, and shape-selected skinny WMMA.
+The MI300X measurements above use CDNA assembly and FNUZ FP8.
 
 | RX 9070 XT workload | Prompt | PyTorch BF16 Eager | Optimized OCP FP8 weights and KV | Peak allocated VRAM |
 | :--- | ---: | ---: | ---: | ---: |
@@ -84,12 +84,43 @@ Use `optimized.generate(..., use_decode_graph=True)` to capture single-token
 decode for an unpadded batch. On gfx1201, full-model graph replay was verified
 through 128 generated tokens with both Qwen checkpoints.
 
-The experimental BF16 WMMA prefill is available as
-`amdgpu_arch.wmma_flash_attention(q, k, v, causal=True)`. On the Qwen2.5 GQA
-shape at 2048 tokens, it took about 1.16 ms per layer versus 1.52 ms for PyTorch
-SDPA. Unscaled BF16 inputs still exceeded the `3e-3` maximum-difference target
-against SDPA. Standard model prefill uses SDPA. Reproduce the comparison with
-[`bench_gfx1201_prefill.py`](benchmarks/bench_gfx1201_prefill.py).
+### Native Wave32 assembly
+
+`generator.gfx12_gemm.Gfx12Gemm` emits BF16 and OCP E4M3 FP8 TN kernels for
+contiguous `A[M,K]` and `B[N,K]`, with FP32 output. The FP8 epilogue accepts
+scalar or per-row scales. `pytorch_ext.gfx12_asm.asm_gemm` compiles and runs the
+kernel. The current four-wave tile needs `K` divisible by 16, `M` divisible by 32,
+and `N` divisible by 64. The skinny `M=16` tile uses `N` divisible by 128.
+
+| RX 9070 XT GEMM | Native ASM | PyTorch | Cosine similarity |
+| :--- | ---: | ---: | ---: |
+| BF16 TN, `4096³` | 8.95 TFLOPS | 89.22 TFLOPS | >0.99999 |
+| OCP FP8 TN, `4096³` | 17.02 TFLOPS | 220.16 TFLOPS | >0.99999 |
+
+Native BF16 FA2 supports head dimensions 64 and 128, causal offsets, GQA, sliding
+windows, softcap, and a custom scale. `pytorch_ext.gfx12_fa2.asm_flash_attention`
+returns FP32 for reference comparisons. `pytorch_ext.flash_attention` returns
+BF16. In optimized models, batch-one square causal GQA prefill uses the native
+kernel from 2048 tokens for the measured 28/4 or 32/8 Q/KV head configurations
+with head dimension 128, and for 32/8 with head dimension 64. Other standard
+prefill shapes use PyTorch SDPA. The earlier HIP experiment remains available
+through `amdgpu_arch.wmma_flash_attention`.
+
+| RX 9070 XT BF16 causal FA2 | Tokens | Native ASM | PyTorch SDPA | Native TFLOPS |
+| :--- | ---: | ---: | ---: | ---: |
+| 28/4 heads, D=128 | 2048 | 0.94 ms | 1.52 ms | 31.86 |
+| 28/4 heads, D=128 | 4096 | 3.56 ms | 5.07 ms | 33.83 |
+| 32/8 heads, D=128 | 2048 | 1.08 ms | 1.73 ms | 31.90 |
+| 32/8 heads, D=128 | 4096 | 4.04 ms | 5.80 ms | 34.04 |
+| 32/8 heads, D=64 | 2048 | 0.91 ms | 1.02 ms | 18.95 |
+| 32/8 heads, D=64 | 4096 | 3.16 ms | 3.54 ms | 21.74 |
+
+The unscaled BF16 kernel benchmarks had maximum absolute error at most
+`7.4e-6` against PyTorch FP32. With 2048-token prompts and OCP FP8 weights and KV,
+the four-key-tile benchmark measured prefill TTFT of 212.5 ms versus 224.7 ms
+for Qwen2.5-7B-Instruct, and 255.8 ms versus 273.2 ms for Qwen3-8B.
+Reproduce with [the GEMM benchmark](benchmarks/bench_gfx1201_asm_gemm.py) and
+[the FA2 benchmark](benchmarks/bench_gfx1201_asm_fa2.py).
 
 ---
 
