@@ -267,15 +267,16 @@ def test_gfx12_gemm_vm(fmt, scale):
     np.testing.assert_array_equal(output, ref)
 
 
-@pytest.mark.parametrize("fmt,mode,m,n", (
-    ("bf16", "none", 64, 128), ("bf16", "none", 16, 256),
-    ("fp8", "tensor", 64, 128), ("fp8", "row", 64, 128),
+@pytest.mark.parametrize("fmt,mode,m,n,k", (
+    ("bf16", "none", 64, 128, 64), ("bf16", "none", 16, 256, 64),
+    ("bf16", "none", 256, 192, 96), ("bf16", "none", 1024, 256, 96),
+    ("bf16", "none", 1024, 192, 192),
+    ("fp8", "tensor", 64, 128, 64), ("fp8", "row", 64, 128, 64),
 ))
-def test_gfx12_gemm_hardware(gfx1201_device, fmt, mode, m, n):
+def test_gfx12_gemm_hardware(gfx1201_device, fmt, mode, m, n, k):
     from pytorch_ext.gfx12_asm import asm_gemm
 
     torch = gfx1201_device
-    k = 64
     dtype = torch.bfloat16 if fmt == "bf16" else torch.float8_e4m3fn
     a = (torch.randint(-8, 9, (m, k), device="cuda") / 4).to(dtype)
     b = (torch.randint(-8, 9, (n, k), device="cuda") / 4).to(dtype)

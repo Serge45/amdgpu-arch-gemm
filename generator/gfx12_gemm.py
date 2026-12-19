@@ -29,11 +29,27 @@ class Gfx12Gemm:
             raise ValueError("matrix exceeds 32-bit byte indexing")
 
     @property
+    def cooperative_tile(self) -> tuple[int, int, int] | None:
+        if (self.dtype != "bf16" or self.m < 64 or self.k < 64
+                or self.m % 64 or self.n % 64 or self.k % 32):
+            return None
+        if self.m >= 1024 and self.m % 128 == 0 and self.n % 128 == 0:
+            return 128, 128, 32
+        if self.m >= 256 and self.m % 128 == 0:
+            depth = 64 if self.m >= 1024 and self.k % 64 == 0 else 32
+            return 128, 64, depth
+        return 64, 64, 32
+
+    @property
     def block_m(self):
+        if (tile := self.cooperative_tile) is not None:
+            return tile[0]
         return 16 if self.m == 16 else 32
 
     @property
     def block_n(self):
+        if (tile := self.cooperative_tile) is not None:
+            return tile[1]
         return 128 if self.m == 16 else 64
 
     @property
@@ -51,6 +67,17 @@ class Gfx12Gemm:
         if target.isa_dialect != "gfx12":
             raise ValueError("gfx12 GEMM requires a gfx12 target")
         c = GpuContext(target)
+        pointers = ("a", "b", "d", "a_scale", "b_scale", "reserved")
+        args = [FunctionArgument("global_buffer", name, None, 8) for name in pointers]
+        meta = FunctionMeta(self.name, args, target)
+        meta.workgroup_size = self.block[0]
+        meta.workgroup_id_dims = 2
+        if (tile := self.cooperative_tile) is not None:
+            from generator.gfx12_gemm_bf16 import emit_cooperative_bf16
+
+            emit_cooperative_bf16(c, meta, self, tile)
+            return c, meta
+
         elt = 1 if self.dtype == "fp8" else 2
         words = 2 * elt
         read = c.ds_load_b64 if elt == 1 else c.ds_load_b128
@@ -58,11 +85,6 @@ class Gfx12Gemm:
         load_half = c.global_load_b32 if elt == 1 else c.global_load_b64
         mma = c.v_wmma_f32_16x16x16_fp8_fp8 if elt == 1 else c.v_wmma_f32_16x16x16_bf16
 
-        pointers = ("a", "b", "d", "a_scale", "b_scale", "reserved")
-        args = [FunctionArgument("global_buffer", name, None, 8) for name in pointers]
-        meta = FunctionMeta(self.name, args, target)
-        meta.workgroup_size = self.block[0]
-        meta.workgroup_id_dims = 2
         slot_bytes = 8192
         meta.group_segment_fixed_size = 2 * slot_bytes
 

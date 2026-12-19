@@ -17,13 +17,16 @@ def main():
     parser.add_argument("--rows", nargs="+", type=int, default=(16, 64, 512, 2048, 4096))
     parser.add_argument("--shapes", nargs="+", default=("3584x4608", "4096x6144", "4096x4096"),
                         help="KxN matrix shapes")
+    parser.add_argument("--dtype", choices=("bf16", "fp8", "both"), default="both")
     args = parser.parse_args()
     require_gfx1201()
     torch.manual_seed(204)
+    dtypes = {"bf16": (torch.bfloat16,), "fp8": (torch.float8_e4m3fn,),
+              "both": (torch.bfloat16, torch.float8_e4m3fn)}[args.dtype]
     for shape in args.shapes:
         k, n = map(int, shape.split("x"))
         for m in args.rows:
-            for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            for dtype in dtypes:
                 a = (torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / 4).to(dtype)
                 b = (torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / 4).to(dtype)
                 kwargs = {}

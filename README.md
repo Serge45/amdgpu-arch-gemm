@@ -89,12 +89,16 @@ through 128 generated tokens with both Qwen checkpoints.
 `generator.gfx12_gemm.Gfx12Gemm` emits BF16 and OCP E4M3 FP8 TN kernels for
 contiguous `A[M,K]` and `B[N,K]`, with FP32 output. The FP8 epilogue accepts
 scalar or per-row scales. `pytorch_ext.gfx12_asm.asm_gemm` compiles and runs the
-kernel. The current four-wave tile needs `K` divisible by 16, `M` divisible by 32,
+kernel. The shape constraints are `K` divisible by 16, `M` divisible by 32,
 and `N` divisible by 64. The skinny `M=16` tile uses `N` divisible by 128.
+For aligned BF16 shapes, four waves share padded, double-buffered LDS tiles.
+The `4096³` case uses a `128×128×32` tile.
 
 | RX 9070 XT GEMM | Native ASM | PyTorch | Cosine similarity |
 | :--- | ---: | ---: | ---: |
-| BF16 TN, `4096³` | 8.95 TFLOPS | 89.22 TFLOPS | >0.99999 |
+| BF16 TN, `4096³` | 107.07 TFLOPS | 89.23 TFLOPS | >0.99999 |
+| BF16 TN, `2048×4608×3584` | 121.55 TFLOPS | 124.25 TFLOPS | >0.99999 |
+| BF16 TN, `512×4608×3584` | 42.02 TFLOPS | 110.93 TFLOPS | >0.99999 |
 | OCP FP8 TN, `4096³` | 17.02 TFLOPS | 220.16 TFLOPS | >0.99999 |
 
 Native BF16 FA2 supports head dimensions 64 and 128, causal offsets, GQA, sliding
