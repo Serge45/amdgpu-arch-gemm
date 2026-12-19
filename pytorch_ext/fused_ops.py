@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from typing import Optional
 
 from pytorch_ext.ops import get_cache_dir
@@ -29,12 +30,15 @@ def _ensure_fused_loaded() -> None:
     arch = spec.name if spec is not None else "gfx942"
     fp8_fnuz_mode = 1 if (spec is None or spec.fp8_format == "fnuz") else 0
     fp8_mfma_mode = 1 if (spec is None or spec.has_skinny_fp8_mfma) else 0
+    fp8_wmma_mode = int(spec is not None and spec.has_skinny_fp8_wmma)
     wave_size_mode = spec.wavefront_size if spec is not None else 64
 
     csrc_dir = os.path.join(os.path.dirname(__file__), "csrc")
     sources = [os.path.join(csrc_dir, "fused_llama_kernels.hip")]
     if spec is not None and spec.has_hip_fd:
         sources.append(os.path.join(csrc_dir, "flash_decoding_hip.hip"))
+    if fp8_wmma_mode:
+        sources.append(os.path.join(csrc_dir, "skinny_wmma_hip.hip"))
     traits_hdr = os.path.join(csrc_dir, "arch_traits.cuh")
     out_dir = os.path.join(get_cache_dir(), "cpp_ext")
     os.makedirs(out_dir, exist_ok=True)
@@ -58,6 +62,7 @@ def _ensure_fused_loaded() -> None:
             f"--offload-arch={arch}",
             f"-DAMDGPU_ARCH_FP8_FNUZ_MODE={fp8_fnuz_mode}",
             f"-DAMDGPU_ARCH_HAS_FP8_MFMA_MODE={fp8_mfma_mode}",
+            f"-DAMDGPU_ARCH_HAS_FP8_WMMA_MODE={fp8_wmma_mode}",
             f"-DAMDGPU_ARCH_WAVE_SIZE_MODE={wave_size_mode}",
             "-DTORCH_API_INCLUDE_EXTENSION_H",
             "-I",
@@ -70,8 +75,6 @@ def _ensure_fused_loaded() -> None:
         cmd.extend(
             [
                 *sources,
-                "-o",
-                so_path,
                 f"-L{torch_lib_dir}",
                 "-lc10",
                 "-lc10_hip",
@@ -81,9 +84,12 @@ def _ensure_fused_loaded() -> None:
                 f"-Wl,-rpath,{torch_lib_dir}",
             ]
         )
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            raise RuntimeError(f"hipcc failed compiling fused HIP ops:\n{res.stderr}")
+        with tempfile.TemporaryDirectory(prefix="fused-", dir=out_dir) as build_dir:
+            artifact = os.path.join(build_dir, "ops.so")
+            res = subprocess.run(cmd + ["-o", artifact], capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                raise RuntimeError(f"hipcc failed compiling fused HIP ops:\n{res.stderr}")
+            os.replace(artifact, so_path)
 
     torch.ops.load_library(so_path)
     _FUSED_LOADED = True
@@ -134,6 +140,7 @@ def fused_rope_kv_write(
     k_norm_w: Optional["torch.Tensor"] = None,
     qk_norm_eps: float = 1e-6,
     qk_norm_weight_offset: float = 0.0,
+    decode_length: Optional["torch.Tensor"] = None,
 ) -> "torch.Tensor":
     _ensure_fused_loaded()
     return torch.ops.amdgpu_arch_fused.rope_kv_write(
@@ -153,6 +160,7 @@ def fused_rope_kv_write(
         k_norm_w,
         qk_norm_eps,
         qk_norm_weight_offset,
+        decode_length,
     )
 
 
@@ -258,6 +266,21 @@ def fused_bhsd_transpose_fp8_quant(x: "torch.Tensor") -> tuple["torch.Tensor", "
     return torch.ops.amdgpu_arch_fused.bhsd_transpose_fp8_quant(x)
 
 
+
+# (N, K) shapes measured on gfx1201 with OCP FP8 row scales.
+_WMMA_SPLITS = {
+    (3584, 3584): 4,
+    (4608, 3584): 2,
+    (6144, 4096): 1,
+    (4096, 12288): 2,
+    (3584, 18944): 4,
+}
+
+
+def skinny_wmma_splits(m: int, n: int, k: int) -> int:
+    return _WMMA_SPLITS.get((n, k), 0) if 1 <= m <= 8 else 0
+
+
 def fused_fp8_linear_prequant(
     x_fp8: "torch.Tensor",
     x_scale: "torch.Tensor",
@@ -272,6 +295,9 @@ def fused_fp8_linear_prequant(
     spec = detect_device_target(x_fp8.device)
     M, K = x_fp8.shape
     N = w_fp8.shape[0]
+    if spec is not None and spec.has_skinny_fp8_wmma and (splits := skinny_wmma_splits(M, N, K)):
+        out = fused_fp8_skinny_wmma(x_fp8, x_scale, w_fp8, w_scale_1d, splits)
+        return out.view(*out_prefix_shape, N)
     # On gfx1201 this QKV shape benefits from GEMV even after dequantizing
     # its already-quantized activation. Other prequantized shapes use scaled MM.
     if (M, N, K) == (1, 6144, 4096) and spec is not None and spec.name == "gfx1201":
@@ -339,3 +365,17 @@ def hip_flash_decode(
     return torch.ops.amdgpu_arch_fused.flash_decode(
         q, k, v, table, lengths, length, num_splits, window_size, k_scale, v_scale, scale, softcap
     )
+
+
+def fused_fp8_skinny_wmma(
+    x: "torch.Tensor",
+    x_scale: "torch.Tensor",
+    w: "torch.Tensor",
+    w_scale: "torch.Tensor",
+    split_k: int = 1,
+    *,
+    return_partials: bool = False,
+) -> "torch.Tensor":
+    """Multiply OCP FP8 matrices with row scales using RDNA 4 WMMA."""
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.fp8_skinny_wmma(x, x_scale, w, w_scale, split_k, return_partials)

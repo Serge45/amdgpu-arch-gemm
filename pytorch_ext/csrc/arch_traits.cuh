@@ -35,6 +35,14 @@ inline const at::ScalarType kTorchFp8ScalarType = at::kFloat8_e4m3fn;
 #define AMDGPU_ARCH_HAS_FP8_MFMA 0
 #endif
 
+#if defined(AMDGPU_ARCH_HAS_FP8_WMMA_MODE)
+#define AMDGPU_ARCH_HAS_FP8_WMMA AMDGPU_ARCH_HAS_FP8_WMMA_MODE
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+#define AMDGPU_ARCH_HAS_FP8_WMMA 1
+#else
+#define AMDGPU_ARCH_HAS_FP8_WMMA 0
+#endif
+
 #if defined(AMDGPU_ARCH_WAVE_SIZE_MODE)
 constexpr int kWaveSize = AMDGPU_ARCH_WAVE_SIZE_MODE;
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \

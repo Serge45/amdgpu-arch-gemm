@@ -140,7 +140,9 @@ __global__ void fused_rope_kv_write_kernel(
     const uint16_t* __restrict__ q_norm_w,
     const uint16_t* __restrict__ k_norm_w,
     float qk_norm_eps,
-    float qk_norm_weight_offset
+    float qk_norm_weight_offset,
+    const int32_t* decode_length,
+    int64_t rope_len
 ) {
     const int64_t bs = blockIdx.x;
     const int64_t b = bs / seq_q;
@@ -160,7 +162,8 @@ __global__ void fused_rope_kv_write_kernel(
     __shared__ float s_qn[256];
     __shared__ float s_kn[256];
     __shared__ float s_qk_sub[8];
-    const int64_t pos = pos_offset + s;
+    const int64_t pos = decode_length ? static_cast<int64_t>(*decode_length) - 1 : pos_offset + s;
+    if (pos < 0 || pos >= max_len || pos >= rope_len) return;
     if (tid < head_dim) {
         s_cos[tid] = cos_tab[pos * head_dim + tid];
         s_sin[tid] = sin_tab[pos * head_dim + tid];
@@ -379,7 +382,8 @@ at::Tensor fused_rope_kv_write_cuda(
     const c10::optional<at::Tensor>& q_norm_w,
     const c10::optional<at::Tensor>& k_norm_w,
     double qk_norm_eps,
-    double qk_norm_weight_offset
+    double qk_norm_weight_offset,
+    const std::optional<at::Tensor>& decode_length
 ) {
     TORCH_CHECK(qkv.dim() == 3 && qkv.scalar_type() == at::kBFloat16, "qkv must be [B, S, D_tot] BF16");
     TORCH_CHECK(cos_tab.scalar_type() == at::kFloat && sin_tab.scalar_type() == at::kFloat, "cos/sin must be FP32");
@@ -416,6 +420,17 @@ at::Tensor fused_rope_kv_write_cuda(
     const int64_t batch = qkv_c.size(0);
     const int64_t seq_q = qkv_c.size(1);
     const int64_t max_len = k_cache.size(2);
+    const int64_t rope_len = std::min(cos_tab.size(0), sin_tab.size(0));
+    const int32_t* length_ptr = nullptr;
+    if (decode_length) {
+        TORCH_CHECK(seq_q == 1 && decode_length->device() == qkv.device() &&
+                    decode_length->scalar_type() == at::kInt && decode_length->numel() == 1,
+                    "decode_length must be one GPU int32 for single-token decode");
+        length_ptr = decode_length->data_ptr<int32_t>();
+    } else {
+        TORCH_CHECK(pos_offset >= 0 && pos_offset <= std::min(max_len, rope_len) - seq_q,
+                    "RoPE position exceeds the cache or rotation table");
+    }
     at::Tensor q_out = at::empty({batch, num_heads_q, seq_q, head_dim}, qkv_c.options());
 
     hipStream_t stream = c10::hip::getCurrentHIPStream(qkv.get_device()).stream();
@@ -438,7 +453,7 @@ at::Tensor fused_rope_kv_write_cuda(
             v_cache.data_ptr(),
             seq_q, max_len, pos_offset, num_heads_q, num_heads_kv, head_dim,
             inv_k, inv_v,
-            bias_ptr, qn_ptr, kn_ptr, eps_f, off_f
+            bias_ptr, qn_ptr, kn_ptr, eps_f, off_f, length_ptr, rope_len
         );
     } else {
         TORCH_CHECK(k_cache.scalar_type() == at::kBFloat16 && v_cache.scalar_type() == at::kBFloat16,
@@ -454,7 +469,7 @@ at::Tensor fused_rope_kv_write_cuda(
             v_cache.data_ptr(),
             seq_q, max_len, pos_offset, num_heads_q, num_heads_kv, head_dim,
             inv_k, inv_v,
-            bias_ptr, qn_ptr, kn_ptr, eps_f, off_f
+            bias_ptr, qn_ptr, kn_ptr, eps_f, off_f, length_ptr, rope_len
         );
     }
     return q_out;
@@ -1564,7 +1579,7 @@ TORCH_LIBRARY(amdgpu_arch_fused, m) {
     m.def("add_rmsnorm(Tensor x, Tensor(a!) residual, Tensor weight, float eps=1e-5, float weight_offset=0.0) -> Tensor");
     m.def("swiglu(Tensor gate_up) -> Tensor");
     m.def("geglu(Tensor gate_up) -> Tensor");
-    m.def("rope_kv_write(Tensor qkv, Tensor cos, Tensor sin, Tensor(a!) k_cache, Tensor(b!) v_cache, int pos_offset, int num_heads_q, int num_heads_kv, int head_dim, float k_scale=1.0, float v_scale=1.0, Tensor? qkv_bias=None, Tensor? q_norm_w=None, Tensor? k_norm_w=None, float qk_norm_eps=1e-6, float qk_norm_weight_offset=0.0) -> Tensor");
+    m.def("rope_kv_write(Tensor qkv, Tensor cos, Tensor sin, Tensor(a!) k_cache, Tensor(b!) v_cache, int pos_offset, int num_heads_q, int num_heads_kv, int head_dim, float k_scale=1.0, float v_scale=1.0, Tensor? qkv_bias=None, Tensor? q_norm_w=None, Tensor? k_norm_w=None, float qk_norm_eps=1e-6, float qk_norm_weight_offset=0.0, Tensor? decode_length=None) -> Tensor");
     m.def("fp8_linear_gemv(Tensor x, Tensor w_fp8, Tensor w_scale) -> Tensor");
     m.def("dynamic_fp8_quant(Tensor x) -> (Tensor, Tensor)");
     m.def("rmsnorm_fp8_quant(Tensor x, Tensor weight, float eps=1e-5, float weight_offset=0.0) -> (Tensor, Tensor)");

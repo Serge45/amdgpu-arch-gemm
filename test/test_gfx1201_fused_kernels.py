@@ -173,7 +173,7 @@ def test_optimize_cpu_checkpoint(model_type):
     check(actual, expected, fp8=True)
 
 
-def test_gfx1201_qkv_gemv_dispatch():
+def test_gfx1201_qkv_fp8_dispatch():
     x = rand(1, 1, 4096) * 0.125
     w = rand(6144, 4096)
     scale = w.float().abs().amax(-1) / 448

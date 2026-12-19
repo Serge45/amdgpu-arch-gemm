@@ -18,6 +18,7 @@ from pytorch_ext.fused_ops import (
     fused_fp8_gemm_skinny_splitk,
     fused_fp8_linear,
     fused_fp8_linear_prequant,
+    fused_fp8_skinny_wmma,
     fused_geglu,
     fused_geglu_fp8_quant,
     fused_rmsnorm,
@@ -28,6 +29,7 @@ from pytorch_ext.fused_ops import (
     fused_swiglu,
     fused_swiglu_fp8_quant,
     hip_flash_decode,
+    skinny_wmma_splits,
 )
 
 
@@ -127,6 +129,7 @@ class FusedLlamaModel:
         self.has_asm_fa2 = spec.has_asm_fa2 if spec is not None else True
         self.has_hip_fd = spec is not None and spec.has_hip_fd
         self.has_asm_fd = spec.has_asm_fd if spec is not None else True
+        self.has_skinny_fp8_wmma = spec is not None and spec.has_skinny_fp8_wmma
         self.has_skinny_fp8_mfma = spec.has_skinny_fp8_mfma if spec is not None else True
 
         self.embed_tokens = embed_tokens
@@ -379,8 +382,11 @@ class FusedLlamaModel:
         v_scales: Optional[Sequence[float]] = None,
         last_token_only: bool = False,
         seq_lens: Optional[Sequence[int]] = None,
+        decode_length: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         batch, seq_q = input_ids.shape
+        if decode_length is not None and (not self.has_hip_fd or seq_q != 1 or seq_lens is not None):
+            raise ValueError("device decode length requires uniform single-token HIP FlashDecoding")
         residual = F.embedding(input_ids, self.embed_tokens)
         if self.embed_scale != 1.0:
             residual = (residual.float() * self.embed_scale).to(residual.dtype)
@@ -496,6 +502,7 @@ class FusedLlamaModel:
                     k_norm_w=lw.k_norm_w,
                     qk_norm_eps=self.rms_eps,
                     qk_norm_weight_offset=self.rms_weight_offset,
+                    decode_length=decode_length,
                 )
 
                 use_hip_decode = seq_q == 1 and self.has_hip_fd
@@ -517,7 +524,9 @@ class FusedLlamaModel:
                 if seq_q == 1:
                     if use_hip_decode:
                         attn_out = hip_flash_decode(
-                            q, k_in, v_in, length=seq_kv_len, window_size=lw.sliding_window,
+                            q, k_in, v_in,
+                            length=seq_kv_len, lengths=decode_length.expand(batch) if decode_length is not None else None,
+                            window_size=lw.sliding_window,
                             k_scale=k_sc, v_scale=v_sc, scale=self.attn_scale,
                             softcap=self.attn_logit_softcap,
                         )
@@ -637,16 +646,25 @@ class FusedLlamaModel:
                 act_fp8, act_scale = act_fp8_fn(gate_up)
                 M_cur, K_down = act_fp8.shape
                 N_down = lw.w_down.shape[0]
-                if (
-                    self.has_skinny_fp8_mfma
-                    and M_cur <= 16
-                    and K_down >= 8192
-                    and (K_down % 256 == 0)
-                    and (N_down % 16 == 0)
-                ):
-                    partials = fused_fp8_gemm_skinny_splitk(
-                        act_fp8, act_scale, lw.w_down, lw.s_down_1d, split_k=4
-                    )
+                use_mfma_splitk = (
+                    self.has_skinny_fp8_mfma and M_cur <= 16 and K_down >= 8192
+                    and K_down % 256 == 0 and N_down % 16 == 0
+                )
+                wmma_splits = (
+                    skinny_wmma_splits(M_cur, N_down, K_down)
+                    if self.has_skinny_fp8_wmma and K_down >= 8192 and self.rms_weight_offset == 0
+                    else 0
+                )
+                if use_mfma_splitk or wmma_splits:
+                    if wmma_splits:
+                        partials = fused_fp8_skinny_wmma(
+                            act_fp8, act_scale, lw.w_down, lw.s_down_1d, wmma_splits,
+                            return_partials=True,
+                        )
+                    else:
+                        partials = fused_fp8_gemm_skinny_splitk(
+                            act_fp8, act_scale, lw.w_down, lw.s_down_1d, split_k=4
+                        )
                     res_2d = residual.view(M_cur, N_down)
                     if idx + 1 < self.num_layers:
                         normed_fp8, normed_scale = fused_splitk_reduce_add_rmsnorm_fp8_quant(

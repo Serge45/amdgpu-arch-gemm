@@ -190,6 +190,47 @@ if torch is not None and nn is not None:
             except ImportError:
                 return logits, cache
 
+        def _capture_decode_step(self, token: torch.Tensor, cache: _FusedCache):
+            """Capture one HIP decode step with a mutable device-side cache length."""
+            if not self._fused.has_hip_fd or cache.seq_lens is not None:
+                raise ValueError("HIP graphs require uniform sequence lengths and HIP FlashDecoding")
+            if not 0 < cache.seq_len < cache.max_len:
+                raise ValueError("HIP graph capture requires a partially filled KV cache")
+
+            device = token.device
+            static_token = token.clone()
+            length = torch.full((1,), cache.seq_len + 1, dtype=torch.int32, device=device)
+            stream = torch.cuda.Stream(device=device)
+            current = torch.cuda.current_stream(device)
+            stream.wait_stream(current)
+
+            def step():
+                return self._fused.forward_step(
+                    static_token, cache.k_caches, cache.v_caches, pos_offset=0,
+                    seq_kv_len=cache.max_len, k_scales=cache.k_scales, v_scales=cache.v_scales,
+                    decode_length=length,
+                )
+
+            with torch.cuda.stream(stream):
+                # Warm up library dispatch and allocations at the first decode position.
+                for _ in range(2):
+                    step()
+            current.wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                logits = step()
+
+            def replay(next_token):
+                if cache.seq_len >= cache.max_len:
+                    raise ValueError("HIP graph KV cache capacity exceeded")
+                static_token.copy_(next_token)
+                length.fill_(cache.seq_len + 1)
+                graph.replay()
+                cache.seq_len += 1
+                return logits
+
+            return replay
+
         @torch.inference_mode()
         def generate(
             self,
@@ -199,11 +240,14 @@ if torch is not None and nn is not None:
             temperature: float = 1.0,
             top_p: float = 1.0,
             eos_token_id: Optional[int | List[int] | Tuple[int, ...]] = None,
+            use_decode_graph: bool = False,
             **kwargs: Any,
         ) -> torch.Tensor:
             if input_ids is None:
                 raise ValueError("input_ids is required for OptimizedLlamaForCausalLM.generate()")
             batch, prompt_len = input_ids.shape
+            if use_decode_graph and not self._fused.has_hip_fd:
+                raise ValueError("use_decode_graph requires HIP FlashDecoding")
             if eos_token_id is None and self.config is not None:
                 eos_token_id = getattr(self.config, "eos_token_id", None)
             eos_ids: set[int] = set()
@@ -243,6 +287,7 @@ if torch is not None and nn is not None:
             tokens.append(next_tok)
 
             if max_new_tokens > 1:
+                replay = None
                 finished = torch.zeros(batch, dtype=torch.bool, device=input_ids.device)
                 if eos_ids:
                     for eid in eos_ids:
@@ -250,12 +295,13 @@ if torch is not None and nn is not None:
                 for _ in range(max_new_tokens - 1):
                     if eos_ids and bool(finished.all().item()):
                         break
-                    out = self.forward(
-                        next_tok,
-                        past_key_values=cache,
-                        use_cache=True,
-                    )
-                    logits = out.logits if hasattr(out, "logits") else out[0]
+                    if use_decode_graph:
+                        if replay is None:
+                            replay = self._capture_decode_step(next_tok, cache)
+                        logits = replay(next_tok)
+                    else:
+                        out = self.forward(next_tok, past_key_values=cache, use_cache=True)
+                        logits = out.logits if hasattr(out, "logits") else out[0]
                     next_tok = _sample_next(logits)
                     tokens.append(next_tok)
                     if eos_ids:
