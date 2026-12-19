@@ -2,7 +2,7 @@
 
 ![Arch](https://img.shields.io/badge/AMD_GPU-CDNA_2_(gfx90a)_%7C_CDNA_3_(gfx942)_%7C_RDNA_4_(gfx1201)-ED1C24?style=flat-square)
 ![Precision](https://img.shields.io/badge/Precision-W4A16_%7C_INT8_%7C_FP8%2FBF8_%7C_BF16_%7C_FP16_%7C_TF32_%7C_FP32-0071C5?style=flat-square)
-![Tests](https://img.shields.io/badge/Unit_Tests-284_Passed-2EA44F?style=flat-square)
+![Tests](https://img.shields.io/badge/Unit_Tests-296_Passed-2EA44F?style=flat-square)
 ![Simulator](https://img.shields.io/badge/Verification-Zero--GPU_Python_VM-8A2BE2?style=flat-square)
 
 An AMD CDNA and RDNA 4 assembly generator, software virtual machine simulator, multi-kernel bundler, and PyTorch/HIP custom op suite for high-performance **GEMM** and **LLM Inference** on **AMD Instinct** (`gfx90a`, `gfx942`) and **AMD Radeon RDNA 4** (`gfx1201`) GPUs. Supports one-line HuggingFace drop-in acceleration (`amdgpu_arch.optimize(model)`) for **Llama 2/3**, **Qwen2/2.5**, **Qwen3 Dense**, **Mistral (SWA)**, and **Gemma-2/Gemma-3** (`head_dim=64/128/256`, `window_size`, `softcap`, `varlen`, and batched left-padded serving), alongside **W4A16 (AWQ)**, **INT8 / FP8 (FNUZ & OCP) / BF8 / BF16 / FP16 / TF32 / FP32** GEMM, **FlashAttention-2**, and **Split-KV / Paged FlashDecoding**.
@@ -108,17 +108,21 @@ through `amdgpu_arch.wmma_flash_attention`.
 
 | RX 9070 XT BF16 causal FA2 | Tokens | Native ASM | PyTorch SDPA | Native TFLOPS |
 | :--- | ---: | ---: | ---: | ---: |
-| 28/4 heads, D=128 | 2048 | 0.94 ms | 1.52 ms | 31.86 |
-| 28/4 heads, D=128 | 4096 | 3.56 ms | 5.07 ms | 33.83 |
-| 32/8 heads, D=128 | 2048 | 1.08 ms | 1.73 ms | 31.90 |
-| 32/8 heads, D=128 | 4096 | 4.04 ms | 5.80 ms | 34.04 |
-| 32/8 heads, D=64 | 2048 | 0.91 ms | 1.02 ms | 18.95 |
-| 32/8 heads, D=64 | 4096 | 3.16 ms | 3.54 ms | 21.74 |
+| 28/4 heads, D=128 | 2048 | 0.97 ms | 1.52 ms | 31.05 |
+| 28/4 heads, D=128 | 4096 | 3.65 ms | 5.04 ms | 32.92 |
+| 32/8 heads, D=128 | 2048 | 1.12 ms | 1.73 ms | 30.70 |
+| 32/8 heads, D=128 | 4096 | 4.15 ms | 5.79 ms | 33.09 |
+| 32/8 heads, D=64 | 2048 | 0.95 ms | 1.02 ms | 18.07 |
+| 32/8 heads, D=64 | 4096 | 3.28 ms | 3.53 ms | 20.93 |
 
-The unscaled BF16 kernel benchmarks had maximum absolute error at most
-`7.4e-6` against PyTorch FP32. With 2048-token prompts and OCP FP8 weights and KV,
-the four-key-tile benchmark measured prefill TTFT of 212.5 ms versus 224.7 ms
-for Qwen2.5-7B-Instruct, and 255.8 ms versus 273.2 ms for Qwen3-8B.
+The unscaled BF16 kernel benchmarks had maximum absolute error of `7.4e-6`
+against PyTorch FP32. An outlier sample from the final Qwen2.5 layer with FP8
+weights and KV reached `1.11e-2` against an explicit FP32 matmul/softmax
+reference.
+
+With 2048-token prompts and OCP FP8 weights and KV, warm prefill TTFT was
+211.7 ms versus 224.8 ms for Qwen2.5-7B-Instruct and 255.4 ms versus
+273.5 ms for Qwen3-8B.
 Reproduce with [the GEMM benchmark](benchmarks/bench_gfx1201_asm_gemm.py) and
 [the FA2 benchmark](benchmarks/bench_gfx1201_asm_fa2.py).
 

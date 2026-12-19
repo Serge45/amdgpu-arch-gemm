@@ -70,3 +70,21 @@ def test_gfx1201_public_flash_attention(gpu):
     assert output.dtype == q.dtype and output.is_contiguous()
     gpu.testing.assert_close(output, asm_flash_attention(q, k, v, causal=True).bfloat16(),
                              rtol=0, atol=0)
+
+
+def test_gfx1201_asm_fa2_large_common_logit(gpu):
+    from pytorch_ext.gfx12_fa2 import asm_flash_attention
+
+    q = gpu.zeros(1, 1, 32, 64, device="cuda", dtype=gpu.bfloat16)
+    k = gpu.zeros(1, 1, 128, 64, device="cuda", dtype=q.dtype)
+    rng = gpu.Generator(device="cuda").manual_seed(914)
+    v = gpu.randn(k.shape, device="cuda", dtype=q.dtype, generator=rng) * 16
+    keys = gpu.randint(-8, 9, (128,), device="cuda", generator=rng) / 8
+    q[..., 0] = k[..., 0] = 256
+    q[..., 1] = 1
+    k[..., 1] = keys
+
+    # QK has a large constant term of 65536. It cancels in softmax.
+    expected = keys.softmax(0) @ v[0, 0].float()
+    actual = asm_flash_attention(q, k, v, scale=1.0)
+    assert (actual - expected).abs().max().item() <= 3e-3

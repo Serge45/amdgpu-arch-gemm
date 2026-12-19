@@ -112,6 +112,7 @@ class Gfx12FlashAttention:
         q_first, q_head, kv_head, byte_q, byte_kv, byte_out = (Sgpr(i) for i in range(16, 22))
         key_first, key_limit, query_pos, scale_mul, cap_mul = (Sgpr(i) for i in range(22, 27))
         neg_inf, min_max, neg_two_log2e, tmp_s = (Sgpr(i) for i in range(27, 31))
+        exponent_scale = Sgpr(31)
         c.s_load_b128(SgprRange(8, 4), SgprRange(0, 2))
         c.s_load_b128(SgprRange(12, 4), SgprRange(0, 2), 16)
         c.s_mov_b32(q_first, WorkgroupId.X)
@@ -139,9 +140,12 @@ class Gfx12FlashAttention:
 
         log2e = math.log2(math.e)
         scale = self.scale or d**-0.5
-        c.s_mov_b32(scale_mul, _f32_bits(scale / self.softcap if self.softcap else scale * log2e))
+        # Center the scores before applying the scale. Rounding each large
+        # scaled logit first can erase the difference between near-tied keys.
+        c.s_mov_b32(exponent_scale, _f32_bits(log2e if self.softcap else scale * log2e))
         if self.softcap:
-            c.s_mov_b32(cap_mul, _f32_bits(self.softcap * log2e))
+            c.s_mov_b32(scale_mul, _f32_bits(scale / self.softcap))
+            c.s_mov_b32(cap_mul, _f32_bits(self.softcap))
             c.s_mov_b32(neg_two_log2e, _f32_bits(-2 * log2e))
         c.s_mov_b32(neg_inf, _f32_bits(float("-inf")))
         c.s_mov_b32(min_max, _f32_bits(-3e38))
@@ -220,8 +224,8 @@ class Gfx12FlashAttention:
             maximum, normalizer, prev, key_pos, limit, t0, t1, t2 = scratch
             c.v_mov_b32(maximum, min_max)
             for kt, score in enumerate(row):
-                c.v_mul_f32(score, scale_mul, score)
                 if self.softcap:
+                    c.v_mul_f32(score, scale_mul, score)
                     c.v_and_b32(t0, 0x7FFFFFFF, score)
                     c.v_mul_f32(t0, neg_two_log2e, t0)
                     c.v_exp_f32(t0, t0)
@@ -249,11 +253,13 @@ class Gfx12FlashAttention:
             reduce(maximum, "max")
             c.v_max_f32(maximum, maximum, maxima[i])
             c.v_sub_f32(prev, maxima[i], maximum)
+            c.v_mul_f32(prev, exponent_scale, prev)
             c.v_exp_f32(prev, prev)
             c.v_mov_b32(maxima[i], maximum)
             c.v_mov_b32(normalizer, 0)
             for kt, score in enumerate(row):
                 c.v_sub_f32(score, score, maximum)
+                c.v_mul_f32(score, exponent_scale, score)
                 c.v_exp_f32(score, score)
                 c.v_add_f32(normalizer, normalizer, score)
                 round_bf16(t1, score, t0)
