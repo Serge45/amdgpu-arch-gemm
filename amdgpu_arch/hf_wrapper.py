@@ -220,12 +220,20 @@ if torch is not None and nn is not None:
             with torch.cuda.graph(graph, stream=stream):
                 logits = step()
 
+            queued_replays = 0
+
             def replay(next_token):
+                nonlocal queued_replays
                 if cache.seq_len >= cache.max_len:
                     raise ValueError("HIP graph KV cache capacity exceeded")
+                if queued_replays == 8:
+                    # Bound the number of outstanding HIP graph submissions.
+                    torch.cuda.current_stream(device).synchronize()
+                    queued_replays = 0
                 static_token.copy_(next_token)
                 length.fill_(cache.seq_len + 1)
                 graph.replay()
+                queued_replays += 1
                 cache.seq_len += 1
                 return logits
 

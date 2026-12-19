@@ -93,8 +93,12 @@ def main():
     parser.add_argument("--lengths", nargs="+", type=int, default=(512, 2048))
     parser.add_argument("--gen-len", type=int, default=128)
     parser.add_argument("--fp8-kv", action="store_true")
+    parser.add_argument("--graph-mode", choices=("both", "eager", "graph"), default="both")
     args = parser.parse_args()
+    if args.gen_len < 2:
+        parser.error("gen-len must be at least 2")
     require_gfx1201()
+    graph_modes = {"both": (False, True), "eager": (False,), "graph": (True,)}
     torch.set_num_threads(min(torch.get_num_threads(), 16))
     for model_id in args.models:
         if args.mode == "profile":
@@ -108,7 +112,7 @@ def main():
             del hf
             for length in args.lengths:
                 ids = input_ids(model.config, length)
-                for graph in (False, True):
+                for graph in graph_modes[args.graph_mode]:
                     decode(model, ids, args.gen_len, graph)
                     torch.cuda.reset_peak_memory_stats()
                     runs = [decode(model, ids, args.gen_len, graph) for _ in range(3)]

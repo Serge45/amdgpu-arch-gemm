@@ -59,6 +59,6 @@ def test_graph_decode(fp8_kv):
     model = transformers.Qwen3ForCausalLM(cfg).to(torch.bfloat16).eval()
     fused = optimize(model, fp8=True, fp8_kv=fp8_kv, max_seq_len=256, device="cuda")
     ids = torch.tensor([[12, 34, 56, 78, 90], [30, 34, 68, 33, 71]], device="cuda")
-    ref = fused.generate(ids, max_new_tokens=8, do_sample=False, eos_token_id=[])
-    actual = fused.generate(ids, max_new_tokens=8, do_sample=False, eos_token_id=[], use_decode_graph=True)
+    ref = fused.generate(ids, max_new_tokens=20, do_sample=False, eos_token_id=[])
+    actual = fused.generate(ids, max_new_tokens=20, do_sample=False, eos_token_id=[], use_decode_graph=True)
     torch.testing.assert_close(actual, ref, atol=0, rtol=0)
