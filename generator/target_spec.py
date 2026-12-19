@@ -32,6 +32,7 @@ class TargetSpec:
     has_asm_fa2: bool = False
     has_asm_fd: bool = False
     has_skinny_fp8_mfma: bool = False
+    has_hip_fd: bool = False
 
     @property
     def fp8_max(self) -> float:
@@ -123,6 +124,7 @@ GFX1200 = TargetSpec(
     max_lds_bytes=65536,
     fp8_format="ocp",
     isa_dialect="gfx12",
+    has_hip_fd=True,
 )
 
 GFX1201 = TargetSpec(
@@ -138,6 +140,7 @@ GFX1201 = TargetSpec(
     max_lds_bytes=65536,
     fp8_format="ocp",
     isa_dialect="gfx12",
+    has_hip_fd=True,
 )
 
 TARGET_SPECS: Dict[str, TargetSpec] = {

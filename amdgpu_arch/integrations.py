@@ -72,7 +72,7 @@ def can_use_amdgpu_arch_sdpa(
     if spec is None:
         return False
     seq_q = query.shape[2]
-    if seq_q == 1 and not spec.has_asm_fd:
+    if seq_q == 1 and not (spec.has_asm_fd or spec.has_hip_fd):
         return False
     if seq_q != 1 and not spec.has_asm_fa2:
         return False
@@ -119,7 +119,9 @@ def _sdpa_dispatch(
     scale: Optional[float] = None,
     enable_gqa: bool = False,
 ) -> Any:
-    if can_use_amdgpu_arch_sdpa(
+    # PyTorch applies an upper-left causal mask to rectangular attention.
+    causal_decode = is_causal and query.ndim == 4 and query.size(2) == 1 and key.size(2) != 1
+    if not causal_decode and can_use_amdgpu_arch_sdpa(
         query,
         key,
         value,

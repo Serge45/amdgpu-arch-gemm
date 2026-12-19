@@ -27,6 +27,7 @@ from pytorch_ext.fused_ops import (
     fused_splitk_reduce_add_rmsnorm_fp8_quant,
     fused_swiglu,
     fused_swiglu_fp8_quant,
+    hip_flash_decode,
 )
 
 
@@ -124,6 +125,7 @@ class FusedLlamaModel:
         self.fp8_dtype_name = spec.torch_fp8_dtype_name if spec is not None else "float8_e4m3fnuz"
         self.fp8_dtype = getattr(torch, self.fp8_dtype_name, None)
         self.has_asm_fa2 = spec.has_asm_fa2 if spec is not None else True
+        self.has_hip_fd = spec is not None and spec.has_hip_fd
         self.has_asm_fd = spec.has_asm_fd if spec is not None else True
         self.has_skinny_fp8_mfma = spec.has_skinny_fp8_mfma if spec is not None else True
 
@@ -435,31 +437,39 @@ class FusedLlamaModel:
                         qk_norm_eps=self.rms_eps,
                         qk_norm_weight_offset=self.rms_weight_offset,
                     )
-                    b_kv_start = max(0, b_kv_len - lw.sliding_window) if lw.sliding_window > 0 else 0
-                    kb_in = k_caches[idx][b : b + 1, :, b_kv_start:b_kv_len, :].contiguous()
-                    vb_in = v_caches[idx][b : b + 1, :, b_kv_start:b_kv_len, :].contiguous()
-                    if self.has_asm_fd:
-                        if is_fp8_kv:
-                            ob = pytorch_ext.flash_decoding_fp8_kv(
-                                qb, kb_in, vb_in, k_scale=k_sc, v_scale=v_sc,
-                                softcap=self.attn_logit_softcap, scale=self.attn_scale,
-                            )
-                        else:
-                            ob = pytorch_ext.flash_decoding(
-                                qb, kb_in, vb_in,
-                                softcap=self.attn_logit_softcap, scale=self.attn_scale,
-                            )
-                    else:
-                        k_sdpa = (kb_in.float() * k_sc).bfloat16() if is_fp8_kv else kb_in
-                        v_sdpa = (vb_in.float() * v_sc).bfloat16() if is_fp8_kv else vb_in
-                        ob = F.scaled_dot_product_attention(
-                            qb,
-                            k_sdpa,
-                            v_sdpa,
-                            is_causal=False,
-                            enable_gqa=(self.num_heads_q != self.num_heads_kv),
-                            scale=self.attn_scale if self.attn_scale > 0 else None,
+                    if self.has_hip_fd:
+                        ob = hip_flash_decode(
+                            qb, k_caches[idx][b:b + 1], v_caches[idx][b:b + 1],
+                            length=b_kv_len, window_size=lw.sliding_window,
+                            k_scale=k_sc, v_scale=v_sc, scale=self.attn_scale,
+                            softcap=self.attn_logit_softcap,
                         )
+                    else:
+                        b_kv_start = max(0, b_kv_len - lw.sliding_window) if lw.sliding_window > 0 else 0
+                        kb_in = k_caches[idx][b : b + 1, :, b_kv_start:b_kv_len, :].contiguous()
+                        vb_in = v_caches[idx][b : b + 1, :, b_kv_start:b_kv_len, :].contiguous()
+                        if self.has_asm_fd:
+                            if is_fp8_kv:
+                                ob = pytorch_ext.flash_decoding_fp8_kv(
+                                    qb, kb_in, vb_in, k_scale=k_sc, v_scale=v_sc,
+                                    softcap=self.attn_logit_softcap, scale=self.attn_scale,
+                                )
+                            else:
+                                ob = pytorch_ext.flash_decoding(
+                                    qb, kb_in, vb_in,
+                                    softcap=self.attn_logit_softcap, scale=self.attn_scale,
+                                )
+                        else:
+                            k_sdpa = (kb_in.float() * k_sc).bfloat16() if is_fp8_kv else kb_in
+                            v_sdpa = (vb_in.float() * v_sc).bfloat16() if is_fp8_kv else vb_in
+                            ob = F.scaled_dot_product_attention(
+                                qb,
+                                k_sdpa,
+                                v_sdpa,
+                                is_causal=False,
+                                enable_gqa=(self.num_heads_q != self.num_heads_kv),
+                                scale=self.attn_scale if self.attn_scale > 0 else None,
+                            )
                     attn_parts.append(ob)
                 attn_out = torch.cat(attn_parts, dim=0)
                 attn_flat = attn_out.view(batch, 1, self.num_heads_q * self.head_dim)
@@ -488,23 +498,30 @@ class FusedLlamaModel:
                     qk_norm_weight_offset=self.rms_weight_offset,
                 )
 
+                use_hip_decode = seq_q == 1 and self.has_hip_fd
                 kv_start = 0
                 if seq_q == 1 and lw.sliding_window > 0 and seq_kv_len > lw.sliding_window:
                     kv_start = seq_kv_len - lw.sliding_window
 
                 k_in = (
                     k_caches[idx]
-                    if kv_start == 0 and seq_kv_len == max_cache_len
+                    if use_hip_decode or (kv_start == 0 and seq_kv_len == max_cache_len)
                     else k_caches[idx][:, :, kv_start:seq_kv_len, :].contiguous()
                 )
                 v_in = (
                     v_caches[idx]
-                    if kv_start == 0 and seq_kv_len == max_cache_len
+                    if use_hip_decode or (kv_start == 0 and seq_kv_len == max_cache_len)
                     else v_caches[idx][:, :, kv_start:seq_kv_len, :].contiguous()
                 )
 
                 if seq_q == 1:
-                    if self.has_asm_fd:
+                    if use_hip_decode:
+                        attn_out = hip_flash_decode(
+                            q, k_in, v_in, length=seq_kv_len, window_size=lw.sliding_window,
+                            k_scale=k_sc, v_scale=v_sc, scale=self.attn_scale,
+                            softcap=self.attn_logit_softcap,
+                        )
+                    elif self.has_asm_fd:
                         if is_fp8_kv:
                             attn_out = pytorch_ext.flash_decoding_fp8_kv(
                                 q, k_in, v_in, k_scale=k_sc, v_scale=v_sc,

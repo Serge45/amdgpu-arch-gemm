@@ -25,4 +25,4 @@ where = ["."]
 include = ["amdgpu_arch*", "pytorch_ext*", "generator*", "vm*"]
 
 [tool.setuptools.package-data]
-pytorch_ext = ["csrc/*.cpp", "csrc/*.hip"]
+pytorch_ext = ["csrc/*.cpp", "csrc/*.hip", "csrc/*.cuh"]

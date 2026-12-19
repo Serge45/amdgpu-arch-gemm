@@ -32,14 +32,16 @@ def _ensure_fused_loaded() -> None:
     wave_size_mode = spec.wavefront_size if spec is not None else 64
 
     csrc_dir = os.path.join(os.path.dirname(__file__), "csrc")
-    hip_src = os.path.join(csrc_dir, "fused_llama_kernels.hip")
+    sources = [os.path.join(csrc_dir, "fused_llama_kernels.hip")]
+    if spec is not None and spec.has_hip_fd:
+        sources.append(os.path.join(csrc_dir, "flash_decoding_hip.hip"))
     traits_hdr = os.path.join(csrc_dir, "arch_traits.cuh")
     out_dir = os.path.join(get_cache_dir(), "cpp_ext")
     os.makedirs(out_dir, exist_ok=True)
     so_path = os.path.join(out_dir, f"amdgpu_arch_fused_ops_{arch}.so")
 
     src_mtime = max(
-        os.path.getmtime(hip_src),
+        *(os.path.getmtime(path) for path in sources),
         os.path.getmtime(traits_hdr) if os.path.isfile(traits_hdr) else 0.0,
     )
     need_build = (not os.path.isfile(so_path)) or (src_mtime > os.path.getmtime(so_path))
@@ -67,7 +69,7 @@ def _ensure_fused_loaded() -> None:
             cmd.extend(["-I", inc])
         cmd.extend(
             [
-                hip_src,
+                *sources,
                 "-o",
                 so_path,
                 f"-L{torch_lib_dir}",
@@ -81,7 +83,7 @@ def _ensure_fused_loaded() -> None:
         )
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
-            raise RuntimeError(f"hipcc failed compiling fused_llama_kernels.hip:\n{res.stderr}")
+            raise RuntimeError(f"hipcc failed compiling fused HIP ops:\n{res.stderr}")
 
     torch.ops.load_library(so_path)
     _FUSED_LOADED = True
@@ -314,4 +316,26 @@ def fused_fp8_linear(
     x_fp8, x_scale = fused_dynamic_fp8_quant(x_2d)
     return fused_fp8_linear_prequant(
         x_fp8, x_scale, w_fp8, w_scale_1d, w_scale_1xN, tuple(x.shape[:-1])
+    )
+
+
+def hip_flash_decode(
+    q: "torch.Tensor",
+    k: "torch.Tensor",
+    v: "torch.Tensor",
+    *,
+    table: Optional["torch.Tensor"] = None,
+    lengths: Optional["torch.Tensor"] = None,
+    length: int = -1,
+    num_splits: int = 0,
+    window_size: int = 0,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    scale: float = 0.0,
+    softcap: float = 0.0,
+) -> "torch.Tensor":
+    """Split-KV decode using contiguous or paged caches on RDNA 4."""
+    _ensure_fused_loaded()
+    return torch.ops.amdgpu_arch_fused.flash_decode(
+        q, k, v, table, lengths, length, num_splits, window_size, k_scale, v_scale, scale, softcap
     )

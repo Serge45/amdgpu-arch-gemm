@@ -980,6 +980,11 @@ if torch is not None:
             out[qs:qe].copy_(oi.squeeze(0).transpose(0, 1))
         return out
 
+    def _has_hip_fd(q: torch.Tensor) -> bool:
+        from amdgpu_arch.integrations import detect_device_target
+
+        return q.is_cuda and (spec := detect_device_target(q.device)) is not None and spec.has_hip_fd
+
     def flash_decoding(
         q: torch.Tensor,
         k: torch.Tensor,
@@ -987,8 +992,19 @@ if torch is not None:
         num_splits: int = 0,
         softcap: float = 0.0,
         scale: float = 0.0,
+        window_size: int = 0,
     ) -> torch.Tensor:
         """Two-Pass Split-KV FlashDecoding custom op for [B, H, 1, D] queries."""
+        if not torch.compiler.is_compiling() and _has_hip_fd(q):
+            from pytorch_ext.fused_ops import hip_flash_decode
+
+            return hip_flash_decode(
+                q, k, v, num_splits=num_splits, softcap=softcap, scale=scale, window_size=window_size
+            )
+        if window_size < 0:
+            raise ValueError("window_size must be nonnegative")
+        if window_size > 0:
+            k, v = k[:, :, -window_size:], v[:, :, -window_size:]
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
             gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1], batch=q.shape[0])
             _ensure_cpp_fd_registered(q, q.dtype, _FD_DTYPE_MAP[q.dtype], gqa_g)
@@ -1005,8 +1021,20 @@ if torch is not None:
         num_splits: int = 0,
         softcap: float = 0.0,
         scale: float = 0.0,
+        window_size: int = 0,
     ) -> torch.Tensor:
         """Two-Pass Split-KV FlashDecoding with FP8 E4M3FNUZ KV-Cache."""
+        if not torch.compiler.is_compiling() and _has_hip_fd(q):
+            from pytorch_ext.fused_ops import hip_flash_decode
+
+            return hip_flash_decode(
+                q, k, v, k_scale=k_scale, v_scale=v_scale, num_splits=num_splits,
+                softcap=softcap, scale=scale, window_size=window_size
+            )
+        if window_size < 0:
+            raise ValueError("window_size must be nonnegative")
+        if window_size > 0:
+            k, v = k[:, :, -window_size:], v[:, :, -window_size:]
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
             gqa_g = choose_gqa_group_size(q.shape[1], k.shape[1], batch=q.shape[0])
             _ensure_cpp_fd_registered(q, k.dtype, DataType.FP8, gqa_g)
@@ -1025,8 +1053,18 @@ if torch is not None:
         num_splits: int = 0,
         softcap: float = 0.0,
         scale: float = 0.0,
+        window_size: int = 0,
     ) -> torch.Tensor:
         """PagedAttention Split-KV FlashDecoding (block_size=16, varlen seq_lens, BF16/FP16 or FP8 KV)."""
+        if not torch.compiler.is_compiling() and _has_hip_fd(q):
+            from pytorch_ext.fused_ops import hip_flash_decode
+
+            return hip_flash_decode(
+                q, k_cache, v_cache, table=block_table, lengths=seq_lens, k_scale=k_scale,
+                v_scale=v_scale, num_splits=num_splits, softcap=softcap, scale=scale, window_size=window_size
+            )
+        if window_size != 0:
+            raise ValueError("paged sliding windows require HIP FlashDecoding support")
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
             kv_dt = DataType.FP8 if _is_fp8_dtype(k_cache.dtype) else _FD_DTYPE_MAP[k_cache.dtype]
             gqa_g = choose_gqa_group_size(q.shape[1], k_cache.shape[1], batch=q.shape[0])
