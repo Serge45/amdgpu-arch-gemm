@@ -32,6 +32,51 @@ An AMD CDNA assembly generator, software virtual machine simulator, multi-kernel
 | **MI300X (`gfx942`) Fused Epilogue** (`ReLU` / `GELU` / `SiLU`) | **795.2 / 795.1 / 793.6 TFLOPS** | **+0.35% – +1.14%** fusion overhead | Exact (`0 / 67,108,864` mismatches) |
 | **MI210 (`gfx90a`) SGEMM** (`NN / NT / TN / TT`, 4K) | **34.74 TFLOPS** | **100.7% – 103.4%** vs. `rocBLAS` | Exact Match |
 
+
+## Radeon RX 9070 XT (`gfx1201`)
+
+The RDNA 4 inference path uses Wave32 HIP kernels, OCP E4M3 FP8, split-KV decoding,
+and shape-selected skinny WMMA. The MI300X measurements above use the CDNA assembly
+and FNUZ FP8 paths.
+
+| RX 9070 XT workload | Prompt | PyTorch BF16 Eager | Optimized OCP FP8 weights and KV | Peak allocated VRAM |
+| :--- | ---: | ---: | ---: | ---: |
+| Qwen2.5-7B-Instruct | 512 | 27.7 tok/s | 65.5 tok/s | 8.42 GB |
+| Qwen2.5-7B-Instruct | 2048 | 25.6 tok/s | 64.6 tok/s | 8.84 GB |
+| Qwen3-8B | 512 | 23.7 tok/s | 49.1 tok/s | 9.05 GB |
+| Qwen3-8B | 2048 | OOM | 48.2 tok/s | 9.45 GB |
+
+Measured with ROCm 7.2.4 and PyTorch 2.9.1, batch 1 and 128 generated tokens.
+These are steady-state decode rates with CPU-packed FP8 weights. Contexts and
+quantization settings differ from the MI300X figures.
+
+For the 16 GB Radeon card, `load_awq_model` loads asymmetric INT4 AWQ GEMM
+safetensors directly. Decode uses a fused W4A16 kernel. Prefill dequantizes one
+projection at a time and calls PyTorch linear. Qwen2.5-14B-Instruct-AWQ peaked at
+**10.35 GB** while loading and generating on the RX 9070 XT.
+
+```python
+import torch
+from transformers import AutoTokenizer
+from pytorch_ext.w4a16 import load_awq_model
+
+model_id = "Qwen/Qwen2.5-14B-Instruct-AWQ"
+model = load_awq_model(model_id, dtype=torch.bfloat16)
+tokenizer = AutoTokenizer.from_pretrained(model_id)
+text = tokenizer.apply_chat_template(
+    [{"role": "user", "content": "What is the capital of Taiwan?"}],
+    tokenize=False,
+    add_generation_prompt=True,
+)
+inputs = tokenizer(text, return_tensors="pt").to(model.device)
+output = model.generate(**inputs, max_new_tokens=64, do_sample=False)
+print(tokenizer.decode(output[0, inputs.input_ids.size(1):], skip_special_tokens=True))
+```
+
+Reproduce the Radeon measurements with
+[`bench_gfx1201_inference.py`](benchmarks/bench_gfx1201_inference.py) and
+[`check_gfx1201_awq.py`](benchmarks/check_gfx1201_awq.py).
+
 ---
 
 ## Quickstart: Drop-In LLM Acceleration (1 Line of Code)

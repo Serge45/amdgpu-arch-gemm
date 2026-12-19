@@ -39,6 +39,8 @@ def _ensure_fused_loaded() -> None:
         sources.append(os.path.join(csrc_dir, "flash_decoding_hip.hip"))
     if fp8_wmma_mode:
         sources.append(os.path.join(csrc_dir, "skinny_wmma_hip.hip"))
+    if arch in ("gfx1200", "gfx1201"):
+        sources.append(os.path.join(csrc_dir, "w4a16_hip.hip"))
     traits_hdr = os.path.join(csrc_dir, "arch_traits.cuh")
     out_dir = os.path.join(get_cache_dir(), "cpp_ext")
     os.makedirs(out_dir, exist_ok=True)
