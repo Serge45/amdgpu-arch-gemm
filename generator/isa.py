@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing import Optional, List, Tuple, Dict
 from io import StringIO
+from enum import Enum
 import math
 import yaml
 from generator.target_spec import TargetSpec
@@ -43,6 +44,16 @@ class Vgpr(Gpr):
 
 class Sgpr(Gpr):
     gpr_type: str = "s"
+
+
+class WorkgroupId(Enum):
+    """GFX12 workgroup IDs with only X and Y enabled in the descriptor."""
+
+    X = "ttmp9"
+    Y = "ttmp7"
+
+    def __str__(self):
+        return self.value
 
 
 class AccVgpr(Gpr):
@@ -106,6 +117,7 @@ class FunctionMeta:
         self.kernarg_segment_align = 8
         self.wavefront_size = target.wavefront_size if target is not None else 64
         self.workgroup_size = 256
+        self.workgroup_id_dims = 3
         self.sgpr_count = 0
         self.vgpr_count = 0
         self.agpr_count = 0
@@ -166,7 +178,7 @@ class FunctionMeta:
   .amdhsa_user_sgpr_kernarg_segment_ptr 1
   .amdhsa_system_sgpr_workgroup_id_x 1
   .amdhsa_system_sgpr_workgroup_id_y 1
-  .amdhsa_system_sgpr_workgroup_id_z 1
+  .amdhsa_system_sgpr_workgroup_id_z {int(self.workgroup_id_dims == 3)}
 {register_directives}
   .amdhsa_group_segment_fixed_size {self.group_segment_fixed_size}
   .amdhsa_next_free_vgpr {next_free_vgpr}
@@ -689,7 +701,7 @@ class GpuContext:
             return self.ds_read_b128
 
     @count_gprs
-    def s_mov_b32(self, dst: Sgpr, src: Sgpr | int | float):
+    def s_mov_b32(self, dst: Sgpr, src: Sgpr | WorkgroupId | int | float):
         self.instructions.append(
             [
                 lambda: f"s_mov_b32 {str(dst)}, {str(src)}",

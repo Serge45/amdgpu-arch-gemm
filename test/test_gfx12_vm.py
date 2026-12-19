@@ -230,3 +230,60 @@ def test_wave32_wmma_hardware(gfx1201_device, gfx12_code_object, fmt, case):
     np.testing.assert_array_equal(raw[1024:].view("<u4")[::8], np.arange(32))
     np.testing.assert_array_equal(result, run_vm(fmt, a, b, c))
     np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("fmt,scale", (("bf16", "none"), ("fp8", "tensor"), ("fp8", "row")))
+def test_gfx12_gemm_vm(fmt, scale):
+    from generator.gfx12_gemm import Gfx12Gemm
+
+    m, n, k = 64, 64, 32
+    kernel = Gfx12Gemm(m, n, k, fmt, scale)
+    context, _ = kernel.emit()
+    rng = np.random.default_rng(10)
+    indices_a = rng.integers(0, 5, size=(m, k))
+    indices_b = rng.integers(0, 5, size=(n, k))
+    domain = np.array([0, 1, -1, 0.5, -2], dtype=np.float32)
+    enc = np.array([0, 0x38, 0xB8, 0x30, 0xC0], dtype=np.uint8)
+    if fmt == "bf16":
+        enc = (domain.view(np.uint32) >> 16).astype("<u2")
+    a, b = enc[indices_a], enc[indices_b]
+    a_scale = np.arange(1, m + 1, dtype=np.float32) / m if scale == "row" else np.array([0.5], dtype="f")
+    b_scale = np.arange(1, n + 1, dtype=np.float32) / n if scale == "row" else np.array([0.25], dtype="f")
+    ref = domain[indices_a] @ domain[indices_b].T
+    if scale != "none":
+        ref = ref * a_scale[:, None] * b_scale[None, :]
+
+    vm = GcnVirtualMachine(32, 64, wavefront_size=32, target=GFX1201)
+    for addr, data in ((0, a), (4096, b), (24576, a_scale), (24832, b_scale)):
+        vm.vmem.mem[addr:addr + data.nbytes] = data.tobytes()
+    struct.pack_into("<6Q", vm.smem.mem, 0, 0, 4096, 8192, 24576, 24832, 0)
+    for x in range(kernel.grid[0]):
+        for y in range(kernel.grid[1]):
+            vm.workgroup_id = (x, y)
+            for wave in range(4):
+                vm.v[0] = list(range(wave * 32, (wave + 1) * 32))
+                vm.run(context)
+    output = np.frombuffer(vm.vmem.mem, dtype="<f4", count=m*n, offset=8192).reshape(m, n)
+    np.testing.assert_array_equal(output, ref)
+
+
+@pytest.mark.parametrize("fmt,mode,m,n", (
+    ("bf16", "none", 64, 128), ("bf16", "none", 16, 256),
+    ("fp8", "tensor", 64, 128), ("fp8", "row", 64, 128),
+))
+def test_gfx12_gemm_hardware(gfx1201_device, fmt, mode, m, n):
+    from pytorch_ext.gfx12_asm import asm_gemm
+
+    torch = gfx1201_device
+    k = 64
+    dtype = torch.bfloat16 if fmt == "bf16" else torch.float8_e4m3fn
+    a = (torch.randint(-8, 9, (m, k), device="cuda") / 4).to(dtype)
+    b = (torch.randint(-8, 9, (n, k), device="cuda") / 4).to(dtype)
+    expected = a.float() @ b.float().T
+    kwargs = {}
+    if mode != "none":
+        sa = torch.linspace(.25, 1, m if mode == "row" else 1, device="cuda")
+        sb = torch.linspace(.25, 1, n if mode == "row" else 1, device="cuda")
+        kwargs = dict(scale_a=sa, scale_b=sb)
+        expected = expected * sa[:, None] * sb
+    torch.testing.assert_close(asm_gemm(a, b, **kwargs), expected)

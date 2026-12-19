@@ -1,0 +1,193 @@
+"""Shape-specialized Wave32 GEMM for contiguous A[M,K] and B[N,K]."""
+
+from dataclasses import dataclass
+from functools import lru_cache
+from itertools import chain
+
+from generator.generator import generate_kernel_assembly
+from generator.isa import FunctionArgument, FunctionMeta, GpuContext, Sgpr, SgprRange, Vgpr, VgprRange, WorkgroupId
+from generator.target_spec import GFX1201, TargetSpec
+
+
+@dataclass(frozen=True)
+class Gfx12Gemm:
+    m: int
+    n: int
+    k: int
+    dtype: str = "bf16"
+    scale: str = "none"
+
+    def __post_init__(self):
+        if self.dtype not in ("bf16", "fp8"):
+            raise ValueError("expected bf16 or OCP fp8")
+        if self.scale not in ("none", "tensor", "row") or (self.dtype == "bf16" and self.scale != "none"):
+            raise ValueError("FP8 scale must be none, tensor, or row")
+        if (min(self.m, self.n, self.k) <= 0 or self.m % self.block_m or
+                self.n % self.block_n or self.k % 16):
+            raise ValueError(f"M, N and K must be multiples of {self.block_m}, {self.block_n} and 16")
+        if max(self.m * self.k * 2, self.n * self.k * 2, self.m * self.n * 4) >= 2**32:
+            raise ValueError("matrix exceeds 32-bit byte indexing")
+
+    @property
+    def block_m(self):
+        return 16 if self.m == 16 else 32
+
+    @property
+    def block_n(self):
+        return 128 if self.m == 16 else 64
+
+    @property
+    def name(self):
+        return f"gfx12_gemm_{self.dtype}_{self.m}x{self.n}x{self.k}_{self.scale}"
+
+    @property
+    def grid(self):
+        return self.n // self.block_n, self.m // self.block_m, 1
+
+    block = (128, 1, 1)
+
+    def emit(self, target: TargetSpec = GFX1201):
+        """Return the instructions and metadata for this GEMM."""
+        if target.isa_dialect != "gfx12":
+            raise ValueError("gfx12 GEMM requires a gfx12 target")
+        c = GpuContext(target)
+        elt = 1 if self.dtype == "fp8" else 2
+        words = 2 * elt
+        read = c.ds_load_b64 if elt == 1 else c.ds_load_b128
+        write = c.ds_store_b64 if elt == 1 else c.ds_store_b128
+        load_half = c.global_load_b32 if elt == 1 else c.global_load_b64
+        mma = c.v_wmma_f32_16x16x16_fp8_fp8 if elt == 1 else c.v_wmma_f32_16x16x16_bf16
+
+        pointers = ("a", "b", "d", "a_scale", "b_scale", "reserved")
+        args = [FunctionArgument("global_buffer", name, None, 8) for name in pointers]
+        meta = FunctionMeta(self.name, args, target)
+        meta.workgroup_size = self.block[0]
+        meta.workgroup_id_dims = 2
+        slot_bytes = 8192
+        meta.group_segment_fixed_size = 2 * slot_bytes
+
+        kernarg = SgprRange(0, 2)
+        a_ptr, b_ptr, d_ptr, as_ptr, bs_ptr = (SgprRange(i, 2) for i in (8, 10, 12, 14, 16))
+        c.s_load_b128(SgprRange(8, 4), kernarg)
+        c.s_load_b128(SgprRange(12, 4), kernarg, 16)
+        if self.scale != "none":
+            c.s_load_b128(SgprRange(16, 4), kernarg, 32)
+        bx, by, step = Sgpr(2), Sgpr(3), Sgpr(4)
+        c.s_mov_b32(bx, WorkgroupId.X)
+        c.s_mov_b32(by, WorkgroupId.Y)
+        c.s_mul_i32(bx, bx, self.block_n)
+        c.s_mul_i32(by, by, self.block_m)
+
+        tid, lane, group, row, col = (Vgpr(i) for i in range(5))
+        a_addr, b_addr, lds, out_row, tmp = (Vgpr(i) for i in range(5, 10))
+        c.v_and_b32(lane, 15, tid)
+        c.v_and_b32(group, 16, tid)
+        c.v_lshrrev_b32(group, 4, group)
+        if self.block_m == 32:
+            c.v_and_b32(row, 64, tid)
+            c.v_lshrrev_b32(row, 2, row)
+            c.v_and_b32(col, 32, tid)
+        else:
+            c.v_mov_b32(row, 0)
+            c.v_and_b32(col, 96, tid)
+        c.v_add_u32(row, by, row)
+        c.v_lshlrev_b32(tmp, 3, group)
+        c.v_add_u32(out_row, row, tmp)
+        c.v_add_u32(row, lane, row)
+        c.v_add_u32(col, bx, col)
+        c.v_add_u32(col, lane, col)
+
+        c.v_mul_lo_u32(a_addr, row, self.k * elt)
+        c.v_mul_lo_u32(b_addr, col, self.k * elt)
+        c.v_lshlrev_b32(tmp, 2 if elt == 1 else 3, group)
+        c.v_add_u32(a_addr, tmp, a_addr)
+        c.v_add_u32(b_addr, tmp, b_addr)
+        # One 16-byte padded slot per thread and operand. Each wave consumes
+        # its own fragment, so DScnt suffices without a workgroup barrier.
+        c.v_lshlrev_b32(lds, 4, tid)
+        lds_offsets = (0, 2048, 4096)
+        staging = [VgprRange(i, words) for i in (12, 16, 20)]
+        operands = [VgprRange(i, words) for i in (24, 28, 32)]
+        acc = [VgprRange(i, 8) for i in (36, 44)]
+        for reg in chain.from_iterable(fragment.split() for fragment in acc):
+            c.v_mov_b32(reg, 0)
+
+        def prefetch():
+            for dst, addr, ptr, offset in zip(
+                staging, (a_addr, b_addr, b_addr), (a_ptr, b_ptr, b_ptr), (0, 0, 16 * self.k * elt)
+            ):
+                low, high = dst.split(elt)
+                load_half(low, addr, offset, ptr)
+                load_half(high, addr, offset + 8 * elt, ptr)
+
+        def spill():
+            c.s_wait_loadcnt(0)
+            for buffer, offset in zip(staging, lds_offsets):
+                write(lds, buffer, offset)
+
+        def load_lds():
+            c.s_wait_dscnt(0)
+            for buffer, offset in zip(operands, lds_offsets):
+                read(buffer, lds, offset)
+
+        def compute():
+            c.s_wait_dscnt(0)
+            mma(acc[0], operands[0], operands[1], acc[0])
+            mma(acc[1], operands[0], operands[2], acc[1])
+
+        c.s_wait_kmcnt(0)
+        prefetch()
+        spill()
+        if self.k > 16:
+            c.s_mov_b32(step, 1)
+            c.label(f"{self.name}_prefetch")
+            c.v_add_u32(a_addr, 16 * elt, a_addr)
+            c.v_add_u32(b_addr, 16 * elt, b_addr)
+            prefetch()
+            load_lds()
+            c.v_xor_b32(lds, slot_bytes, lds)
+            # Commit the next global tile to the alternate LDS buffer after
+            # issuing the previous tile's matrix instructions.
+            compute()
+            spill()
+            c.s_add_i32(step, step, 1)
+            c.s_cmp_lt_u32(step, self.k // 16)
+            c.s_cbranch_scc1(f"{self.name}_prefetch")
+        load_lds()
+        compute()
+
+        out_addr, col_addr, scale_addr = (Vgpr(i) for i in range(52, 55))
+        scale_a, scale_b0, scale_b1 = (Vgpr(i) for i in range(55, 58))
+        c.v_lshlrev_b32(col_addr, 2, col)
+        c.v_mul_lo_u32(out_addr, out_row, self.n * 4)
+        c.v_add_u32(out_addr, col_addr, out_addr)
+        if self.scale != "none":
+            c.v_mov_b32(scale_addr, 0)
+            if self.scale == "row":
+                c.v_lshlrev_b32(scale_addr, 2, out_row)
+                c.global_load_b32(scale_b0, col_addr, sbase=bs_ptr)
+                c.global_load_b32(scale_b1, col_addr, 64, bs_ptr)
+            else:
+                c.global_load_b32(scale_a, scale_addr, sbase=as_ptr)
+                c.global_load_b32(scale_b0, scale_addr, sbase=bs_ptr)
+                c.s_wait_loadcnt(0)
+                c.v_mov_b32(scale_b1, scale_b0)
+
+        for i, (x, y) in enumerate(zip(acc[0].split(), acc[1].split())):
+            if self.scale == "row":
+                c.global_load_b32(scale_a, scale_addr, i * 4, as_ptr)
+                c.s_wait_loadcnt(0)
+            if self.scale != "none":
+                c.v_mul_f32(x, scale_a, x)
+                c.v_mul_f32(x, scale_b0, x)
+                c.v_mul_f32(y, scale_a, y)
+                c.v_mul_f32(y, scale_b1, y)
+            c.global_store_b32(out_addr, x, i * self.n * 4, d_ptr)
+            c.global_store_b32(out_addr, y, i * self.n * 4 + 64, d_ptr)
+        c.s_wait_storecnt(0)
+        c.s_endpgm()
+        return c, meta
+
+    @lru_cache(maxsize=128)
+    def assembly(self, target: TargetSpec = GFX1201):
+        return generate_kernel_assembly(*self.emit(target))

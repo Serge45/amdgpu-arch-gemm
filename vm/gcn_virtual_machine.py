@@ -12,6 +12,7 @@ from generator.generator import (
     GpuContext,
 )
 from generator.target_spec import TargetSpec
+from generator.isa import WorkgroupId
 
 
 class GeneralMemoryModel:
@@ -59,6 +60,7 @@ class GcnVirtualMachine:
     ):
         self.wavefront_size = wavefront_size
         self.target = target
+        self.workgroup_id = (0, 0)
         self.s = [0] * num_total_sgpr
         self.v = [[0] * wavefront_size for _ in range(num_total_vgpr)]
         self.a = [[0] * wavefront_size for _ in range(num_total_vgpr)]
@@ -104,7 +106,10 @@ class GcnVirtualMachine:
             self.pc += 1
 
     def s_mov_b32(self, dst: Sgpr, src: Sgpr | int | float):
-        val = src if isinstance(src, int) else self.s[src.index]
+        if isinstance(src, WorkgroupId):
+            val = self.workgroup_id[0 if src is WorkgroupId.X else 1]
+        else:
+            val = src if isinstance(src, int) else self.s[src.index]
         self.s[dst.index] = val
 
     def s_mov_b64(self, dst: SgprRange, src: SgprRange):
