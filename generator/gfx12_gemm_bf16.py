@@ -10,11 +10,17 @@ if TYPE_CHECKING:
 
 
 def emit_cooperative_bf16(
-    ctx: GpuContext, meta: FunctionMeta, kernel: Gfx12Gemm, tile: tuple[int, int, int]
+    ctx: GpuContext, meta: FunctionMeta, kernel: Gfx12Gemm, tile: tuple[int, int, int],
+    *, fp8: bool = False,
 ) -> None:
     bm, bn, depth = tile
-    wave_m, wave_n = bm // 32, bn // 32
-    lds_pitch = 2 * depth + 16
+    wave_rows = meta.workgroup_size // 64
+    wave_m, wave_n = bm // (16 * wave_rows), bn // 32
+    element_bytes = 1 if fp8 else 2
+    fragment_words = 2 * element_bytes
+    lds_pitch = depth * element_bytes + 16
+    read = ctx.ds_load_b64 if fp8 else ctx.ds_load_b128
+    mma = ctx.v_wmma_f32_16x16x16_fp8_fp8 if fp8 else ctx.v_wmma_f32_16x16x16_bf16
     slot_bytes = (bm + bn) * lds_pitch
     slots = (0,) if kernel.single_lds else (0, slot_bytes)
     meta.group_segment_fixed_size = len(slots) * slot_bytes
@@ -26,7 +32,7 @@ def emit_cooperative_bf16(
     ctx.s_load_b128(SgprRange(12, 4), kernarg, 16)
     ctx.s_mov_b32(base_m, WorkgroupId.Y)
     ctx.s_mov_b32(base_n, WorkgroupId.X)
-    if kernel.single_lds and kernel.m == 2048:
+    if (fp8 and kernel.fp8_group_m == 4) or (not fp8 and kernel.single_lds and kernel.m == 2048):
         # Visit four M tiles per N tile to reuse the corresponding B rows.
         group_m = 4
         low, linear = Sgpr(5), Sgpr(6)
@@ -54,12 +60,14 @@ def emit_cooperative_bf16(
     temp = reserve()
     col, group, a_row, b_row = (reserve() for _ in range(4))
     a_lds, b_lds, out = reserve(), reserve(), reserve()
-    chunks_per_row = depth // 8
+    chunks_per_row = depth * element_bytes // 16
     copy_rows = meta.workgroup_size // chunks_per_row
+    staging_start = next_vgpr
     prefetch_a = [reserve(4) for _ in range(bm // copy_rows)]
     prefetch_b = [reserve(4) for _ in range(bn // copy_rows)]
     operands = [
-        ([reserve(4) for _ in range(wave_m)], [reserve(4) for _ in range(wave_n)])
+        ([reserve(fragment_words) for _ in range(wave_m)],
+         [reserve(fragment_words) for _ in range(wave_n)])
         for _ in range(2)
     ]
     accumulator = [[reserve(8) for _ in range(wave_n)] for _ in range(wave_m)]
@@ -69,24 +77,27 @@ def emit_cooperative_bf16(
     ctx.v_lshlrev_b32(temp, 4, chunk)
     for addr, base in ((a_global, base_m), (b_global, base_n)):
         ctx.v_add_u32(addr, base, load_row)
-        ctx.v_mul_lo_u32(addr, addr, kernel.k * 2)
+        ctx.v_mul_lo_u32(addr, addr, kernel.k * element_bytes)
         ctx.v_add_u32(addr, temp, addr)
 
     # A global vector covers K = [0:8] or [8:16] within a WMMA slice.
     # Place its two halves in the groups for {0:4, 8:12} and {4:8, 12:16}
     # so a wave can fetch each complete fragment with one LDS b128 load.
-    ctx.v_and_b32(temp, 1, chunk)
-    ctx.v_lshlrev_b32(temp, 3, temp)
-    ctx.v_and_b32(chunk, chunks_per_row - 2, chunk)
-    ctx.v_lshlrev_b32(chunk, 4, chunk)
-    ctx.v_add_u32(chunk, temp, chunk)
+    if fp8:
+        ctx.v_lshlrev_b32(chunk, 4, chunk)
+    else:
+        ctx.v_and_b32(temp, 1, chunk)
+        ctx.v_lshlrev_b32(temp, 3, temp)
+        ctx.v_and_b32(chunk, chunks_per_row - 2, chunk)
+        ctx.v_lshlrev_b32(chunk, 4, chunk)
+        ctx.v_add_u32(chunk, temp, chunk)
     ctx.v_mul_lo_u32(lds_write, load_row, lds_pitch)
     ctx.v_add_u32(lds_write, chunk, lds_write)
 
     ctx.v_and_b32(col, 15, tid)
     ctx.v_and_b32(group, 16, tid)
     ctx.v_lshrrev_b32(group, 4, group)
-    ctx.v_and_b32(a_row, 64, tid)
+    ctx.v_and_b32(a_row, (wave_rows - 1) * 64, tid)
     ctx.v_mul_lo_u32(a_row, a_row, wave_m)
     ctx.v_lshrrev_b32(a_row, 2, a_row)
     ctx.v_and_b32(b_row, 32, tid)
@@ -94,7 +105,7 @@ def emit_cooperative_bf16(
     ctx.v_lshrrev_b32(b_row, 1, b_row)
     ctx.v_add_u32(a_lds, col, a_row)
     ctx.v_add_u32(b_lds, col, b_row)
-    ctx.v_lshlrev_b32(temp, 4, group)
+    ctx.v_lshlrev_b32(temp, 3 if fp8 else 4, group)
     for addr in (a_lds, b_lds):
         ctx.v_mul_lo_u32(addr, addr, lds_pitch)
         ctx.v_add_u32(addr, temp, addr)
@@ -107,16 +118,21 @@ def emit_cooperative_bf16(
     def prefetch():
         for addr, ptr, copies in ((a_global, a_ptr, prefetch_a), (b_global, b_ptr, prefetch_b)):
             for i, fragment in enumerate(copies):
-                ctx.global_load_b128(fragment, addr, i * copy_rows * kernel.k * 2, ptr)
+                ctx.global_load_b128(fragment, addr, i * copy_rows * kernel.k * element_bytes, ptr)
 
     def publish(slot):
         ctx.s_wait_loadcnt(0)
         for base, copies in ((slot, prefetch_a), (slot + bm * lds_pitch, prefetch_b)):
             for i, fragment in enumerate(copies):
-                lo, hi = fragment.split(2)
                 offset = base + i * copy_rows * lds_pitch
-                ctx.ds_store_b64(lds_write, lo, offset)
-                ctx.ds_store_b64(lds_write, hi, offset + 16)
+                if fp8:
+                    _, second, third, _ = fragment.split()
+                    ctx.v_swap_b32(second, third)
+                    ctx.ds_store_b128(lds_write, fragment, offset)
+                else:
+                    lo, hi = fragment.split(2)
+                    ctx.ds_store_b64(lds_write, lo, offset)
+                    ctx.ds_store_b64(lds_write, hi, offset + 16)
         ctx.s_wait_dscnt(0)
         ctx.s_barrier_signal()
         ctx.s_barrier_wait()
@@ -125,7 +141,7 @@ def emit_cooperative_bf16(
         a, b = operands[slice_index % 2]
         for addr, base, fragments in ((a_lds, slot, a), (b_lds, slot + bm * lds_pitch, b)):
             for i, fragment in enumerate(fragments):
-                ctx.ds_load_b128(fragment, addr, base + slice_index * 32 + i * 16 * lds_pitch)
+                read(fragment, addr, base + (slice_index * element_bytes + i * lds_pitch) * 16)
 
     def multiply(slot, reuse_slot=False):
         load_operands(0, slot)
@@ -143,7 +159,7 @@ def emit_cooperative_bf16(
             for i, a_frag in enumerate(a):
                 for j, b_frag in enumerate(b):
                     acc = accumulator[i][j]
-                    ctx.v_wmma_f32_16x16x16_bf16(acc, a_frag, b_frag, acc)
+                    mma(acc, a_frag, b_frag, acc)
         if reuse_slot:
             ctx.s_barrier_wait()
 
@@ -156,8 +172,8 @@ def emit_cooperative_bf16(
     for slot in slots:
         ctx.s_cmp_lt_u32(step, kernel.k // depth)
         ctx.s_cbranch_scc0(f"{prefix}_final_{slot}")
-        ctx.v_add_u32(a_global, depth * 2, a_global)
-        ctx.v_add_u32(b_global, depth * 2, b_global)
+        ctx.v_add_u32(a_global, depth * element_bytes, a_global)
+        ctx.v_add_u32(b_global, depth * element_bytes, b_global)
         prefetch()
         multiply(slot, reuse_slot=kernel.single_lds)
         publish(slot if kernel.single_lds else slot_bytes - slot)
@@ -175,6 +191,12 @@ def emit_cooperative_bf16(
     ctx.v_add_u32(a_row, base_m, a_row)
     ctx.v_add_u32(b_row, base_n, b_row)
     ctx.v_add_u32(b_row, col, b_row)
+    if fp8:
+        from generator.gfx12_gemm_fp8 import emit_fp8_epilogue
+
+        next_vgpr = staging_start
+        emit_fp8_epilogue(ctx, kernel, reserve, accumulator, a_row, b_row, out, d_ptr)
+        return
     ctx.v_lshlrev_b32(b_row, 2, b_row)
     ctx.v_mul_lo_u32(out, a_row, kernel.n * 4)
     ctx.v_add_u32(out, b_row, out)

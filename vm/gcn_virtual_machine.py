@@ -85,6 +85,24 @@ class GcnVirtualMachine:
                 self.labels[inst_str[:-1]] = line_no
 
     def run(self, context: GpuContext):
+        for _ in self._run_to_barriers(context):
+            pass
+
+    @staticmethod
+    def run_workgroup(context: GpuContext, waves: list["GcnVirtualMachine"]):
+        """Run waves with shared memory contents and per-wave wait queues."""
+        for wave in waves[1:]:
+            wave.lds.mem = waves[0].lds.mem
+            wave.vmem.mem = waves[0].vmem.mem
+        runners = [wave._run_to_barriers(context) for wave in waves]
+        while runners:
+            states = [next(runner, None) for runner in runners]
+            if all(state is None for state in states):
+                return
+            if any(state != states[0] for state in states):
+                raise RuntimeError("waves diverged at a workgroup barrier")
+
+    def _run_to_barriers(self, context: GpuContext):
         self._accumulate_labels(context)
         self.pc = 0
         self.pc_end = len(context.instructions)
@@ -104,6 +122,8 @@ class GcnVirtualMachine:
             else:
                 print(f"Unsupported instruction: {inst_str}")
             self.pc += 1
+            if inst_str == "s_barrier_wait":
+                yield self.pc
 
     def s_mov_b32(self, dst: Sgpr, src: Sgpr | int | float):
         if isinstance(src, WorkgroupId):
@@ -711,7 +731,7 @@ class GcnVirtualMachine:
         self.buffer_store_dwordx2(dst0, voffset, srd, soffset, const_offset)
         self.buffer_store_dwordx2(dst1, voffset, srd, soffset, const_offset + 8)
 
-    def _global_memory(self, addr, data, const_offset, sbase, *, store):
+    def _global_memory(self, addr, data, const_offset, sbase, *, store, word_bytes=4):
         regs = data.split() if isinstance(data, VgprRange) else [data]
         if sbase is None:
             lo, hi = addr.split()
@@ -724,10 +744,10 @@ class GcnVirtualMachine:
             base = (self.s[lo.index] & 0xFFFFFFFF) | ((self.s[hi.index] & 0xFFFFFFFF) << 32)
             addresses = [base + (index & 0xFFFFFFFF) + const_offset for index in self.v[addr.index]]
 
-        end = 4 * len(regs)
+        end = word_bytes * len(regs)
         if any(address < 0 or address + end > len(self.vmem) for address in addresses):
             raise IndexError("gfx12 global memory access out of bounds")
-        words = {address + offset for address in addresses for offset in range(0, end, 4)}
+        words = {address + offset for address in addresses for offset in range(0, end, 2)}
         previous = self._global_loads if store else self._global_stores
         # The two counters are independent, but accesses to the same address
         # from this wave are ordered. Complete older overlapping operations.
@@ -742,8 +762,9 @@ class GcnVirtualMachine:
             def complete():
                 for word, lanes in enumerate(values):
                     for address, value in zip(addresses, lanes):
-                        offset = address + 4 * word
-                        struct.pack_into("<I", self.vmem.mem, offset, value & 0xFFFFFFFF)
+                        offset = address + word_bytes * word
+                        width = "<I" if word_bytes == 4 else "<H"
+                        struct.pack_into(width, self.vmem.mem, offset, value & ((1 << (word_bytes * 8)) - 1))
 
             self._global_stores.append((words, complete))
         else:
@@ -764,6 +785,12 @@ class GcnVirtualMachine:
 
     def global_load_b128(self, dst, addr, const_offset=0, sbase=None):
         self._global_memory(addr, dst, const_offset, sbase, store=False)
+
+    def v_swap_b32(self, first, second):
+        self.v[first.index], self.v[second.index] = self.v[second.index], self.v[first.index]
+
+    def global_store_b16(self, addr, data, const_offset=0, sbase=None):
+        self._global_memory(addr, data, const_offset, sbase, store=True, word_bytes=2)
 
     def global_store_b32(self, addr, data, const_offset=0, sbase=None):
         self._global_memory(addr, data, const_offset, sbase, store=True)

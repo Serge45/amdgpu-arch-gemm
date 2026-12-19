@@ -5,6 +5,7 @@ import gc
 import json
 import statistics
 import time
+from unittest.mock import patch
 
 import torch
 from transformers import AutoModelForCausalLM
@@ -94,6 +95,8 @@ def main():
     parser.add_argument("--gen-len", type=int, default=128)
     parser.add_argument("--fp8-kv", action="store_true")
     parser.add_argument("--graph-mode", choices=("both", "eager", "graph"), default="both")
+    parser.add_argument("--compare-asm-fp8", action="store_true",
+                        help="alternate prefill with the FP8 ASM dispatch enabled and disabled")
     args = parser.parse_args()
     if args.gen_len < 2:
         parser.error("gen-len must be at least 2")
@@ -113,6 +116,24 @@ def main():
             for length in args.lengths:
                 ids = input_ids(model.config, length)
                 for graph in graph_modes[args.graph_mode]:
+                    if args.compare_asm_fp8:
+                        from pytorch_ext import fused_ops
+
+                        cases = (frozenset(), fused_ops._GFX1201_ASM_FP8_PREFILL)
+                        samples = [[], []]
+                        for trial in range(4):
+                            for enabled in ((0, 1) if trial % 2 == 0 else (1, 0)):
+                                with patch.object(fused_ops, "_GFX1201_ASM_FP8_PREFILL", cases[enabled]):
+                                    result = decode(model, ids, args.gen_len, graph)
+                                if trial:
+                                    samples[enabled].append(result)
+                        for enabled, runs in enumerate(samples):
+                            ttft, tok_s, capture_ms = map(statistics.median, zip(*runs))
+                            print(json.dumps(dict(model=model_id, prompt_len=length, graph=graph,
+                                                  asm_fp8_prefill=bool(enabled), fp8_kv=args.fp8_kv,
+                                                  ttft_ms=ttft, decode_tok_s=tok_s,
+                                                  graph_capture_ms=capture_ms)), flush=True)
+                        continue
                     decode(model, ids, args.gen_len, graph)
                     torch.cuda.reset_peak_memory_stats()
                     runs = [decode(model, ids, args.gen_len, graph) for _ in range(3)]

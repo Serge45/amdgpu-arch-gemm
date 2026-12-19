@@ -285,6 +285,17 @@ def skinny_wmma_splits(m: int, n: int, k: int) -> int:
     return _WMMA_SPLITS.get((n, k), 0) if 1 <= m <= 8 else 0
 
 
+_GFX1201_ASM_FP8_PREFILL = frozenset({
+    (2048, 4608, 3584),
+    (2048, 18944, 3584),
+    (2048, 3584, 18944),
+    (2048, 6144, 4096),
+    (2048, 24576, 4096),
+    (2048, 4096, 12288),
+    (2048, 4096, 4096),
+})
+
+
 def fused_fp8_linear_prequant(
     x_fp8: "torch.Tensor",
     x_scale: "torch.Tensor",
@@ -315,6 +326,16 @@ def fused_fp8_linear_prequant(
         if N <= 32768 and (N % 32 == 0):
             out = fused_fp8_gemm_skinny_2n(x_fp8, x_scale, w_fp8, w_scale_1d)
             return out.view(*out_prefix_shape, N)
+    if (spec is not None and spec.name == "gfx1201"
+            and (M, N, K) in _GFX1201_ASM_FP8_PREFILL
+            and x_fp8.dtype == w_fp8.dtype == torch.float8_e4m3fn
+            and x_scale.dtype == w_scale_1d.dtype == torch.float32
+            and x_scale.numel() == M and w_scale_1d.numel() == N
+            and all(t.is_contiguous() for t in (x_fp8, w_fp8, x_scale, w_scale_1d))):
+        from pytorch_ext.gfx12_asm import asm_gemm
+
+        out = asm_gemm(x_fp8, w_fp8, scale_a=x_scale, scale_b=w_scale_1d, out_dtype=torch.bfloat16)
+        return out.view(*out_prefix_shape, N)
     out = torch._scaled_mm(
         x_fp8,
         w_fp8.t(),

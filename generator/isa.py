@@ -315,6 +315,13 @@ class GpuContext:
     def global_load_b128(self, dst: VgprRange, addr: Vgpr | VgprRange, const_offset: int = 0, sbase: SgprRange | None = None):
         self._emit_global_memory("global_load_b128", dst, addr, const_offset, sbase)
 
+    def global_store_b16(self, addr, data, const_offset=0, sbase=None):
+        self._emit_global_memory("global_store_b16", addr, data, const_offset, sbase)
+
+    @count_gprs
+    def v_swap_b32(self, first: Vgpr, second: Vgpr):
+        self.instructions.append([lambda: f"v_swap_b32 {first}, {second}", first, second])
+
     def global_store_b32(self, addr: Vgpr | VgprRange, data: Vgpr, const_offset: int = 0, sbase: SgprRange | None = None):
         self._emit_global_memory("global_store_b32", addr, data, const_offset, sbase)
 

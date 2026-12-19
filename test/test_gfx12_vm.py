@@ -232,12 +232,16 @@ def test_wave32_wmma_hardware(gfx1201_device, gfx12_code_object, fmt, case):
     np.testing.assert_array_equal(result, expected)
 
 
-@pytest.mark.parametrize("fmt,scale", (("bf16", "none"), ("fp8", "tensor"), ("fp8", "row")))
-def test_gfx12_gemm_vm(fmt, scale):
+@pytest.mark.parametrize("fmt,scale,out_dtype", (
+    ("bf16", "none", "fp32"), ("fp8", "tensor", "fp32"), ("fp8", "row", "fp32"),
+    ("fp8", "tensor", "bf16"), ("fp8", "row", "bf16"),
+    ("fp8", "a_row", "bf16"), ("fp8", "b_channel", "bf16"),
+))
+def test_gfx12_gemm_vm(fmt, scale, out_dtype):
     from generator.gfx12_gemm import Gfx12Gemm
 
-    m, n, k = 64, 64, 32
-    kernel = Gfx12Gemm(m, n, k, fmt, scale)
+    m, n, k = 64, 64, 128 if fmt == "fp8" else 32
+    kernel = Gfx12Gemm(m, n, k, fmt, scale, out_dtype)
     context, _ = kernel.emit()
     rng = np.random.default_rng(10)
     indices_a = rng.integers(0, 5, size=(m, k))
@@ -247,23 +251,28 @@ def test_gfx12_gemm_vm(fmt, scale):
     if fmt == "bf16":
         enc = (domain.view(np.uint32) >> 16).astype("<u2")
     a, b = enc[indices_a], enc[indices_b]
-    a_scale = np.arange(1, m + 1, dtype=np.float32) / m if scale == "row" else np.array([0.5], dtype="f")
-    b_scale = np.arange(1, n + 1, dtype=np.float32) / n if scale == "row" else np.array([0.25], dtype="f")
+    a_scale = np.arange(1, m + 1, dtype=np.float32) / m if kernel.row_scale else np.array([0.5], dtype="f")
+    b_scale = np.arange(1, n + 1, dtype=np.float32) / n if kernel.channel_scale else np.array([0.25], dtype="f")
     ref = domain[indices_a] @ domain[indices_b].T
     if scale != "none":
         ref = ref * a_scale[:, None] * b_scale[None, :]
 
-    vm = GcnVirtualMachine(32, 64, wavefront_size=32, target=GFX1201)
-    for addr, data in ((0, a), (4096, b), (24576, a_scale), (24832, b_scale)):
+    waves = [GcnVirtualMachine(32, 256, wavefront_size=32, target=GFX1201) for _ in range(4)]
+    vm = waves[0]
+    for addr, data in ((0, a), (8192, b), (32768, a_scale), (33024, b_scale)):
         vm.vmem.mem[addr:addr + data.nbytes] = data.tobytes()
-    struct.pack_into("<6Q", vm.smem.mem, 0, 0, 4096, 8192, 24576, 24832, 0)
+    for wave_index, wave in enumerate(waves):
+        struct.pack_into("<6Q", wave.smem.mem, 0, 0, 8192, 16384, 32768, 33024, 0)
+        wave.v[0] = list(range(wave_index * 32, (wave_index + 1) * 32))
     for x in range(kernel.grid[0]):
         for y in range(kernel.grid[1]):
-            vm.workgroup_id = (x, y)
-            for wave in range(4):
-                vm.v[0] = list(range(wave * 32, (wave + 1) * 32))
-                vm.run(context)
-    output = np.frombuffer(vm.vmem.mem, dtype="<f4", count=m*n, offset=8192).reshape(m, n)
+            for wave in waves:
+                wave.workgroup_id = (x, y)
+            GcnVirtualMachine.run_workgroup(context, waves)
+    if out_dtype == "bf16":
+        bits = ref.view(np.uint32)
+        ref = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype("<u2")
+    output = np.frombuffer(vm.vmem.mem, dtype=ref.dtype, count=m*n, offset=16384).reshape(m, n)
     np.testing.assert_array_equal(output, ref)
 
 
