@@ -144,6 +144,7 @@ GFX1201 = TargetSpec(
     max_lds_bytes=65536,
     fp8_format="ocp",
     isa_dialect="gfx12",
+    has_asm_fa2=True,
     has_hip_fd=True,
     has_hip_fa2=True,
     has_skinny_fp8_wmma=True,

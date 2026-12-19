@@ -13,6 +13,7 @@ from generator.flash_decoding import (
     FlashDecodingConfig,
     compile_flash_decoding_bundle,
 )
+from generator.target_spec import get_target_spec
 from pytorch_ext.hip_driver import get_kernel_function, launch_kernel
 
 
@@ -916,6 +917,27 @@ if torch is not None:
             )
             _CPP_REGISTERED_FD_PAGED.add(key)
 
+    @torch.library.custom_op("amdgpu_arch::gfx12_flash_attention", mutates_args=())
+    def _gfx12_flash_attention(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        causal: bool,
+        window_size: int,
+        causal_offset: int,
+        softcap: float,
+        scale: float,
+    ) -> torch.Tensor:
+        from pytorch_ext.gfx12_fa2 import asm_flash_attention
+
+        result = asm_flash_attention(q, k, v, causal=causal, window_size=window_size,
+                                     causal_offset=causal_offset, softcap=softcap, scale=scale)
+        return result.to(q.dtype, memory_format=torch.contiguous_format)
+
+    @_gfx12_flash_attention.register_fake
+    def _fake_gfx12_flash_attention(q, k, v, causal, window_size, causal_offset, softcap, scale):
+        return torch.empty_like(q, memory_format=torch.contiguous_format)
+
     def flash_attention(
         q: torch.Tensor,
         k: torch.Tensor,
@@ -927,6 +949,9 @@ if torch is not None:
         scale: float = 0.0,
     ) -> torch.Tensor:
         """FlashAttention-2 Forward custom op for [B, H, S, D] tensors."""
+        target = get_target_spec(_detect_arch_for_tensor(q)) if q.is_cuda else None
+        if target is not None and target.isa_dialect == "gfx12" and target.has_asm_fa2:
+            return _gfx12_flash_attention(q, k, v, causal, window_size, causal_offset, softcap, scale)
         if _CPP_EXT is not None and q.is_cuda and not torch.compiler.is_compiling():
             _ensure_cpp_fa2_registered(q)
         return torch.ops.amdgpu_arch.flash_attention(

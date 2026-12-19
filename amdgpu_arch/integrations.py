@@ -91,6 +91,11 @@ def can_use_amdgpu_arch_sdpa(
         return False
     if key.shape[1] <= 0 or query.shape[1] % key.shape[1] != 0:
         return False
+    if seq_q != 1 and spec.isa_dialect == "gfx12":
+        from pytorch_ext.gfx12_fa2 import prefer_asm_prefill
+
+        if not is_causal or not prefer_asm_prefill(query, key):
+            return False
     if query.dtype not in (torch.float16, torch.bfloat16):
         return False
     fp8_dt = getattr(torch, spec.torch_fp8_dtype_name, None)

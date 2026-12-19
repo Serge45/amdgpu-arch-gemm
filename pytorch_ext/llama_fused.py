@@ -127,6 +127,7 @@ class FusedLlamaModel:
         self.fp8_dtype_name = spec.torch_fp8_dtype_name if spec is not None else "float8_e4m3fnuz"
         self.fp8_dtype = getattr(torch, self.fp8_dtype_name, None)
         self.has_asm_fa2 = spec.has_asm_fa2 if spec is not None else True
+        self.use_gfx12_asm = spec is not None and spec.isa_dialect == "gfx12"
         self.has_hip_fd = spec is not None and spec.has_hip_fd
         self.has_asm_fd = spec.has_asm_fd if spec is not None else True
         self.has_skinny_fp8_wmma = spec is not None and spec.has_skinny_fp8_wmma
@@ -561,7 +562,13 @@ class FusedLlamaModel:
                 else:
                     k_fa = (k_in.float() * k_sc).bfloat16() if is_fp8_kv else k_in
                     v_fa = (v_in.float() * v_sc).bfloat16() if is_fp8_kv else v_in
-                    if self.has_asm_fa2:
+                    use_asm = self.has_asm_fa2
+                    if use_asm and self.use_gfx12_asm:
+                        from pytorch_ext.gfx12_fa2 import prefer_asm_prefill
+
+                        use_asm = (pos_offset == 0 and not lw.sliding_window and
+                                   not self.attn_logit_softcap and prefer_asm_prefill(q, k_fa))
+                    if use_asm:
                         attn_out = pytorch_ext.flash_attention(
                             q,
                             k_fa,

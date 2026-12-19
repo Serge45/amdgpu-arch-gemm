@@ -233,7 +233,7 @@ def test_target_spec_and_device_detection() -> None:
     assert s1201.fp8_format == "ocp"
     assert s1201.fp8_max == 448.0
     assert s1201.torch_fp8_dtype_name == "float8_e4m3fn"
-    assert s1201.has_asm_fa2 is False
+    assert s1201.has_asm_fa2 is True
     assert s1201.has_asm_fd is False
     assert s1201.has_skinny_fp8_mfma is False
 
