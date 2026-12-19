@@ -456,6 +456,7 @@ class GemmKernel:
             num_total_sgpr=self.target.max_sgpr,
             num_total_vgpr=self.target.max_vgpr,
             wavefront_size=self.target.wavefront_size,
+            target=self.target,
         )
 
         # Setup thread IDs for wave 0

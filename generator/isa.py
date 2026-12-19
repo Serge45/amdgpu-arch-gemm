@@ -3,6 +3,7 @@ from typing import Optional, List, Tuple, Dict
 from io import StringIO
 import math
 import yaml
+from generator.target_spec import TargetSpec
 
 DEFAULT_CLANG_PATH = "/opt/rocm/llvm/bin/clang++"
 MAX_LDS_NUM_BYTES = 65536
@@ -96,13 +97,14 @@ def iter_kern_args(args: FunctionArgumentList):
 
 
 class FunctionMeta:
-    def __init__(self, name: str, args: FunctionArgumentList):
+    def __init__(self, name: str, args: FunctionArgumentList, target: TargetSpec | None = None):
         self.name = name
+        self.target = target
         self.kernarg_segment_size = 0
         self.group_segment_fixed_size = 0
         self.private_segment_fixed_size = 0
         self.kernarg_segment_align = 8
-        self.wavefront_size = 64
+        self.wavefront_size = target.wavefront_size if target is not None else 64
         self.workgroup_size = 256
         self.sgpr_count = 0
         self.vgpr_count = 0
@@ -144,10 +146,19 @@ class FunctionMeta:
         return self.argument_num_bytes // 4
 
     def ro_data(self):
-        accum_offset = max((self.vgpr_count + 3) // 4 * 4, 4)
-        next_free_vgpr = (
-            accum_offset + self.agpr_count if self.agpr_count > 0 else self.vgpr_count
-        )
+        next_free_vgpr = self.vgpr_count
+        if self.target is not None and self.target.isa_dialect == "gfx12":
+            if self.agpr_count:
+                raise ValueError("gfx12 kernels cannot use AGPRs")
+            register_directives = (
+                f"  .amdhsa_wavefront_size32 {int(self.wavefront_size == 32)}\n"
+                f"  .amdhsa_kernarg_size {self.argument_num_bytes}"
+            )
+        else:
+            accum_offset = max((self.vgpr_count + 3) // 4 * 4, 4)
+            if self.agpr_count:
+                next_free_vgpr = accum_offset + self.agpr_count
+            register_directives = f"  .amdhsa_accum_offset {accum_offset}"
         return f"""
 .rodata
 .p2align 6
@@ -156,7 +167,7 @@ class FunctionMeta:
   .amdhsa_system_sgpr_workgroup_id_x 1
   .amdhsa_system_sgpr_workgroup_id_y 1
   .amdhsa_system_sgpr_workgroup_id_z 1
-  .amdhsa_accum_offset {accum_offset}
+{register_directives}
   .amdhsa_group_segment_fixed_size {self.group_segment_fixed_size}
   .amdhsa_next_free_vgpr {next_free_vgpr}
   .amdhsa_next_free_sgpr {self.sgpr_count}
@@ -165,7 +176,7 @@ class FunctionMeta:
 
     def to_metadata_dict(self):
         args = self.normalized_args()
-        return {
+        metadata = {
             ".name": self.name,
             ".symbol": f"{self.name}.kd",
             ".kernarg_segment_size": self.kernarg_segment_size,
@@ -179,6 +190,9 @@ class FunctionMeta:
             ".agpr_count": self.agpr_count,
             ".args": args,
         }
+        if self.target is not None and self.target.isa_dialect == "gfx12":
+            del metadata[".agpr_count"]
+        return metadata
 
     def __str__(self):
         ret = {
@@ -241,7 +255,8 @@ def count_gprs(f):
 
 
 class GpuContext:
-    def __init__(self):
+    def __init__(self, target: TargetSpec | None = None):
+        self.target = target
         self.content = StringIO()
         self.instructions = []
         self.sgpr_counter = 0
@@ -263,6 +278,57 @@ class GpuContext:
 
     def comment(self, comment: str):
         self.instructions.append([lambda: f"//{comment}"])
+
+    @count_gprs
+    def _emit_global_memory(self, mnemonic, first, second, const_offset, sbase):
+        base = "off" if sbase is None else str(sbase)
+        self.instructions.append([
+            lambda: f"{mnemonic} {first}, {second}, {base} offset:{const_offset}",
+            first, second, const_offset, sbase,
+        ])
+
+    @count_gprs
+    def _emit_ds_memory(self, mnemonic, first, second, const_offset):
+        self.instructions.append([
+            lambda: f"{mnemonic} {first}, {second} offset:{const_offset}",
+            first, second, const_offset,
+        ])
+
+    def global_load_b32(self, dst: Vgpr, addr: Vgpr | VgprRange, const_offset: int = 0, sbase: SgprRange | None = None):
+        self._emit_global_memory("global_load_b32", dst, addr, const_offset, sbase)
+
+    def global_load_b64(self, dst: VgprRange, addr: Vgpr | VgprRange, const_offset: int = 0, sbase: SgprRange | None = None):
+        self._emit_global_memory("global_load_b64", dst, addr, const_offset, sbase)
+
+    def global_load_b128(self, dst: VgprRange, addr: Vgpr | VgprRange, const_offset: int = 0, sbase: SgprRange | None = None):
+        self._emit_global_memory("global_load_b128", dst, addr, const_offset, sbase)
+
+    def global_store_b32(self, addr: Vgpr | VgprRange, data: Vgpr, const_offset: int = 0, sbase: SgprRange | None = None):
+        self._emit_global_memory("global_store_b32", addr, data, const_offset, sbase)
+
+    def global_store_b64(self, addr: Vgpr | VgprRange, data: VgprRange, const_offset: int = 0, sbase: SgprRange | None = None):
+        self._emit_global_memory("global_store_b64", addr, data, const_offset, sbase)
+
+    def global_store_b128(self, addr: Vgpr | VgprRange, data: VgprRange, const_offset: int = 0, sbase: SgprRange | None = None):
+        self._emit_global_memory("global_store_b128", addr, data, const_offset, sbase)
+
+    def ds_load_b32(self, dst: Vgpr, voffset: Vgpr, const_offset: int = 0):
+        self._emit_ds_memory("ds_load_b32", dst, voffset, const_offset)
+
+    def ds_load_b64(self, dst: VgprRange, voffset: Vgpr, const_offset: int = 0):
+        self._emit_ds_memory("ds_load_b64", dst, voffset, const_offset)
+
+    def ds_load_b128(self, dst: VgprRange, voffset: Vgpr, const_offset: int = 0):
+        self._emit_ds_memory("ds_load_b128", dst, voffset, const_offset)
+
+    def ds_store_b32(self, voffset: Vgpr, data: Vgpr, const_offset: int = 0):
+        self._emit_ds_memory("ds_store_b32", voffset, data, const_offset)
+
+    def ds_store_b64(self, voffset: Vgpr, data: VgprRange, const_offset: int = 0):
+        self._emit_ds_memory("ds_store_b64", voffset, data, const_offset)
+
+    def ds_store_b128(self, voffset: Vgpr, data: VgprRange, const_offset: int = 0):
+        self._emit_ds_memory("ds_store_b128", voffset, data, const_offset)
 
     @count_gprs
     def buffer_load_dword(
@@ -809,6 +875,38 @@ class GpuContext:
         assert dst.size == 2
         self.instructions.append([lambda: f"s_memrealtime {str(dst)}", dst])
 
+    def _emit_wait_counter(self, mnemonic, count):
+        if not 0 <= count <= 0xFFFF:
+            raise ValueError("wait counter immediate must be an unsigned 16-bit integer")
+        self.instructions.append([lambda: f"{mnemonic} {count}", count])
+
+    def s_wait_loadcnt(self, count: int):
+        self._emit_wait_counter("s_wait_loadcnt", count)
+
+    def s_wait_dscnt(self, count: int):
+        self._emit_wait_counter("s_wait_dscnt", count)
+
+    def s_wait_storecnt(self, count: int):
+        self._emit_wait_counter("s_wait_storecnt", count)
+
+    def s_wait_samplecnt(self, count: int):
+        self._emit_wait_counter("s_wait_samplecnt", count)
+
+    def s_wait_kmcnt(self, count: int):
+        self._emit_wait_counter("s_wait_kmcnt", count)
+
+    def s_barrier_signal(self):
+        self.instructions.append([lambda: "s_barrier_signal -1"])
+
+    def s_barrier_wait(self):
+        self.instructions.append([lambda: "s_barrier_wait -1"])
+
+    @count_gprs
+    def s_load_b128(self, dst: SgprRange, base: SgprRange, const_offset: int = 0):
+        self.instructions.append([
+            lambda: f"s_load_b128 {dst}, {base}, {const_offset}", dst, base, const_offset,
+        ])
+
     def s_waitcnt(self, vmcnt: int = None, lgkmcnt: int = None):
         assert (vmcnt, lgkmcnt) != (None, None)
 
@@ -1142,6 +1240,22 @@ class GpuContext:
         )
 
     @count_gprs
+    def _emit_wmma(self, mnemonic, dst, a, b, c, input_vgprs):
+        operands = (dst, a, b, c)
+        if any(
+            not isinstance(reg, VgprRange) or reg.size != size
+            for reg, size in zip(operands, (8, input_vgprs, input_vgprs, 8))
+        ):
+            raise ValueError(f"{mnemonic} requires VGPR ranges of sizes 8, {input_vgprs}, {input_vgprs}, 8")
+        self.instructions.append([lambda: f"{mnemonic} {dst}, {a}, {b}, {c}", *operands])
+
+    def v_wmma_f32_16x16x16_bf16(self, dst: VgprRange, a: VgprRange, b: VgprRange, c: VgprRange):
+        self._emit_wmma("v_wmma_f32_16x16x16_bf16", dst, a, b, c, 4)
+
+    def v_wmma_f32_16x16x16_fp8_fp8(self, dst: VgprRange, a: VgprRange, b: VgprRange, c: VgprRange):
+        self._emit_wmma("v_wmma_f32_16x16x16_fp8_fp8", dst, a, b, c, 2)
+
+    @count_gprs
     def v_mfma_f32_16x16x4f32(
         self, acc: AccVgprRange, a: Vgpr, b: Vgpr, c: AccVgprRange
     ):
@@ -1393,10 +1507,16 @@ class GpuContext:
             ]
         )
 
-    @count_gprs
     def v_wmma_f32_16x16x16_f16(
         self, dst: VgprRange, src0: VgprRange, src1: VgprRange, src2: VgprRange
     ):
+        if self.target is not None and self.target.isa_dialect == "gfx12":
+            self._emit_wmma("v_wmma_f32_16x16x16_f16", dst, src0, src1, src2, 4)
+            return
+        self._emit_legacy_wmma_f16(dst, src0, src1, src2)
+
+    @count_gprs
+    def _emit_legacy_wmma_f16(self, dst, src0, src1, src2):
         self.instructions.append(
             [
                 lambda: f"v_wmma_f32_16x16x16_f16 {str(dst)}, {str(src0)}, {str(src1)}, {str(src2)}",

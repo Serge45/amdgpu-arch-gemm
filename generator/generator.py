@@ -54,6 +54,7 @@ from generator.prologue import (
 )
 from generator.memory_ops import MemoryOps
 from generator.mainloop import emit_mainloop, roundrobin
+from generator.target_spec import get_target_spec
 
 
 @gpu_function
@@ -158,6 +159,31 @@ def gemm(
     return context.content.getvalue()
 
 
+def generate_kernel_assembly(
+    context: GpuContext, meta: FunctionMeta, *, generate_parts: bool = False
+) -> str | Tuple[str, str, FunctionMeta]:
+    """Wrap an emitted kernel body with its target-specific HSA descriptor and metadata."""
+    if meta.target is None:
+        raise ValueError("Kernel assembly requires an explicit TargetSpec")
+
+    name = meta.name
+    body = f"""
+.globl {name}
+.p2align 8
+.type {name},@function
+{name}:
+{context.materialize()}
+.size {name}, . - {name}
+"""
+    meta.sgpr_count = context.max_sgpr
+    meta.vgpr_count = context.max_vgpr
+    meta.agpr_count = context.max_agpr
+    parts = (body, meta.ro_data(), meta)
+    if generate_parts:
+        return parts
+    return generate_bundle_assembly(meta.target.name, [parts])
+
+
 def generate_bundle_assembly(
     arch: str,
     kernel_parts: List[Tuple[str, str, FunctionMeta]],
@@ -172,6 +198,13 @@ def generate_bundle_assembly(
     multi_meta = MultiKernelMeta([meta for _, _, meta in kernel_parts])
     parts.append(str(multi_meta))
     return "\n".join(parts)
+
+
+def _assembler_wavefront_flag(arch: str) -> str:
+    target = get_target_spec(arch)
+    if target is not None and target.isa_dialect == "gfx12":
+        return "-mno-wavefrontsize64"
+    return "-mwavefrontsize64"
 
 
 def compile_bundle(
@@ -201,7 +234,7 @@ def compile_bundle(
                 "amdgcn-amd-amdhsa",
                 "-mcode-object-version=4",
                 f"-mcpu={arch}",
-                "-mwavefrontsize64",
+                _assembler_wavefront_flag(arch),
                 "-c",
                 "-g",
                 f.name,
@@ -251,7 +284,7 @@ def compile(kern_name: str, kern_str: str, arch: str, output_folder: str, gemm_c
                 "amdgcn-amd-amdhsa",
                 "-mcode-object-version=4",
                 f"-mcpu={arch}",
-                "-mwavefrontsize64",
+                _assembler_wavefront_flag(arch),
                 "-c",
                 "-g",
                 f.name,
@@ -259,6 +292,8 @@ def compile(kern_name: str, kern_str: str, arch: str, output_folder: str, gemm_c
                 f"{output_folder}/{kern_name}.o",
             ]
         )
+        if ret.returncode != 0:
+            return ret.returncode
         ret = subprocess.run(
             [
                 DEFAULT_CLANG_PATH,

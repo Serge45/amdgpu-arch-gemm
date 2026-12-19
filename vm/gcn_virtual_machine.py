@@ -11,6 +11,7 @@ from generator.generator import (
     AccVgprRange,
     GpuContext,
 )
+from generator.target_spec import TargetSpec
 
 
 class GeneralMemoryModel:
@@ -52,8 +53,12 @@ class VectorMemory(GeneralMemoryModel):
 
 
 class GcnVirtualMachine:
-    def __init__(self, num_total_sgpr: int, num_total_vgpr: int, wavefront_size: int):
+    def __init__(
+        self, num_total_sgpr: int, num_total_vgpr: int, wavefront_size: int,
+        *, target: TargetSpec | None = None,
+    ):
         self.wavefront_size = wavefront_size
+        self.target = target
         self.s = [0] * num_total_sgpr
         self.v = [[0] * wavefront_size for _ in range(num_total_vgpr)]
         self.a = [[0] * wavefront_size for _ in range(num_total_vgpr)]
@@ -65,6 +70,9 @@ class GcnVirtualMachine:
         self.smem = ScalarMemory(1024)
         self.vmem = VectorMemory(65536)
         self.lds = LocalDataShare(65536)
+        self._global_loads: list[tuple[set[int], Callable]] = []
+        self._global_stores: list[tuple[set[int], Callable]] = []
+        self._workgroup_barrier_signaled = False
 
     def _accumulate_labels(self, context: GpuContext):
         self.label = {}
@@ -225,6 +233,40 @@ class GcnVirtualMachine:
             else:
                 self.lds.waitcnt(0)
                 self.smem.waitcnt(0)
+
+    def s_wait_loadcnt(self, count: int):
+        self._wait_global(self._global_loads, count)
+
+    def s_wait_dscnt(self, count: int):
+        self.lds.waitcnt(min(count, len(self.lds.inst_fifo)))
+
+    def s_wait_storecnt(self, count: int):
+        self._wait_global(self._global_stores, count)
+
+    @staticmethod
+    def _wait_global(queue, count: int):
+        assert count >= 0
+        completed = max(0, len(queue) - count)
+        for _, operation in queue[:completed]:
+            operation()
+        del queue[:completed]
+
+    def s_wait_samplecnt(self, count: int):
+        # The VM does not issue image samples.
+        assert count >= 0
+
+    def s_wait_kmcnt(self, count: int):
+        self.smem.waitcnt(min(count, len(self.smem.inst_fifo)))
+
+    def s_barrier_signal(self):
+        # This VM executes one wave, which is the barrier's sole participant.
+        self._workgroup_barrier_signaled = True
+
+    def s_barrier_wait(self):
+        if not self._workgroup_barrier_signaled:
+            raise RuntimeError("Workgroup barrier wait requires a prior signal")
+        self._workgroup_barrier_signaled = False
+
     def s_memrealtime(self, dst: SgprRange):
         assert dst.size == 2
         s0, s1 = dst.split()
@@ -233,6 +275,8 @@ class GcnVirtualMachine:
 
     def s_endpgm(self):
         assert len(self.lds.inst_fifo) == 0
+        if self._global_stores:
+            self.s_wait_storecnt(0)
         self.pc = self.pc_end
 
     def v_mov_b32(self, dst: Vgpr, src: Sgpr | Vgpr | int | float):
@@ -662,6 +706,69 @@ class GcnVirtualMachine:
         self.buffer_store_dwordx2(dst0, voffset, srd, soffset, const_offset)
         self.buffer_store_dwordx2(dst1, voffset, srd, soffset, const_offset + 8)
 
+    def _global_memory(self, addr, data, const_offset, sbase, *, store):
+        regs = data.split() if isinstance(data, VgprRange) else [data]
+        if sbase is None:
+            lo, hi = addr.split()
+            addresses = [
+                ((low & 0xFFFFFFFF) | ((high & 0xFFFFFFFF) << 32)) + const_offset
+                for low, high in zip(self.v[lo.index], self.v[hi.index])
+            ]
+        else:
+            lo, hi = sbase.split()
+            base = (self.s[lo.index] & 0xFFFFFFFF) | ((self.s[hi.index] & 0xFFFFFFFF) << 32)
+            addresses = [base + (index & 0xFFFFFFFF) + const_offset for index in self.v[addr.index]]
+
+        end = 4 * len(regs)
+        if any(address < 0 or address + end > len(self.vmem) for address in addresses):
+            raise IndexError("gfx12 global memory access out of bounds")
+        words = {address + offset for address in addresses for offset in range(0, end, 4)}
+        previous = self._global_loads if store else self._global_stores
+        # The two counters are independent, but accesses to the same address
+        # from this wave are ordered. Complete older overlapping operations.
+        for index in range(len(previous) - 1, -1, -1):
+            if words & previous[index][0]:
+                self._wait_global(previous, len(previous) - index - 1)
+                break
+
+        if store:
+            values = [self.v[reg.index][:] for reg in regs]
+
+            def complete():
+                for word, lanes in enumerate(values):
+                    for address, value in zip(addresses, lanes):
+                        offset = address + 4 * word
+                        struct.pack_into("<I", self.vmem.mem, offset, value & 0xFFFFFFFF)
+
+            self._global_stores.append((words, complete))
+        else:
+            def complete():
+                for word, reg in enumerate(regs):
+                    self.v[reg.index] = [
+                        struct.unpack_from("<I", self.vmem.mem, address + 4 * word)[0]
+                        for address in addresses
+                    ]
+
+            self._global_loads.append((words, complete))
+
+    def global_load_b32(self, dst, addr, const_offset=0, sbase=None):
+        self._global_memory(addr, dst, const_offset, sbase, store=False)
+
+    def global_load_b64(self, dst, addr, const_offset=0, sbase=None):
+        self._global_memory(addr, dst, const_offset, sbase, store=False)
+
+    def global_load_b128(self, dst, addr, const_offset=0, sbase=None):
+        self._global_memory(addr, dst, const_offset, sbase, store=False)
+
+    def global_store_b32(self, addr, data, const_offset=0, sbase=None):
+        self._global_memory(addr, data, const_offset, sbase, store=True)
+
+    def global_store_b64(self, addr, data, const_offset=0, sbase=None):
+        self._global_memory(addr, data, const_offset, sbase, store=True)
+
+    def global_store_b128(self, addr, data, const_offset=0, sbase=None):
+        self._global_memory(addr, data, const_offset, sbase, store=True)
+
     def ds_write_b32(
         self, dst: Vgpr, vdata: Vgpr | List[int], const_offset: int, push_fifo=True
     ):
@@ -800,6 +907,16 @@ class GcnVirtualMachine:
             self.ds_read_b32(d3, voffset_val, offset1 * 8 + 4, False)
 
         self.lds.inst_fifo.append(impl)
+
+    ds_load_b32 = ds_read_b32
+    ds_load_b64 = ds_read_b64
+    ds_load_b128 = ds_read_b128
+    ds_store_b32 = ds_write_b32
+    ds_store_b64 = ds_write_b64
+    ds_store_b128 = ds_write_b128
+
+    def s_load_b128(self, dst: SgprRange, base: SgprRange, const_offset: int = 0):
+        self.s_load_dwordx4(dst, base, const_offset)
 
     def s_load_dword(self, dst: Sgpr, src: SgprRange, offset: int, push_fifo=False):
         assert src.size == 2
@@ -1039,6 +1156,52 @@ class GcnVirtualMachine:
         if (u & 0x7F800000) == 0x7F800000:
             return GcnVirtualMachine.gpr_val_to_float(u)
         return GcnVirtualMachine.gpr_val_to_float(u & 0xFFFFE000)
+
+    @staticmethod
+    def _unpack_fp8_e4m3fn(value: int) -> float:
+        sign = -1.0 if value & 0x80 else 1.0
+        exponent, fraction = (value >> 3) & 15, value & 7
+        if exponent == 15 and fraction == 7:
+            return float("nan")
+        if exponent == 0:
+            return sign * math.ldexp(fraction, -9)
+        return sign * math.ldexp(1.0 + fraction / 8.0, exponent - 7)
+
+    def _emulate_gfx12_wmma(self, dst, a, b, c, element_bits, decode):
+        if self.wavefront_size != 32:
+            raise ValueError("gfx12 WMMA simulation requires Wave32")
+        per_word = 32 // element_bits
+        mask = (1 << element_bits) - 1
+        a_matrix = np.empty((16, 16), dtype=np.float32)
+        b_matrix = np.empty((16, 16), dtype=np.float32)
+        c_matrix = np.empty((16, 16), dtype=np.float32)
+        for lane in range(32):
+            group, index = divmod(lane, 16)
+            # Groups alternate runs of four K elements. A uses the lane for
+            # its row, while B uses it for its column.
+            for element in range(8):
+                word, slot = divmod(element, per_word)
+                k = (element // 4) * 8 + group * 4 + element % 4
+                shift = slot * element_bits
+                a_matrix[index, k] = decode((self.v[a.index + word][lane] >> shift) & mask)
+                b_matrix[k, index] = decode((self.v[b.index + word][lane] >> shift) & mask)
+                c_matrix[group * 8 + element, index] = self.gpr_val_to_float(
+                    self.v[c.index + element][lane]
+                )
+
+        result = a_matrix @ b_matrix + c_matrix
+        for lane in range(32):
+            group, column = divmod(lane, 16)
+            for register in range(8):
+                self.v[dst.index + register][lane] = self.float_to_gpr_val(
+                    result[group * 8 + register, column]
+                )
+
+    def v_wmma_f32_16x16x16_bf16(self, dst: VgprRange, a: VgprRange, b: VgprRange, c: VgprRange):
+        self._emulate_gfx12_wmma(dst, a, b, c, 16, self._unpack_bf16)
+
+    def v_wmma_f32_16x16x16_fp8_fp8(self, dst: VgprRange, a: VgprRange, b: VgprRange, c: VgprRange):
+        self._emulate_gfx12_wmma(dst, a, b, c, 8, self._unpack_fp8_e4m3fn)
 
     def _emulate_mfma_32x32x8_16bit(
         self, acc: AccVgprRange, a: VgprRange, b: VgprRange, c: AccVgprRange, unpack_fn
@@ -1375,8 +1538,16 @@ class GcnVirtualMachine:
     def v_wmma_f32_16x16x16_f16(
         self, dst: VgprRange, a: VgprRange, b: VgprRange, c: VgprRange
     ):
+        if self.target is not None and self.target.isa_dialect == "gfx12":
+            self._emulate_gfx12_wmma(dst, a, b, c, 16, self._unpack_fp16)
+        else:
+            self._emulate_legacy_wmma_f16(dst, a, b, c)
+
+    def _emulate_legacy_wmma_f16(
+        self, dst: VgprRange, a: VgprRange, b: VgprRange, c: VgprRange
+    ):
         """
-        Emulates RDNA 3/4 v_wmma_f32_16x16x16_f16 across 32 threads in Wave32.
+        Preserve the original VM fragment layout for existing callers targeting gfx11.
         Input matrices A and B are 16x16 FP16.
         Accumulator C and output D are 16x16 FP32 stored in ordinary VGPRs.
         """
