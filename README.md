@@ -92,14 +92,21 @@ scalar or per-row scales. `pytorch_ext.gfx12_asm.asm_gemm` compiles and runs the
 kernel. The shape constraints are `K` divisible by 16, `M` divisible by 32,
 and `N` divisible by 64. The skinny `M=16` tile uses `N` divisible by 128.
 For aligned BF16 shapes, four waves share padded, double-buffered LDS tiles.
-The `4096³` case uses a `128×128×32` tile.
+The `4096³` case uses a `128×128×32` tile. The two `N=4608, K=3584`
+shapes below use a `128×96×64` tile with one LDS buffer. At `M=2048`, each
+group of four M tiles reuses the same B rows before advancing to the next N tile.
 
 | RX 9070 XT GEMM | Native ASM | PyTorch | Cosine similarity |
 | :--- | ---: | ---: | ---: |
 | BF16 TN, `4096³` | 107.07 TFLOPS | 89.23 TFLOPS | >0.99999 |
-| BF16 TN, `2048×4608×3584` | 121.55 TFLOPS | 124.25 TFLOPS | >0.99999 |
-| BF16 TN, `512×4608×3584` | 42.02 TFLOPS | 110.93 TFLOPS | >0.99999 |
+| BF16 TN, `2048×4608×3584` | 126.51 TFLOPS | 124.36 TFLOPS | >0.99999 |
+| BF16 TN, `512×4608×3584` | 121.49 TFLOPS | 105.63 TFLOPS | >0.99999 |
 | OCP FP8 TN, `4096³` | 17.02 TFLOPS | 220.16 TFLOPS | >0.99999 |
+
+For the two `N=4608, K=3584` rows, timings are medians of seven trials with
+alternating measurement order. Native GEMM returns FP32 and PyTorch matmul
+returns BF16. The native maximum absolute error against FP32 matmul was
+`5.15e-5` across these two shapes.
 
 Native BF16 FA2 supports head dimensions 64 and 128, causal offsets, GQA, sliding
 windows, softcap, and a custom scale. `pytorch_ext.gfx12_fa2.asm_flash_attention`

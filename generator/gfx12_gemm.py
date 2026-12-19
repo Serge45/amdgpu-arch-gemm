@@ -33,12 +33,21 @@ class Gfx12Gemm:
         if (self.dtype != "bf16" or self.m < 64 or self.k < 64
                 or self.m % 64 or self.n % 64 or self.k % 32):
             return None
+        if self.single_lds:
+            return 128, 96, 64
         if self.m >= 1024 and self.m % 128 == 0 and self.n % 128 == 0:
             return 128, 128, 32
         if self.m >= 256 and self.m % 128 == 0:
             depth = 64 if self.m >= 1024 and self.k % 64 == 0 else 32
             return 128, 64, depth
         return 64, 64, 32
+
+    @property
+    def single_lds(self) -> bool:
+        # These projection shapes benefit from the wider N tile and lower LDS allocation.
+        return self.dtype == "bf16" and (self.m, self.n, self.k) in (
+            (512, 4608, 3584), (2048, 4608, 3584),
+        )
 
     @property
     def block_m(self):

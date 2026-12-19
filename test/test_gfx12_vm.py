@@ -271,6 +271,7 @@ def test_gfx12_gemm_vm(fmt, scale):
     ("bf16", "none", 64, 128, 64), ("bf16", "none", 16, 256, 64),
     ("bf16", "none", 256, 192, 96), ("bf16", "none", 1024, 256, 96),
     ("bf16", "none", 1024, 192, 192),
+    ("bf16", "none", 512, 4608, 3584), ("bf16", "none", 2048, 4608, 3584),
     ("fp8", "tensor", 64, 128, 64), ("fp8", "row", 64, 128, 64),
 ))
 def test_gfx12_gemm_hardware(gfx1201_device, fmt, mode, m, n, k):

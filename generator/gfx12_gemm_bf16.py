@@ -16,7 +16,8 @@ def emit_cooperative_bf16(
     wave_m, wave_n = bm // 32, bn // 32
     lds_pitch = 2 * depth + 16
     slot_bytes = (bm + bn) * lds_pitch
-    meta.group_segment_fixed_size = 2 * slot_bytes
+    slots = (0,) if kernel.single_lds else (0, slot_bytes)
+    meta.group_segment_fixed_size = len(slots) * slot_bytes
 
     kernarg = SgprRange(0, 2)
     a_ptr, b_ptr, d_ptr = (SgprRange(i, 2) for i in (8, 10, 12))
@@ -25,6 +26,17 @@ def emit_cooperative_bf16(
     ctx.s_load_b128(SgprRange(12, 4), kernarg, 16)
     ctx.s_mov_b32(base_m, WorkgroupId.Y)
     ctx.s_mov_b32(base_n, WorkgroupId.X)
+    if kernel.single_lds and kernel.m == 2048:
+        # Visit four M tiles per N tile to reuse the corresponding B rows.
+        group_m = 4
+        low, linear = Sgpr(5), Sgpr(6)
+        ctx.s_and_b32(low, base_m, group_m - 1)
+        ctx.s_mul_i32(linear, low, kernel.n // bn)
+        ctx.s_add_i32(linear, linear, base_n)
+        ctx.s_and_b32(base_m, base_m, -group_m)
+        ctx.s_and_b32(low, linear, group_m - 1)
+        ctx.s_add_i32(base_m, base_m, low)
+        ctx.s_lshr_b32(base_n, linear, group_m.bit_length() - 1)
     ctx.s_mul_i32(base_m, base_m, bm)
     ctx.s_mul_i32(base_n, base_n, bn)
 
@@ -115,7 +127,7 @@ def emit_cooperative_bf16(
             for i, fragment in enumerate(fragments):
                 ctx.ds_load_b128(fragment, addr, base + slice_index * 32 + i * 16 * lds_pitch)
 
-    def multiply(slot):
+    def multiply(slot, reuse_slot=False):
         load_operands(0, slot)
         for k_slice in range(depth // 16):
             pending = 0
@@ -123,11 +135,17 @@ def emit_cooperative_bf16(
                 load_operands(k_slice + 1, slot)
                 pending = wave_m + wave_n
             ctx.s_wait_dscnt(pending)
+            if reuse_slot and pending == 0:
+                # Signal after the last LDS read. Finish WMMA while the
+                # other waves complete their reads of the shared tile.
+                ctx.s_barrier_signal()
             a, b = operands[k_slice % 2]
             for i, a_frag in enumerate(a):
                 for j, b_frag in enumerate(b):
                     acc = accumulator[i][j]
                     ctx.v_wmma_f32_16x16x16_bf16(acc, a_frag, b_frag, acc)
+        if reuse_slot:
+            ctx.s_barrier_wait()
 
     ctx.s_wait_kmcnt(0)
     prefetch()
@@ -135,21 +153,21 @@ def emit_cooperative_bf16(
     ctx.s_mov_b32(step, 1)
     prefix = kernel.name
     ctx.label(f"{prefix}_loop")
-    for slot, next_slot in ((0, slot_bytes), (slot_bytes, 0)):
+    for slot in slots:
         ctx.s_cmp_lt_u32(step, kernel.k // depth)
         ctx.s_cbranch_scc0(f"{prefix}_final_{slot}")
         ctx.v_add_u32(a_global, depth * 2, a_global)
         ctx.v_add_u32(b_global, depth * 2, b_global)
         prefetch()
-        multiply(slot)
-        publish(next_slot)
+        multiply(slot, reuse_slot=kernel.single_lds)
+        publish(slot if kernel.single_lds else slot_bytes - slot)
         ctx.s_add_i32(step, step, 1)
     ctx.s_branch(f"{prefix}_loop")
 
-    for slot in (0, slot_bytes):
+    for slot in slots:
         ctx.label(f"{prefix}_final_{slot}")
         multiply(slot)
-        if slot == 0:
+        if slot != slots[-1]:
             ctx.s_branch(f"{prefix}_epilogue")
     ctx.label(f"{prefix}_epilogue")
     ctx.v_lshlrev_b32(temp, 3, group)
