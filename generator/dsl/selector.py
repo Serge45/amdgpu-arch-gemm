@@ -12,7 +12,7 @@ class KernelSelector:
     """
     Two-tier Size -> Kernel selector for GemmKernelBundle TOML catalogs:
     1. Exact lookup in `[dispatch]` ("MxNxK" -> kernel_name).
-    2. Analytical CU/tile heuristic fallback across all bundled kernels.
+    2. Analytical CU/tile heuristic across compatible kernels, preferring K alignment.
     """
 
     def __init__(
@@ -49,28 +49,34 @@ class KernelSelector:
         """
         Selects the best kernel for (m, n, k).
         Returns (kernel_name, source) where source is "dispatch" or "heuristic".
+        Raises ValueError if no kernel matches the requested transposes.
         """
         if not self.kernels:
             raise ValueError("No kernels available in KernelSelector")
 
-        key = f"{m}x{n}x{k}"
-        if key in self.dispatch and self.dispatch[key] in self.kernels:
-            return self.dispatch[key], "dispatch"
+        def matches_transposes(cfg: dict) -> bool:
+            return (
+                (trans_a is None or bool(cfg.get("trans_a", True)) == bool(trans_a))
+                and (trans_b is None or bool(cfg.get("trans_b", False)) == bool(trans_b))
+            )
 
-        eligible = []
+        dispatch_name = self.dispatch.get(f"{m}x{n}x{k}")
+        if dispatch_name is not None and dispatch_name in self.kernels:
+            if matches_transposes(self.kernels[dispatch_name]):
+                return dispatch_name, "dispatch"
+
+        compatible = []
+        aligned = []
         for name, cfg in self.kernels.items():
-            depth_k = int(cfg.get("depth_k", 1))
-            if depth_k > 0 and (k % depth_k) != 0:
-                continue
-            if trans_a is not None and bool(cfg.get("trans_a", True)) != bool(trans_a):
-                continue
-            if trans_b is not None and bool(cfg.get("trans_b", False)) != bool(trans_b):
-                continue
-            eligible.append((name, cfg))
+            if matches_transposes(cfg):
+                compatible.append((name, cfg))
+                depth_k = int(cfg.get("depth_k", 1))
+                if depth_k <= 0 or k % depth_k == 0:
+                    aligned.append((name, cfg))
+        if not compatible:
+            raise ValueError(f"No kernel matches trans_a={trans_a}, trans_b={trans_b}")
 
-        if not eligible:
-            eligible = list(self.kernels.items())
-
+        eligible = aligned or compatible
         best_name = eligible[0][0]
         best_score = -1.0
         for name, cfg in eligible:

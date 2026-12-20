@@ -1,5 +1,6 @@
 import tempfile
 import os
+import pytest
 from generator.dsl import GemmKernel, GemmKernelBundle, KernelSelector, Tensor, LayoutType
 from generator.target_spec import GFX942
 from generator.atoms import MFMA_F32_16x16x16_F16
@@ -36,6 +37,36 @@ def test_selector_dispatch_hit():
     name, src = sel.select(8192, 8192, 8192)
     assert name == "k_256x224_xcc1"
     assert src == "dispatch"
+
+
+def test_selector_skips_dispatch_with_wrong_transposes():
+    kernels = {
+        "tn": {"trans_a": True, "trans_b": False, "depth_k": 32},
+        "nt": {"trans_a": False, "trans_b": True, "depth_k": 32},
+        "nn": {"trans_a": False, "trans_b": False, "depth_k": 64},
+    }
+    for dispatch_name in ("tn", "nt"):
+        selector = KernelSelector(kernels, dispatch={"256x256x96": dispatch_name})
+        assert selector.select(256, 256, 96, trans_a=False, trans_b=False) == ("nn", "heuristic")
+
+
+@pytest.mark.parametrize("dispatch", [{}, {"256x256x64": "tn"}])
+def test_selector_raises_when_transposes_are_unavailable(dispatch):
+    kernels = {"tn": {"trans_a": True, "trans_b": False, "depth_k": 32}}
+    selector = KernelSelector(kernels, dispatch=dispatch)
+    with pytest.raises(ValueError, match="No kernel matches trans_a=False, trans_b=False"):
+        selector.select(256, 256, 64, trans_a=False, trans_b=False)
+
+
+def test_selector_preserves_exact_dispatch_for_k_tail():
+    kernels = {
+        "nn_tail": {"trans_a": False, "trans_b": False, "depth_k": 64},
+        "nn_aligned": {"trans_a": False, "trans_b": False, "depth_k": 32},
+    }
+    selector = KernelSelector(kernels, dispatch={"256x256x96": "nn_tail"})
+    args = (256, 256, 96, False, False)
+    assert selector.select(*args) == ("nn_tail", "dispatch")
+    assert KernelSelector(kernels).select(*args) == ("nn_aligned", "heuristic")
 
 
 def test_selector_heuristic_tiles():
