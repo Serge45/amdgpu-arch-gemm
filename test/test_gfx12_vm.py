@@ -232,16 +232,21 @@ def test_wave32_wmma_hardware(gfx1201_device, gfx12_code_object, fmt, case):
     np.testing.assert_array_equal(result, expected)
 
 
-@pytest.mark.parametrize("fmt,scale,out_dtype", (
-    ("bf16", "none", "fp32"), ("fp8", "tensor", "fp32"), ("fp8", "row", "fp32"),
-    ("fp8", "tensor", "bf16"), ("fp8", "row", "bf16"),
-    ("fp8", "a_row", "bf16"), ("fp8", "b_channel", "bf16"),
+@pytest.mark.parametrize("fmt,scale,out_dtype,m", (
+    ("bf16", "none", "fp32", 64), ("fp8", "tensor", "fp32", 64),
+    ("fp8", "row", "fp32", 64), ("fp8", "tensor", "bf16", 64),
+    ("fp8", "row", "bf16", 64), ("fp8", "a_row", "bf16", 64),
+    ("fp8", "b_channel", "bf16", 64), ("fp8", "row", "bf16", 65),
+    ("fp8", "row", "fp32", 71), ("fp8", "a_row", "bf16", 1),
 ))
-def test_gfx12_gemm_vm(fmt, scale, out_dtype):
+def test_gfx12_gemm_vm(fmt, scale, out_dtype, m):
+    from dataclasses import replace
     from generator.gfx12_gemm import Gfx12Gemm
 
-    m, n, k = 64, 64, 128 if fmt == "fp8" else 32
+    n, k = 64, 128 if fmt == "fp8" else 32
     kernel = Gfx12Gemm(m, n, k, fmt, scale, out_dtype)
+    if kernel.runtime_m:
+        assert kernel.assembly() is replace(kernel, m=128).assembly()
     context, _ = kernel.emit()
     rng = np.random.default_rng(10)
     indices_a = rng.integers(0, 5, size=(m, k))
@@ -259,10 +264,17 @@ def test_gfx12_gemm_vm(fmt, scale, out_dtype):
 
     waves = [GcnVirtualMachine(32, 256, wavefront_size=32, target=GFX1201) for _ in range(4)]
     vm = waves[0]
-    for addr, data in ((0, a), (8192, b), (32768, a_scale), (33024, b_scale)):
+    # Each scenario can place either A or its scales flush against the end
+    # of global memory, leaving invalid vector reads with no backing bytes.
+    a_addr = 65536 - a.nbytes if m == 65 else 0
+    scale_addr = 65536 - a_scale.nbytes if m in (1, 71) else 45056
+    for addr, data in ((a_addr, a), (12288, b), (scale_addr, a_scale), (46080, b_scale)):
         vm.vmem.mem[addr:addr + data.nbytes] = data.tobytes()
+    end = 23040 + ref.size * (2 if out_dtype == "bf16" else 4)
+    vm.vmem.mem[end:end + 128] = b"\xa5" * 128
     for wave_index, wave in enumerate(waves):
-        struct.pack_into("<6Q", wave.smem.mem, 0, 0, 8192, 16384, 32768, 33024, 0)
+        struct.pack_into("<5QII", wave.smem.mem, 0, a_addr, 12288, 23040,
+                         scale_addr, 46080, m if kernel.runtime_m else 0, 0)
         wave.v[0] = list(range(wave_index * 32, (wave_index + 1) * 32))
     for x in range(kernel.grid[0]):
         for y in range(kernel.grid[1]):
@@ -272,8 +284,9 @@ def test_gfx12_gemm_vm(fmt, scale, out_dtype):
     if out_dtype == "bf16":
         bits = ref.view(np.uint32)
         ref = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype("<u2")
-    output = np.frombuffer(vm.vmem.mem, dtype=ref.dtype, count=m*n, offset=16384).reshape(m, n)
+    output = np.frombuffer(vm.vmem.mem, dtype=ref.dtype, count=m*n, offset=23040).reshape(m, n)
     np.testing.assert_array_equal(output, ref)
+    assert vm.vmem.mem[end:end + 128] == b"\xa5" * 128
 
 
 @pytest.mark.parametrize("fmt,mode,m,n,k", (
@@ -281,7 +294,8 @@ def test_gfx12_gemm_vm(fmt, scale, out_dtype):
     ("bf16", "none", 256, 192, 96), ("bf16", "none", 1024, 256, 96),
     ("bf16", "none", 1024, 192, 192),
     ("bf16", "none", 512, 4608, 3584), ("bf16", "none", 2048, 4608, 3584),
-    ("fp8", "tensor", 64, 128, 64), ("fp8", "row", 64, 128, 64),
+    ("fp8", "tensor", 64, 128, 64), ("fp8", "row", 65, 128, 64),
+    ("fp8", "row", 513, 384, 256),
 ))
 def test_gfx12_gemm_hardware(gfx1201_device, fmt, mode, m, n, k):
     from pytorch_ext.gfx12_asm import asm_gemm

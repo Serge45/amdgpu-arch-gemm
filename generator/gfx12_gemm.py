@@ -1,6 +1,6 @@
 """Shape-specialized Wave32 GEMM for contiguous A[M,K] and B[N,K]."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import chain
 
@@ -25,17 +25,22 @@ class Gfx12Gemm:
             raise ValueError("FP8 scale must be none, tensor, or row")
         if self.out_dtype not in ("fp32", "bf16") or self.dtype == self.out_dtype == "bf16":
             raise ValueError("BF16 output is supported for FP8 inputs")
-        if (min(self.m, self.n, self.k) <= 0 or self.m % self.block_m or
-                self.n % self.block_n or self.k % 16):
-            raise ValueError(f"M, N and K must be multiples of {self.block_m}, {self.block_n} and 16")
+        if min(self.m, self.n, self.k) <= 0:
+            raise ValueError("M, N and K must be positive")
+        if self.n % self.block_n or self.k % 16 or (not self.runtime_m and self.m % self.block_m):
+            raise ValueError("matrix dimensions must align with the selected GEMM tile")
         if max(self.m * self.k * 2, self.n * self.k * 2, self.m * self.n * 4) >= 2**32:
             raise ValueError("matrix exceeds 32-bit byte indexing")
 
     @property
+    def runtime_m(self) -> bool:
+        return self.dtype == "fp8" and self.n % 64 == self.k % 64 == 0
+
+    @property
     def cooperative_tile(self) -> tuple[int, int, int] | None:
         if self.dtype == "fp8":
-            if self.m >= 64 and self.m % 64 == self.n % 64 == self.k % 64 == 0:
-                if self.m % 128 == self.n % 128 == 0:
+            if self.runtime_m:
+                if self.n % 128 == 0:
                     return 128, 128, 128 if self.single_lds else 64
                 return 64, 64, 64
             return None
@@ -54,7 +59,7 @@ class Gfx12Gemm:
     @property
     def single_lds(self) -> bool:
         if self.dtype == "fp8":
-            return self.m >= 128 and self.m % 128 == self.n % 128 == self.k % 128 == 0
+            return self.runtime_m and self.n % 128 == self.k % 128 == 0
         # These projection shapes benefit from the wider N tile and lower LDS allocation.
         return self.dtype == "bf16" and (self.m, self.n, self.k) in (
             (512, 4608, 3584), (2048, 4608, 3584),
@@ -62,9 +67,7 @@ class Gfx12Gemm:
 
     @property
     def fp8_group_m(self):
-        return 4 if self.single_lds and self.m % 512 == 0 and (
-            self.m == 2048 or self.n != 4096
-        ) else 1
+        return 4 if self.single_lds else 1
 
     @property
     def row_scale(self):
@@ -88,11 +91,12 @@ class Gfx12Gemm:
 
     @property
     def name(self):
-        return f"gfx12_gemm_{self.dtype}_{self.m}x{self.n}x{self.k}_{self.scale}" + ("_bf16out" if self.out_dtype == "bf16" else "")
+        rows = "mx" if self.runtime_m else f"{self.m}x"
+        return f"gfx12_gemm_{self.dtype}_{rows}{self.n}x{self.k}_{self.scale}" + ("_bf16out" if self.out_dtype == "bf16" else "")
 
     @property
     def grid(self):
-        return self.n // self.block_n, self.m // self.block_m, 1
+        return self.n // self.block_n, (self.m + self.block_m - 1) // self.block_m, 1
 
     block = (128, 1, 1)
 
@@ -101,8 +105,13 @@ class Gfx12Gemm:
         if target.isa_dialect != "gfx12":
             raise ValueError("gfx12 GEMM requires a gfx12 target")
         c = GpuContext(target)
-        pointers = ("a", "b", "d", "a_scale", "b_scale", "reserved")
+        pointers = ("a", "b", "d", "a_scale", "b_scale")
         args = [FunctionArgument("global_buffer", name, None, 8) for name in pointers]
+        if self.runtime_m:
+            args.extend(FunctionArgument("by_value", name, None, 4)
+                        for name in ("m_runtime", "reserved"))
+        else:
+            args.append(FunctionArgument("global_buffer", "reserved", None, 8))
         meta = FunctionMeta(self.name, args, target)
         meta.workgroup_size = self.block[0]
         meta.workgroup_id_dims = 2
@@ -240,6 +249,10 @@ class Gfx12Gemm:
         c.s_endpgm()
         return c, meta
 
-    @lru_cache(maxsize=128)
     def assembly(self, target: TargetSpec = GFX1201):
+        kernel = replace(self, m=1) if self.runtime_m and self.m != 1 else self
+        return kernel._assembly(target)
+
+    @lru_cache(maxsize=128)
+    def _assembly(self, target: TargetSpec):
         return generate_kernel_assembly(*self.emit(target))

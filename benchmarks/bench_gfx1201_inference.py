@@ -5,6 +5,7 @@ import gc
 import json
 import statistics
 import time
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import torch
@@ -119,11 +120,13 @@ def main():
                     if args.compare_asm_fp8:
                         from pytorch_ext import fused_ops
 
-                        cases = (frozenset(), fused_ops._GFX1201_ASM_FP8_PREFILL)
                         samples = [[], []]
                         for trial in range(4):
                             for enabled in ((0, 1) if trial % 2 == 0 else (1, 0)):
-                                with patch.object(fused_ops, "_GFX1201_ASM_FP8_PREFILL", cases[enabled]):
+                                dispatch = nullcontext() if enabled else patch.object(
+                                    fused_ops, "_use_gfx1201_asm_fp8_prefill", new=lambda *_: False
+                                )
+                                with dispatch:
                                     result = decode(model, ids, args.gen_len, graph)
                                 if trial:
                                     samples[enabled].append(result)

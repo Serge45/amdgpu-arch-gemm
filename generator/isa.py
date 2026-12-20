@@ -926,6 +926,20 @@ class GpuContext:
             lambda: f"s_load_b128 {dst}, {base}, {const_offset}", dst, base, const_offset,
         ])
 
+    @count_gprs
+    def s_load_b32(self, dst: Sgpr, base: SgprRange, const_offset: int = 0):
+        self.instructions.append([
+            lambda: f"s_load_b32 {dst}, {base}, {const_offset}", dst, base, const_offset,
+        ])
+
+    @count_gprs
+    def v_cmpx_gt_u32(self, limit: Sgpr, row: Vgpr):
+        self.instructions.append([lambda: f"v_cmpx_gt_u32 {limit}, {row}", limit, row])
+
+    def restore_wave32_exec(self):
+        """Restore all lanes after a memory predicate in a full Wave32."""
+        self.instructions.append([lambda: "s_mov_b32 exec_lo, -1", "exec_lo", -1])
+
     def s_waitcnt(self, vmcnt: int = None, lgkmcnt: int = None):
         assert (vmcnt, lgkmcnt) != (None, None)
 

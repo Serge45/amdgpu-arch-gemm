@@ -91,8 +91,12 @@ contiguous `A[M,K]` and `B[N,K]`, with FP32 output by default. The FP8
 epilogue also writes BF16 directly with `out_dtype=torch.bfloat16`. Activation
 and weight scales may independently be scalars or vectors of length `M` and
 `N` respectively. `pytorch_ext.gfx12_asm.asm_gemm` compiles and runs the
-kernel. The shape constraints are `K` divisible by 16, `M` divisible by 32,
-and `N` divisible by 64. The skinny `M=16` tile uses `N` divisible by 128.
+kernel. The cooperative FP8 kernel supports any positive `M` with `N` and
+`K` divisible by 64, within 32-bit byte indexing limits. Each target,
+`(N, K, tile)`, scale mode, and output dtype shares a code object across
+row counts. The last tile zero-fills invalid A rows and masks the scale reads
+and output writes. BF16 and the narrow FP8 kernel use their own tile alignment
+for all three dimensions.
 For aligned BF16 shapes, four waves share padded, double-buffered LDS tiles.
 The `4096³` case uses a `128×128×32` tile. The two `N=4608, K=3584`
 shapes below use a `128×96×64` tile with one LDS buffer. At `M=2048`, each
@@ -104,7 +108,7 @@ group of four M tiles reuses the same B rows before advancing to the next N tile
 | BF16 TN, `2048×4608×3584` | 126.51 TFLOPS | 124.36 TFLOPS | >0.99999 |
 | BF16 TN, `512×4608×3584` | 121.49 TFLOPS | 105.63 TFLOPS | >0.99999 |
 | OCP FP8 TN, `4096³`, scalar scale, BF16 output | 212.63 TFLOPS | 219.27 TFLOPS | >0.99999 |
-| OCP FP8 TN, `4096³`, row/channel scale, BF16 output | 200.85 TFLOPS | 153.57 TFLOPS | >0.99999 |
+| OCP FP8 TN, `4096³`, row/channel scale, BF16 output | 203.82 TFLOPS | 155.46 TFLOPS | >0.99999 |
 
 For the two `N=4608, K=3584` rows, timings are medians of seven trials with
 alternating measurement order. Native GEMM returns FP32 and PyTorch matmul
@@ -113,33 +117,50 @@ returns BF16. The native maximum absolute error against FP32 matmul was
 
 The OCP FP8 kernel shares 16-byte-padded LDS tiles across four waves and
 loads each packed WMMA input with one LDS b64 instruction. The
-`128×128×128` single-buffer schedule won the square and prefill sweeps. A
-two-buffer schedule is used for smaller aligned K tiles. Seven
-`M=2048` row/channel-scaled projection shapes dispatch to the BF16-output
-assembly path. Peak measured FP32-output throughput was 226.88 TFLOPS.
+`128×128×128` single-buffer schedule won the square and prefill sweeps. It
+reorders full groups of four M tiles for L2 reuse. A two-buffer schedule
+is used for smaller aligned K tiles. On RX 9070 XT, row/channel-scaled BF16
+output dispatches to assembly for `M >= 512` and `N, K` between 3072 and
+32768, with both divisible by 128. The smaller tile for `N` divisible by 64
+alone stays on PyTorch scaled MM in the prefill path. Peak measured
+FP32-output throughput was 226.88 TFLOPS.
 
-| BF16-output projection (M×N×K) | Native ASM | PyTorch scaled MM |
+| BF16-output projection (M×N×K) | Native ASM µs / TFLOPS | PyTorch scaled MM µs / TFLOPS |
 | :--- | ---: | ---: |
-| `2048×4608×3584` | 215.70 TFLOPS | 163.49 TFLOPS |
-| `2048×6144×4096` | 206.08 TFLOPS | 139.93 TFLOPS |
-| `2048×4096×12288` | 218.53 TFLOPS | 134.62 TFLOPS |
+| `128×4608×3584` | 45.3 / 93.39 | 54.2 / 78.02 |
+| `256×4608×3584` | 57.9 / 146.01 | 59.9 / 141.22 |
+| `512×4608×3584` | 85.8 / 197.04 | 113.1 / 149.51 |
+| `513×4608×3584` | 107.5 / 157.69 | 137.9 / 122.88 |
+| `1024×4608×3584` | 159.4 / 212.22 | 198.5 / 170.42 |
+| `1500×4608×3584` | 244.5 / 202.68 | 293.8 / 168.66 |
+| `2048×4608×3584` | 314.2 / 215.28 | 410.7 / 164.72 |
+| `4096×4608×3584` | 677.7 / 199.65 | 835.5 / 161.93 |
+| `2048×6144×4096` | 488.2 / 211.16 | 733.2 / 140.59 |
+| `2048×4096×12288` | 923.1 / 223.34 | 1534.8 / 134.32 |
 
-The FP8 comparison uses seven alternating trials with BF16 PyTorch output.
-All 112 combinations of shape, scale mode and output type were finite and
-had cosine similarity above `0.999998` against scaled MM and sampled FP32
-matmul. Run `bench_gfx1201_asm_gemm.py --output both --scales both` to reproduce.
+Run `bench_gfx1201_asm_gemm.py` for the 80-case row/channel-scaled BF16
+comparison with seven alternating trials per shape. All cases were finite,
+with minimum cosine similarity of `0.99999988` against scaled MM and
+`0.99999851` against sampled FP32 matmul including the final row.
+The 54 cases that met the dispatch rule were 1.03–1.72× as fast as scaled MM.
+An additional 20 cases with dimensions around the lower dispatch limit
+also favored assembly and met the same accuracy thresholds.
 
-With OCP FP8 weights and KV, batch 1 and a 2048-token prompt, enabling the
-projection dispatch gave the following medians over three alternating trials.
-Both paths use the same attention kernels and generate 64 tokens.
+With OCP FP8 weights and KV and batch 1, the table shows warm prefill TTFT
+with the assembly projection dispatch disabled → enabled. Both paths
+use the same attention kernels and generate 64 tokens. The numbers are medians
+of three alternating trials. Decode throughput varied by less than 0.1%.
 
-| Model | Prefill TTFT, scaled MM → ASM | Decode tok/s, scaled MM → ASM |
-| :--- | ---: | ---: |
-| Qwen2.5-7B-Instruct | 210.6 → 197.2 ms | 64.23 → 64.27 |
-| Qwen3-8B | 257.1 → 204.9 ms | 47.62 → 47.59 |
+| Prompt tokens | Qwen2.5-7B-Instruct TTFT (ms) | Qwen3-8B TTFT (ms) |
+| ---: | ---: | ---: |
+| 512 | 53.2 → 49.7 | 65.0 → 53.5 |
+| 1024 | 106.2 → 98.8 | 126.2 → 103.5 |
+| 1500 | 175.8 → 155.5 | 201.7 → 163.4 |
+| 2048 | 217.3 → 201.9 | 261.5 → 209.5 |
+| 4096 | 481.4 → 451.0 | 576.7 → 489.1 |
 
 Reproduce with
-`bench_gfx1201_inference.py decode --lengths 2048 --gen-len 64 --fp8-kv --graph-mode eager --compare-asm-fp8`.
+`bench_gfx1201_inference.py decode --lengths 512 1024 1500 2048 4096 --gen-len 64 --fp8-kv --graph-mode eager --compare-asm-fp8`.
 
 Native BF16 FA2 supports head dimensions 64 and 128, causal offsets, GQA, sliding
 windows, softcap, and a custom scale. `pytorch_ext.gfx12_fa2.asm_flash_attention`

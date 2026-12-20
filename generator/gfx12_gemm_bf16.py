@@ -28,14 +28,26 @@ def emit_cooperative_bf16(
     kernarg = SgprRange(0, 2)
     a_ptr, b_ptr, d_ptr = (SgprRange(i, 2) for i in (8, 10, 12))
     base_m, base_n, step = Sgpr(2), Sgpr(3), Sgpr(4)
+    rows_left = Sgpr(20)
+    prefix = kernel.name
     ctx.s_load_b128(SgprRange(8, 4), kernarg)
     ctx.s_load_b128(SgprRange(12, 4), kernarg, 16)
+    if fp8:
+        ctx.s_load_b32(rows_left, kernarg, 40)
     ctx.s_mov_b32(base_m, WorkgroupId.Y)
     ctx.s_mov_b32(base_n, WorkgroupId.X)
     if (fp8 and kernel.fp8_group_m == 4) or (not fp8 and kernel.single_lds and kernel.m == 2048):
         # Visit four M tiles per N tile to reuse the corresponding B rows.
         group_m = 4
         low, linear = Sgpr(5), Sgpr(6)
+        if fp8:
+            # The permutation is bijective only for complete groups of grid rows.
+            ctx.s_and_b32(low, base_m, -group_m)
+            ctx.s_add_i32(low, low, group_m - 1)
+            ctx.s_mul_i32(low, low, bm)
+            ctx.s_wait_kmcnt(0)
+            ctx.s_cmp_lt_u32(low, rows_left)
+            ctx.s_cbranch_scc0(f"{prefix}_grid_ready")
         ctx.s_and_b32(low, base_m, group_m - 1)
         ctx.s_mul_i32(linear, low, kernel.n // bn)
         ctx.s_add_i32(linear, linear, base_n)
@@ -43,8 +55,14 @@ def emit_cooperative_bf16(
         ctx.s_and_b32(low, linear, group_m - 1)
         ctx.s_add_i32(base_m, base_m, low)
         ctx.s_lshr_b32(base_n, linear, group_m.bit_length() - 1)
+        if fp8:
+            ctx.label(f"{prefix}_grid_ready")
     ctx.s_mul_i32(base_m, base_m, bm)
     ctx.s_mul_i32(base_n, base_n, bn)
+    if fp8:
+        if kernel.fp8_group_m == 1:
+            ctx.s_wait_kmcnt(0)
+        ctx.s_sub_i32(rows_left, rows_left, base_m)
 
     next_vgpr = 1
 
@@ -115,10 +133,27 @@ def emit_cooperative_bf16(
             for value in fragment.split():
                 ctx.v_mov_b32(value, 0)
 
-    def prefetch():
-        for addr, ptr, copies in ((a_global, a_ptr, prefetch_a), (b_global, b_ptr, prefetch_b)):
-            for i, fragment in enumerate(copies):
-                ctx.global_load_b128(fragment, addr, i * copy_rows * kernel.k * element_bytes, ptr)
+    def prefetch(suffix):
+        done = f"{prefix}_loaded_a_{suffix}"
+        if fp8:
+            tail = f"{prefix}_tail_a_{suffix}"
+            ctx.s_cmp_lt_u32(rows_left, bm)
+            ctx.s_cbranch_scc1(tail)
+        for i, fragment in enumerate(prefetch_a):
+            ctx.global_load_b128(fragment, a_global, i * copy_rows * kernel.k * element_bytes, a_ptr)
+        if fp8:
+            ctx.s_branch(done)
+            ctx.label(tail)
+            for i, fragment in enumerate(prefetch_a):
+                for value in fragment.split():
+                    ctx.v_mov_b32(value, 0)
+                ctx.v_add_u32(temp, i * copy_rows, load_row)
+                ctx.v_cmpx_gt_u32(rows_left, temp)
+                ctx.global_load_b128(fragment, a_global, i * copy_rows * kernel.k, a_ptr)
+                ctx.restore_wave32_exec()
+            ctx.label(done)
+        for i, fragment in enumerate(prefetch_b):
+            ctx.global_load_b128(fragment, b_global, i * copy_rows * kernel.k * element_bytes, b_ptr)
 
     def publish(slot):
         ctx.s_wait_loadcnt(0)
@@ -164,17 +199,16 @@ def emit_cooperative_bf16(
             ctx.s_barrier_wait()
 
     ctx.s_wait_kmcnt(0)
-    prefetch()
+    prefetch("first")
     publish(0)
     ctx.s_mov_b32(step, 1)
-    prefix = kernel.name
     ctx.label(f"{prefix}_loop")
     for slot in slots:
         ctx.s_cmp_lt_u32(step, kernel.k // depth)
         ctx.s_cbranch_scc0(f"{prefix}_final_{slot}")
         ctx.v_add_u32(a_global, depth * element_bytes, a_global)
         ctx.v_add_u32(b_global, depth * element_bytes, b_global)
-        prefetch()
+        prefetch(slot)
         multiply(slot, reuse_slot=kernel.single_lds)
         publish(slot if kernel.single_lds else slot_bytes - slot)
         ctx.s_add_i32(step, step, 1)
@@ -188,6 +222,8 @@ def emit_cooperative_bf16(
     ctx.label(f"{prefix}_epilogue")
     ctx.v_lshlrev_b32(temp, 3, group)
     ctx.v_add_u32(a_row, temp, a_row)
+    if fp8:
+        ctx.v_mov_b32(load_row, a_row)
     ctx.v_add_u32(a_row, base_m, a_row)
     ctx.v_add_u32(b_row, base_n, b_row)
     ctx.v_add_u32(b_row, col, b_row)
@@ -195,7 +231,8 @@ def emit_cooperative_bf16(
         from generator.gfx12_gemm_fp8 import emit_fp8_epilogue
 
         next_vgpr = staging_start
-        emit_fp8_epilogue(ctx, kernel, reserve, accumulator, a_row, b_row, out, d_ptr)
+        emit_fp8_epilogue(ctx, kernel, reserve, accumulator, a_row, b_row, out, d_ptr,
+                         rows_left, load_row)
         return
     ctx.v_lshlrev_b32(b_row, 2, b_row)
     ctx.v_mul_lo_u32(out, a_row, kernel.n * 4)

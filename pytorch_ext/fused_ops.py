@@ -285,15 +285,12 @@ def skinny_wmma_splits(m: int, n: int, k: int) -> int:
     return _WMMA_SPLITS.get((n, k), 0) if 1 <= m <= 8 else 0
 
 
-_GFX1201_ASM_FP8_PREFILL = frozenset({
-    (2048, 4608, 3584),
-    (2048, 18944, 3584),
-    (2048, 3584, 18944),
-    (2048, 6144, 4096),
-    (2048, 24576, 4096),
-    (2048, 4096, 12288),
-    (2048, 4096, 4096),
-})
+def _use_gfx1201_asm_fp8_prefill(m: int, n: int, k: int) -> bool:
+    # The 128x128x128 kernel wins on the measured large projections from
+    # 512 rows onward. Keep the projection dimensions within the range
+    # supported by the tile's signed global instruction offsets.
+    return (m >= 512 and min(n, k) >= 3072 and max(n, k) <= 32768 and n % 128 == k % 128 == 0
+            and max(m * k * 2, n * k * 2, m * n * 4) < 2**32)
 
 
 def fused_fp8_linear_prequant(
@@ -327,7 +324,7 @@ def fused_fp8_linear_prequant(
             out = fused_fp8_gemm_skinny_2n(x_fp8, x_scale, w_fp8, w_scale_1d)
             return out.view(*out_prefix_shape, N)
     if (spec is not None and spec.name == "gfx1201"
-            and (M, N, K) in _GFX1201_ASM_FP8_PREFILL
+            and _use_gfx1201_asm_fp8_prefill(M, N, K)
             and x_fp8.dtype == w_fp8.dtype == torch.float8_e4m3fn
             and x_scale.dtype == w_scale_1d.dtype == torch.float32
             and x_scale.numel() == M and w_scale_1d.numel() == N

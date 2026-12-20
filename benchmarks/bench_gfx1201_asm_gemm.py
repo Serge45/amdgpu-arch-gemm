@@ -52,16 +52,17 @@ def benchmark(a, b, mode, output):
     ref, out = reference().float(), native()
     diff = (ref - out).abs().max().item()
     cosine = cosine_similarity(ref.flatten(), out.float().flatten(), dim=0).item()
-    if not cosine > .999 or not torch.isfinite(out).all().item():
+    if not cosine > .9999 or not torch.isfinite(out).all().item():
         raise AssertionError(f"GEMM accuracy failed for {(m,n,k)}: {cosine=}, {diff=}")
     # Sample several rows across the full N dimension against a dequantized FP32 reference.
     indices = torch.arange(0, m, max(1, m // 8), device=a.device)
+    indices = torch.cat((indices, indices.new_tensor([m - 1])))
     sampled = a.float()[indices] @ b.float().T
     if kwargs:
         sampled = sampled * (sa[indices, None] if mode == "row" else sa) * sb
     fp32_diff = (sampled - out[indices]).abs().max().item()
     fp32_cos = cosine_similarity(sampled.flatten(), out[indices].float().flatten(), dim=0).item()
-    if not fp32_cos > .999:
+    if not fp32_cos > .9999:
         raise AssertionError(f"FP32 reference accuracy failed for {(m,n,k)}: {fp32_cos=}")
     native_us, ref_us = alternating_us(native, reference)
     print(json.dumps(dict(m=m, n=n, k=k, dtype=str(a.dtype), output=str(out.dtype), scale=mode,
@@ -74,9 +75,10 @@ def benchmark(a, b, mode, output):
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rows", nargs="+", type=int, default=(128, 512, 2048, 4096))
+    parser.add_argument("--rows", nargs="+", type=int)
     parser.add_argument("--shapes", nargs="+", default=("3584x4608", "3584x18944", "18944x3584",
-                        "4096x6144", "4096x24576", "12288x4096", "4096x4096"), help="KxN")
+                        "4096x6144", "4096x24576", "12288x4096", "4096x4096",
+                        "3584x3584", "3200x3136", "4096x8192"), help="KxN")
     parser.add_argument("--dtype", choices=("bf16", "fp8", "both"), default="fp8")
     parser.add_argument("--output", choices=("fp32", "bf16", "both"), default="bf16")
     parser.add_argument("--scales", choices=("tensor", "row", "both"), default="row")
@@ -90,8 +92,10 @@ def main():
     scales = ("tensor", "row") if args.scales == "both" else (args.scales,)
     for shape in args.shapes:
         k, n = map(int, shape.split("x"))
-        for m in args.rows:
-            for dtype in dtypes:
+        for dtype in dtypes:
+            rows_to_test = args.rows or ((128, 512, 2048, 4096) if dtype == torch.bfloat16
+                                        else (128, 256, 512, 513, 1024, 1500, 2048, 4096))
+            for m in rows_to_test:
                 a, b = [(torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) / 4).to(dtype)
                         for rows in (m, n)]
                 if dtype == torch.bfloat16:

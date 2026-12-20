@@ -72,8 +72,9 @@ def asm_gemm(a, b, *, scale_a=None, scale_b=None, out_dtype=torch.float32):
     kernel = Gfx12Gemm(m, n, k, "bf16" if a.dtype == torch.bfloat16 else "fp8", mode,
                       "bf16" if out_dtype == torch.bfloat16 else "fp32")
     out = torch.empty((m, n), device=a.device, dtype=out_dtype)
-    args = struct.pack("<6Q", a.data_ptr(), b.data_ptr(), out.data_ptr(),
+    args = struct.pack("<5QII", a.data_ptr(), b.data_ptr(), out.data_ptr(),
                        scale_a.data_ptr() if scale_a is not None else 0,
-                       scale_b.data_ptr() if scale_b is not None else 0, 0)
+                       scale_b.data_ptr() if scale_b is not None else 0,
+                       m if kernel.runtime_m else 0, 0)
     launch_assembly(kernel.assembly(target), kernel.name, target, a.device, kernel.grid, kernel.block, args)
     return out

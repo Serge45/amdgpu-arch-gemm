@@ -1,6 +1,6 @@
 import math
 import struct
-from typing import List, Callable
+from typing import List, Callable, Literal
 import numpy as np
 from generator.generator import (
     Vgpr,
@@ -66,6 +66,7 @@ class GcnVirtualMachine:
         self.a = [[0] * wavefront_size for _ in range(num_total_vgpr)]
         self.scc = 0
         self.vcc = [0] * num_total_vgpr
+        self.exec_mask = (1 << wavefront_size) - 1
         self.pc = 0
         self.pc_end = 0
         self.labels = {}
@@ -125,7 +126,10 @@ class GcnVirtualMachine:
             if inst_str == "s_barrier_wait":
                 yield self.pc
 
-    def s_mov_b32(self, dst: Sgpr, src: Sgpr | int | float):
+    def s_mov_b32(self, dst: Sgpr | Literal["exec_lo"], src: Sgpr | int | float):
+        if dst == "exec_lo":
+            self.exec_mask = self._get_s_inst_src_val(src) & 0xFFFFFFFF
+            return
         if isinstance(src, WorkgroupId):
             val = self.workgroup_id[0 if src is WorkgroupId.X else 1]
         else:
@@ -350,6 +354,11 @@ class GcnVirtualMachine:
         val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(vsrc1)
         for i in range(self.wavefront_size):
             self.vcc[i] = int((val0[i] & 0xFFFFFFFF) > (val1[i] & 0xFFFFFFFF))
+
+    def v_cmpx_gt_u32(self, limit: Sgpr, row: Vgpr):
+        bound = self.s[limit.index] & 0xFFFFFFFF
+        self.exec_mask &= sum(1 << lane for lane, value in enumerate(self.v[row.index])
+                              if (value & 0xFFFFFFFF) < bound)
 
     def v_cmp_gt_f32(self, src0: Sgpr | Vgpr | int | float, vsrc1: Vgpr):
         val0, val1 = self._get_v_inst_src_val(src0), self._get_v_inst_src_val(vsrc1)
@@ -744,6 +753,8 @@ class GcnVirtualMachine:
             base = (self.s[lo.index] & 0xFFFFFFFF) | ((self.s[hi.index] & 0xFFFFFFFF) << 32)
             addresses = [base + (index & 0xFFFFFFFF) + const_offset for index in self.v[addr.index]]
 
+        lanes = [lane for lane in range(self.wavefront_size) if self.exec_mask & (1 << lane)]
+        addresses = [addresses[lane] for lane in lanes]
         end = word_bytes * len(regs)
         if any(address < 0 or address + end > len(self.vmem) for address in addresses):
             raise IndexError("gfx12 global memory access out of bounds")
@@ -757,7 +768,7 @@ class GcnVirtualMachine:
                 break
 
         if store:
-            values = [self.v[reg.index][:] for reg in regs]
+            values = [[self.v[reg.index][lane] for lane in lanes] for reg in regs]
 
             def complete():
                 for word, lanes in enumerate(values):
@@ -770,10 +781,9 @@ class GcnVirtualMachine:
         else:
             def complete():
                 for word, reg in enumerate(regs):
-                    self.v[reg.index] = [
-                        struct.unpack_from("<I", self.vmem.mem, address + 4 * word)[0]
-                        for address in addresses
-                    ]
+                    for lane, address in zip(lanes, addresses):
+                        self.v[reg.index][lane] = struct.unpack_from(
+                            "<I", self.vmem.mem, address + 4 * word)[0]
 
             self._global_loads.append((words, complete))
 
@@ -949,6 +959,9 @@ class GcnVirtualMachine:
 
     def s_load_b128(self, dst: SgprRange, base: SgprRange, const_offset: int = 0):
         self.s_load_dwordx4(dst, base, const_offset)
+
+    def s_load_b32(self, dst: Sgpr, base: SgprRange, const_offset: int = 0):
+        self.s_load_dword(dst, base, const_offset, push_fifo=True)
 
     def s_load_dword(self, dst: Sgpr, src: SgprRange, offset: int, push_fifo=False):
         assert src.size == 2
